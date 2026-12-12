@@ -2,6 +2,7 @@
 
 import os
 
+import numpy as np
 import polars as pl
 import streamlit as st
 
@@ -20,6 +21,7 @@ from app.utils.artifacts import (
     clear_artifact_caches,
     detect_local_csv,
     discover_parquet_files,
+    load_all_user_ids,
     load_candidate_users,
     load_engineered_features,
     load_user_parquet,
@@ -79,7 +81,7 @@ with st.container(border=True):
                     placeholder="Boş bırakın (öneri), User ID veya 'random' / 'rastgele'",
                     help=(
                         "Sayısal bir User ID girin. Boş bırakırsanız en aktif ATO içeren 10 kullanıcı önerilir. "
-                        "'random' veya 'rastgele' yazarsanız uygun kullanıcılar arasından rastgele biri çıkarılır."
+                        "'random' veya 'rastgele' yazarsanız veri setindeki tüm kullanıcılar arasından rastgele biri çıkarılır."
                     ),
                 )
             with col2:
@@ -111,11 +113,11 @@ with st.container(border=True):
                     )
                 else:
                     if raw_input.lower() in {"random", "rastgele"}:
-                        candidates_df = load_candidate_users(csv_path, min_logins=100, top_k=None)
-                        if candidates_df.empty:
-                            raise ValueError("En az 100 oturuma ve ATO olayına sahip uygun kullanıcı bulunamadı.")
-                        target_uid = int(candidates_df["User ID"].sample(n=1).iloc[0])
-                        mode_note = " (rastgele seçildi)"
+                        all_user_ids = load_all_user_ids(csv_path)
+                        if all_user_ids.size == 0:
+                            raise ValueError("CSV dosyasında geçerli bir User ID bulunamadı.")
+                        target_uid = int(np.random.default_rng().choice(all_user_ids))
+                        mode_note = " (tüm kullanıcılar arasından rastgele seçildi)"
                     else:
                         try:
                             target_uid = int(raw_input)

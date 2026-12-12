@@ -19,7 +19,7 @@ from core.decision import (
 )
 from core.evaluate import compute_test_errors, compute_threshold_sweep, evaluate_predictions
 from core.explain import explain_all_windows, format_explanation_summary, load_scaler
-from core.extract import list_candidate_users
+from core.extract import list_all_user_ids, list_candidate_users
 from core.preprocess import build_features, compute_split_indices
 
 DEFAULT_DATA_DIR = "data"
@@ -74,6 +74,12 @@ def load_candidate_users(
 ) -> pd.DataFrame:
     """Scan RBA CSV for ATO-containing candidate users and cache the result."""
     return list_candidate_users(csv_path, min_logins=min_logins, top_k=top_k).to_pandas()
+
+
+@st.cache_data(show_spinner="Tüm kullanıcılar taranıyor...")
+def load_all_user_ids(csv_path: str) -> np.ndarray:
+    """Scan RBA CSV for all unique User IDs and cache them as a compact int64 array."""
+    return list_all_user_ids(csv_path).to_numpy()
 
 
 @st.cache_data(show_spinner="Kullanıcı oturumları yükleniyor...")
