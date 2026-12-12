@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from app.utils.i18n import t
+
 
 def render_anomaly_timeline(
     window_df: pd.DataFrame,
@@ -19,7 +21,7 @@ def render_anomaly_timeline(
     """Render test-set anomaly scores with threshold and ATO highlight."""
     score_col = "score" if "score" in window_df.columns else "mse"
     is_maha = scoring_mode.lower() == "mahalanobis"
-    series_name = "Mahalanobis Mesafesi" if is_maha else "Reconstruction MSE"
+    series_name = t("charts.mahalanobis_distance") if is_maha else t("charts.reconstruction_mse")
     y_axis_name = "Mahalanobis" if is_maha else "MSE"
 
     chart_df = window_df[["window_idx", score_col, "status"]].copy()
@@ -37,7 +39,7 @@ def render_anomaly_timeline(
         "markLine": {
             "symbol": ["none", "none"],
             "lineStyle": {"type": "dashed", "width": 2, "color": "#DC2626"},
-            "label": {"formatter": f"Eşik ({sigma:.1f}σ): {threshold:.4f}"},
+            "label": {"formatter": t("charts.threshold_label", sigma=sigma, threshold=threshold)},
             "data": [{"yAxis": round(float(threshold), 6)}],
         },
     }
@@ -62,15 +64,14 @@ def render_anomaly_timeline(
         "legend": {"top": 0},
         "grid": {"left": 56, "right": 24, "top": 40, "bottom": 64},
         "dataset": {"source": chart_df},
-        "xAxis": {"type": "category", "name": "Pencere", "nameLocation": "middle", "nameGap": 28},
+        "xAxis": {"type": "category", "name": t("charts.window_axis"), "nameLocation": "middle", "nameGap": 28},
         "yAxis": {"type": "value", "name": y_axis_name},
         "dataZoom": [{"type": "inside"}, {"type": "slider", "height": 20, "bottom": 8}],
         "series": [series_item],
     }
 
-    takeaway = (
-        f"Test seti boyunca {series_name} değerleri; {sigma:.1f} sigma eşiği {threshold:.4f}"
-        + (f" ve ATO olayı {ato_idx}. pencerede" if ato_idx is not None else "")
+    takeaway = t("charts.timeline_alt", series_name=series_name, sigma=sigma, threshold=threshold) + (
+        t("charts.timeline_alt_ato", ato_idx=ato_idx) if ato_idx is not None else ""
     )
     st.echarts_chart(option, height=height, key=key, alt=takeaway)
 
@@ -87,14 +88,14 @@ def render_loss_curve(
 
     val_series: dict = {
         "type": "line",
-        "name": "Validation MSE",
+        "name": t("charts.val_mse"),
         "encode": {"x": "epoch_label", "y": "val_mse"},
     }
     if best_epoch is not None:
         val_series["markLine"] = {
             "symbol": ["none", "none"],
             "lineStyle": {"type": "dashed", "color": "#059669"},
-            "label": {"formatter": f"En iyi epoch ({best_epoch})"},
+            "label": {"formatter": t("charts.best_epoch_label", epoch=best_epoch)},
             "data": [{"xAxis": str(best_epoch)}],
         }
 
@@ -103,12 +104,12 @@ def render_loss_curve(
         "legend": {"top": 0},
         "grid": {"left": 56, "right": 24, "top": 36, "bottom": 40},
         "dataset": {"source": hist_df},
-        "xAxis": {"type": "category", "name": "Epoch", "nameLocation": "middle", "nameGap": 24},
+        "xAxis": {"type": "category", "name": t("charts.epoch_axis"), "nameLocation": "middle", "nameGap": 24},
         "yAxis": {"type": "value", "name": "MSE"},
         "series": [
             {
                 "type": "line",
-                "name": "Train MSE",
+                "name": t("charts.train_mse"),
                 "encode": {"x": "epoch_label", "y": "train_mse"},
             },
             val_series,
@@ -118,7 +119,7 @@ def render_loss_curve(
         option,
         height=height,
         key=key,
-        alt=f"Eğitim ve doğrulama MSE kayıp eğrisi, {len(hist_df)} epoch boyunca",
+        alt=t("charts.loss_curve_alt", epochs=len(hist_df)),
     )
 
 
@@ -132,7 +133,10 @@ def render_error_distribution(
     key: str = "error_dist",
 ) -> None:
     """Render binned histogram comparing Validation (normal) vs Test anomaly scores."""
-    x_axis_name = "Mahalanobis Aralığı" if scoring_mode.lower() == "mahalanobis" else "MSE Aralığı"
+    x_axis_name = t("charts.mahalanobis_range") if scoring_mode.lower() == "mahalanobis" else t("charts.mse_range")
+    val_series_name = t("charts.val_normal_series")
+    test_series_name = t("charts.test_series")
+
     combined = np.concatenate([val_errors, test_errors])
     lo = float(np.min(combined))
     hi = float(np.percentile(combined, 99.5))
@@ -147,12 +151,11 @@ def render_error_distribution(
     dist_df = pd.DataFrame(
         {
             "bin": labels,
-            "Validation (Normal)": val_counts.astype(int),
-            "Test": test_counts.astype(int),
+            "val_count": val_counts.astype(int),
+            "test_count": test_counts.astype(int),
         }
     )
 
-    # Locate the closest bin label for the threshold markLine
     thresh_idx = int(np.clip(np.searchsorted(edges, threshold) - 1, 0, bins - 1))
 
     option = {
@@ -166,23 +169,23 @@ def render_error_distribution(
             "nameLocation": "middle",
             "nameGap": 30,
         },
-        "yAxis": {"type": "value", "name": "Pencere Sayısı"},
+        "yAxis": {"type": "value", "name": t("charts.window_count_axis")},
         "series": [
             {
                 "type": "bar",
-                "name": "Validation (Normal)",
-                "encode": {"x": "bin", "y": "Validation (Normal)"},
+                "name": val_series_name,
+                "encode": {"x": "bin", "y": "val_count"},
                 "markLine": {
                     "symbol": ["none", "none"],
                     "lineStyle": {"type": "dashed", "width": 2, "color": "#DC2626"},
-                    "label": {"formatter": f"Eşik ≈ {threshold:.3f}"},
+                    "label": {"formatter": t("charts.threshold_approx", threshold=threshold)},
                     "data": [{"xAxis": labels[thresh_idx]}],
                 },
             },
             {
                 "type": "bar",
-                "name": "Test",
-                "encode": {"x": "bin", "y": "Test"},
+                "name": test_series_name,
+                "encode": {"x": "bin", "y": "test_count"},
             },
         ],
     }
@@ -190,7 +193,7 @@ def render_error_distribution(
         option,
         height=height,
         key=key,
-        alt="Doğrulama ve test yeniden yapılandırma hata dağılımı karşılaştırması",
+        alt=t("charts.error_dist_alt"),
     )
 
 
@@ -211,23 +214,23 @@ def render_sigma_sensitivity(
         "legend": {"top": 0},
         "grid": {"left": 56, "right": 24, "top": 36, "bottom": 40},
         "dataset": {"source": df},
-        "xAxis": {"type": "category", "name": "Sigma (σ)", "nameLocation": "middle", "nameGap": 24},
-        "yAxis": {"type": "value", "name": "Oran (%)"},
+        "xAxis": {"type": "category", "name": t("charts.sigma_axis"), "nameLocation": "middle", "nameGap": 24},
+        "yAxis": {"type": "value", "name": t("charts.rate_pct_axis")},
         "series": [
             {
                 "type": "line",
-                "name": "Yanlış Alarm Oranı (FAR %)",
+                "name": t("charts.far_series"),
                 "encode": {"x": "sigma_label", "y": "far_pct"},
                 "markLine": {
                     "symbol": ["none", "none"],
                     "lineStyle": {"type": "dashed", "color": "#1D4ED8"},
-                    "label": {"formatter": f"Seçili σ={current_sigma:.1f}"},
+                    "label": {"formatter": t("charts.selected_sigma_label", sigma=current_sigma)},
                     "data": [{"xAxis": closest_label}],
                 },
             },
             {
                 "type": "line",
-                "name": "ATO Tespit (%)",
+                "name": t("charts.ato_detect_series"),
                 "step": "end",
                 "encode": {"x": "sigma_label", "y": "ato_detected"},
             },
@@ -237,7 +240,7 @@ def render_sigma_sensitivity(
         option,
         height=height,
         key=key,
-        alt="Sigma eşiği değişimine göre yanlış alarm oranı ve ATO tespit durumu",
+        alt=t("charts.sigma_sensitivity_alt"),
     )
 
 
@@ -251,7 +254,7 @@ def render_split_breakdown(
     """Render chronological Train / Val / Test split sizes as a horizontal bar chart."""
     df = pd.DataFrame(
         {
-            "split": ["Train (Normal)", "Validation (Normal)", "Test (Buffer + ATO)"],
+            "split": [t("charts.split_train"), t("charts.split_val"), t("charts.split_test")],
             "sessions": [train_rows, val_rows, test_rows],
         }
     )
@@ -259,12 +262,12 @@ def render_split_breakdown(
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "grid": {"left": 140, "right": 32, "top": 12, "bottom": 28},
         "dataset": {"source": df},
-        "xAxis": {"type": "value", "name": "Oturum"},
+        "xAxis": {"type": "value", "name": t("charts.session_axis")},
         "yAxis": {"type": "category", "inverse": True},
         "series": [
             {
                 "type": "bar",
-                "name": "Oturum Sayısı",
+                "name": t("charts.session_count_series"),
                 "encode": {"x": "sessions", "y": "split"},
                 "label": {"show": True, "position": "right"},
             }
@@ -274,5 +277,5 @@ def render_split_breakdown(
         option,
         height=height,
         key=key,
-        alt=f"Kronolojik veri bölünmesi: Train {train_rows}, Validation {val_rows}, Test {test_rows} oturum",
+        alt=t("charts.split_breakdown_alt", train=train_rows, val=val_rows, test=test_rows),
     )

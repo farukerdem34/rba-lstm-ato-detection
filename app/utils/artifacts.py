@@ -11,6 +11,11 @@ import pandas as pd
 import polars as pl
 import streamlit as st
 
+from app.utils.i18n import (
+    format_explanation_summary_localized,
+    t,
+    translate_rule_text,
+)
 from core.decision import (
     DecisionConfig,
     build_feature_rows_from_scaled,
@@ -18,7 +23,7 @@ from core.decision import (
     summarize_decisions,
 )
 from core.evaluate import compute_test_errors, compute_threshold_sweep, evaluate_predictions
-from core.explain import explain_all_windows, format_explanation_summary, load_scaler
+from core.explain import explain_all_windows, load_scaler
 from core.extract import list_all_user_ids, list_candidate_users
 from core.preprocess import build_features, compute_split_indices
 
@@ -66,7 +71,7 @@ def has_model_artifacts(model_dir: str | None = DEFAULT_MODEL_DIR) -> bool:
     return all(os.path.isfile(os.path.join(model_dir, name)) for name in required)
 
 
-@st.cache_data(show_spinner="Aday kullanıcılar taranıyor...")
+@st.cache_data(show_spinner=False)
 def load_candidate_users(
     csv_path: str,
     min_logins: int = 100,
@@ -76,19 +81,19 @@ def load_candidate_users(
     return list_candidate_users(csv_path, min_logins=min_logins, top_k=top_k).to_pandas()
 
 
-@st.cache_data(show_spinner="Tüm kullanıcılar taranıyor...")
+@st.cache_data(show_spinner=False)
 def load_all_user_ids(csv_path: str) -> np.ndarray:
     """Scan RBA CSV for all unique User IDs and cache them as a compact int64 array."""
     return list_all_user_ids(csv_path).to_numpy()
 
 
-@st.cache_data(show_spinner="Kullanıcı oturumları yükleniyor...")
+@st.cache_data(show_spinner=False)
 def load_user_parquet(parquet_path: str) -> pl.DataFrame:
     """Load a single-user Parquet file."""
     return pl.read_parquet(parquet_path)
 
 
-@st.cache_data(show_spinner="Nedensel öznitelikler hesaplanıyor...")
+@st.cache_data(show_spinner=False)
 def load_engineered_features(
     parquet_path: str,
     fail_window: int = 5,
@@ -113,7 +118,7 @@ def load_model_config(model_dir: str = DEFAULT_MODEL_DIR) -> dict:
         return json.load(f)
 
 
-@st.cache_data(show_spinner="Test pencereleri değerlendiriliyor...")
+@st.cache_data(show_spinner=False)
 def load_evaluation_bundle(
     processed_dir: str = DEFAULT_PROCESSED_DIR,
     model_dir: str = DEFAULT_MODEL_DIR,
@@ -176,9 +181,10 @@ def build_test_window_table(
     n_windows = len(test_errors)
     reason_summaries = []
     for dec, reasons in zip(decisions, explanations):
-        summary = format_explanation_summary(reasons, max_items=3)
+        summary = format_explanation_summary_localized(reasons, max_items=3)
         if dec["triggered_rules"]:
-            summary = f"{summary} | {'; '.join(dec['triggered_rules'])}"
+            localized_rules = [translate_rule_text(r) for r in dec["triggered_rules"]]
+            summary = f"{summary} | {'; '.join(localized_rules)}"
         reason_summaries.append(summary)
 
     window_df = pd.DataFrame(
@@ -299,7 +305,7 @@ def compute_sigma_sweep(
             "far_pct": r["far_pct"],
             "flagged_count": r["flagged_count"],
             "ato_detected": 100.0 if r["detected"] else 0.0,
-            "ato_status": "Tespit edildi" if r["detected"] else "Kaçırıldı",
+            "ato_status": t("common.detected") if r["detected"] else t("common.missed"),
             "f2_score": r["f2_score"],
             "f05_score": r["f05_score"],
         }

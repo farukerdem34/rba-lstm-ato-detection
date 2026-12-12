@@ -14,18 +14,32 @@ from app.utils.artifacts import (
     has_processed_artifacts,
 )
 from app.utils.glossary import TERMS
+from app.utils.i18n import (
+    DEFAULT_LANG,
+    SUPPORTED_LANGUAGES,
+    format_pct,
+    language_display_name,
+    normalize_lang,
+    t,
+)
 
 
 def init_shared_state() -> None:
     """Initialize global session state keys once per session (never auto-selects a user)."""
+    query_lang = st.query_params.get("lang")
+    initial_lang = normalize_lang(query_lang) if query_lang else DEFAULT_LANG
+
     defaults = {
         "data_dir": DEFAULT_DATA_DIR,
         "selected_parquet": None,
         "sigma": 3.0,
+        "lang": initial_lang,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+    st.session_state.lang = normalize_lang(st.session_state.get("lang"))
 
     parquets = discover_parquet_files(st.session_state.data_dir)
     if st.session_state.selected_parquet not in parquets:
@@ -54,7 +68,7 @@ def card_header(
 
 def render_parquet_selector(
     key: str,
-    label: str = "Kullanıcı Parquet dosyası",
+    label: str | None = None,
 ) -> str | None:
     """Render a single-source-of-truth Parquet selector bound to session_state.selected_parquet."""
     parquets = discover_parquet_files(st.session_state.data_dir)
@@ -67,10 +81,10 @@ def render_parquet_selector(
     idx = parquets.index(current) if current in parquets else None
 
     chosen = st.selectbox(
-        label,
+        label if label is not None else t("common.parquet_selector_label"),
         options=parquets,
         index=idx,
-        placeholder="data/ klasöründen bir Parquet dosyası seçin...",
+        placeholder=t("common.parquet_selector_placeholder"),
         format_func=lambda p: labels[p],
         key=key,
     )
@@ -79,37 +93,58 @@ def render_parquet_selector(
 
 
 def render_workspace_sidebar() -> None:
-    """Render read-only workspace status scoped to the currently selected Parquet file."""
+    """Render language selector and read-only workspace status scoped to the selected Parquet."""
     with st.sidebar:
-        st.subheader("Çalışma alanı", anchor=False)
+        st.segmented_control(
+            t("sidebar.language_label"),
+            options=list(SUPPORTED_LANGUAGES),
+            format_func=language_display_name,
+            required=True,
+            key="lang",
+            width="stretch",
+        )
+        st.divider()
+        st.subheader(t("sidebar.title"), anchor=False)
 
         selected = st.session_state.selected_parquet
         parquets = discover_parquet_files(st.session_state.data_dir)
 
         if selected and os.path.isfile(selected):
-            st.markdown(f"**Aktif veri:** `{os.path.basename(selected)}`")
+            st.markdown(t("sidebar.active_data", name=os.path.basename(selected)))
         else:
             st.caption(
-                f"Aktif veri seçilmedi (`data/` içinde {len(parquets)} dosya mevcut)."
+                t("sidebar.no_active_data_some", count=len(parquets))
                 if parquets
-                else "Henüz `data/` içinde `.parquet` dosyası yok."
+                else t("sidebar.no_active_data_none")
             )
 
         st.divider()
-        st.markdown("**Seçili kullanıcı boru hattı**")
+        st.markdown(t("sidebar.pipeline_heading"))
 
         processed_dir, model_dir = artifact_dirs_for_parquet(selected)
         data_ok = bool(selected and os.path.isfile(selected))
         proc_ok = has_processed_artifacts(processed_dir)
         model_ok = has_model_artifacts(model_dir)
 
-        _status_row("1. Parquet seçimi", data_ok, "Seçildi" if data_ok else "Bekliyor")
-        _status_row("2. Ön işleme", proc_ok, "Hazır" if proc_ok else "Eksik")
-        _status_row("3. LSTM modeli", model_ok, "Hazır" if model_ok else "Eksik")
+        _status_row(
+            t("sidebar.step_parquet"),
+            data_ok,
+            t("sidebar.status_selected") if data_ok else t("sidebar.status_waiting"),
+        )
+        _status_row(
+            t("sidebar.step_preprocess"),
+            proc_ok,
+            t("sidebar.status_ready") if proc_ok else t("sidebar.status_missing"),
+        )
+        _status_row(
+            t("sidebar.step_model"),
+            model_ok,
+            t("sidebar.status_ready") if model_ok else t("sidebar.status_missing"),
+        )
 
         st.divider()
         st.caption(
-            "Veri sızıntısı önleme aktif",
+            t("sidebar.leakage_guard"),
             help=TERMS["data_leakage"],
         )
 
@@ -131,20 +166,20 @@ def render_kpi_metrics(metrics: dict) -> None:
     )
     pr_auc_str = f"{metrics['pr_auc']:.4f}" if metrics["pr_auc"] is not None else "—"
     roc_auc_str = f"{metrics['roc_auc']:.4f}" if metrics["roc_auc"] is not None else "—"
-    far_str = f"%{metrics['far'] * 100:.2f}"
+    far_str = format_pct(metrics["far"] * 100.0, decimals=2)
     has_ato = metrics["ato_idx"] is not None
     status_str = (
-        "Tespit edildi"
+        t("common.detected")
         if metrics["detected"]
-        else ("Kaçırıldı" if has_ato else "ATO yok")
+        else (t("common.missed") if has_ato else t("common.no_ato"))
     )
     status_delta = (
-        f"Skor {metrics['ato_score']:.4f} > Eşik {metrics['threshold']:.4f}"
+        t("kpi.ato_status_detected_delta", score=metrics["ato_score"], threshold=metrics["threshold"])
         if metrics["ato_score"] is not None and metrics["detected"]
         else (
-            f"Skor {metrics['ato_score']:.4f} ≤ Eşik {metrics['threshold']:.4f}"
+            t("kpi.ato_status_missed_delta", score=metrics["ato_score"], threshold=metrics["threshold"])
             if metrics["ato_score"] is not None
-            else "ATO etiketi yok"
+            else t("kpi.ato_status_no_label")
         )
     )
     status_delta_color = (
@@ -153,16 +188,16 @@ def render_kpi_metrics(metrics: dict) -> None:
 
     ato_pct = metrics.get("ato_percentile")
     pct_delta = (
-        f"Yüzdelik: %{ato_pct * 100:.1f} · Eşik: {metrics['threshold']:.4f}"
+        t("kpi.ato_rank_pct_delta", pct=ato_pct * 100.0, threshold=metrics["threshold"])
         if ato_pct is not None
-        else f"Eşik: {metrics['threshold']:.4f}"
+        else t("kpi.ato_rank_threshold_delta", threshold=metrics["threshold"])
     )
     f2_val = metrics.get("f2_score", 0.0)
     f05_val = metrics.get("f05_score", 0.0)
 
     with st.grid(3, gap="medium"):
         st.metric(
-            "ATO durumu",
+            t("kpi.ato_status"),
             status_str,
             status_delta,
             delta_color=status_delta_color,
@@ -171,7 +206,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             height="stretch",
         )
         st.metric(
-            "ATO sıralaması (Rank)",
+            t("kpi.ato_rank"),
             rank_str,
             pct_delta,
             delta_color="off",
@@ -180,36 +215,36 @@ def render_kpi_metrics(metrics: dict) -> None:
             height="stretch",
         )
         st.metric(
-            "PR-AUC",
+            t("kpi.pr_auc"),
             pr_auc_str,
-            "Dengesiz sınıf metriği",
+            t("kpi.pr_auc_delta"),
             delta_color="off",
             help=TERMS["pr_auc"],
             border=True,
             height="stretch",
         )
         st.metric(
-            "ROC-AUC",
+            t("kpi.roc_auc"),
             roc_auc_str,
-            "Sıralama ayrımı",
+            t("kpi.roc_auc_delta"),
             delta_color="off",
             help=TERMS["roc_auc"],
             border=True,
             height="stretch",
         )
         st.metric(
-            "Yanlış alarm (FAR)",
+            t("kpi.far"),
             far_str,
-            f"{metrics['false_alarms']} / {metrics['normal_count']} normal pencere",
+            t("kpi.far_delta", false_alarms=metrics["false_alarms"], normal_count=metrics["normal_count"]),
             delta_color="off",
             help=TERMS["far"],
             border=True,
             height="stretch",
         )
         st.metric(
-            "F2 / F0.5 skoru",
+            t("kpi.f_beta"),
             f"{f2_val:.3f} / {f05_val:.3f}",
-            "Hatırlama (F2) · Kesinlik (F0.5)",
+            t("kpi.f_beta_delta"),
             delta_color="off",
             help=TERMS["f_beta"],
             border=True,

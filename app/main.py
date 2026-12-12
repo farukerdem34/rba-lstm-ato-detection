@@ -11,6 +11,7 @@ if _PROJECT_ROOT not in sys.path:
 
 import streamlit as st
 
+from app.utils.i18n import t
 from app.utils.ui import init_shared_state, render_workspace_sidebar
 
 st.set_page_config(layout="wide")
@@ -21,21 +22,15 @@ page = st.navigation(
     [
         st.Page(
             "app_pages/model_studio.py",
-            title="Model ve analiz",
+            title=t("nav.model_studio_title"),
             icon=":material/shield:",
-            help=(
-                "data/ klasöründen Parquet seçin, ön işleme ve LSTM-Autoencoder eğitimini "
-                "çalıştırın, ATO tespit metriklerini ve anomali incelemesini tek ekranda yönetin."
-            ),
+            help=t("nav.model_studio_help"),
         ),
         st.Page(
             "app_pages/data_explorer.py",
-            title="Veri keşfi",
+            title=t("nav.data_explorer_title"),
             icon=":material/database:",
-            help=(
-                "RBA veri setinden tekil kullanıcı çıkarımı, sentetik kullanıcı üretimi, "
-                "kronolojik oturum incelemesi ve sızıntısız nedensel öznitelik önizlemesi."
-            ),
+            help=t("nav.data_explorer_help"),
         ),
     ],
     position="top",
