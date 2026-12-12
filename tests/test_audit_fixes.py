@@ -43,11 +43,19 @@ from core.synthetic import generate_synthetic_user
 from core.train import train_model
 
 
-def test_compute_split_indices_rejects_short_pre_ato_history_and_missing_ato() -> None:
-    # No ATO at all
-    no_ato = pl.DataFrame({"Is Account Takeover": [0] * 60})
-    with pytest.raises(ValueError, match="Is Account Takeover == 1"):
-        compute_split_indices(no_ato, seq_len=10, test_buffer=15)
+def test_compute_split_indices_handles_zero_ato_and_rejects_short_history() -> None:
+    # No ATO at all: splits chronologically using the tail as Test
+    no_ato = pl.DataFrame({"Is Account Takeover": [0] * 80})
+    no_ato_splits = compute_split_indices(no_ato, seq_len=10, train_ratio=0.8, test_buffer=20)
+    assert no_ato_splits["ato_idx"] is None
+    assert no_ato_splits["val_end_idx"] == 60
+    assert no_ato_splits["train_end_idx"] == 48
+    assert no_ato_splits["total_rows"] == 80
+
+    # Too few total rows without ATO still raises a clear error
+    short_no_ato = pl.DataFrame({"Is Account Takeover": [0] * 25})
+    with pytest.raises(ValueError, match="yetersiz"):
+        compute_split_indices(short_no_ato, seq_len=10, train_ratio=0.8, test_buffer=15)
 
     # ATO at index 15 cannot fit test_buffer=30 + train/val windows; must never leak ATO into train/val
     short_pre = pl.DataFrame({"Is Account Takeover": [0] * 15 + [1] + [0] * 34})
@@ -385,3 +393,64 @@ def test_list_all_user_ids_and_random_selection_includes_non_candidates(tmp_path
     pl.DataFrame(schema={"User ID": pl.Int64}).write_csv(empty_csv)
     with pytest.raises(ValueError, match="User ID"):
         select_random_user_id(str(empty_csv))
+
+
+def test_zero_ato_user_end_to_end_pipeline(tmp_path: Path) -> None:
+    df, pq_path = generate_synthetic_user(
+        num_logins=160,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=19,
+    )
+    zero_ato_pq = tmp_path / "user_no_ato.parquet"
+    df.with_columns(pl.lit(False).alias("Is Account Takeover")).write_parquet(zero_ato_pq)
+
+    params, summary = suggest_preprocess_params(str(zero_ato_pq))
+    assert "ATO içermeyen" in summary
+    assert params["test_buffer"] >= params["seq_len"]
+
+    proc_dir = tmp_path / "proc"
+    model_dir = tmp_path / "model"
+    meta = run_preprocessing(
+        str(zero_ato_pq),
+        output_dir=str(proc_dir),
+        seq_len=params["seq_len"],
+        train_ratio=params["train_ratio"],
+        test_buffer=params["test_buffer"],
+        fail_window=params["fail_window"],
+        fast_switch_sec=params["fast_switch_sec"],
+    )
+    assert meta["splits"]["ato_idx"] is None
+    assert meta["window_counts"]["test"] > 0
+
+    train_model(
+        data_dir=str(proc_dir),
+        output_dir=str(model_dir),
+        hidden_dim=8,
+        num_layers=1,
+        epochs=2,
+        device_arg="cpu",
+    )
+    bundle = compute_test_errors(data_dir=str(proc_dir), model_dir=str(model_dir))
+    metrics = evaluate_predictions(bundle["test_errors"], bundle["val_errors"], bundle["y_test"], sigma=3.0)
+    assert metrics["ato_idx"] is None
+    assert metrics["detected"] is False
+    assert metrics["roc_auc"] is None
+    assert metrics["pr_auc"] is None
+    assert 0.0 <= metrics["far"] <= 1.0
+
+    sigma_q, _ = find_optimal_sigma(
+        bundle["val_errors"],
+        bundle["test_errors"],
+        bundle["y_test"],
+        method="validation_quantile",
+    )
+    sigma_t, note_t = find_optimal_sigma(
+        bundle["val_errors"],
+        bundle["test_errors"],
+        bundle["y_test"],
+        method="test_far_constrained",
+    )
+    assert 1.0 <= sigma_q <= 5.0
+    assert 1.0 <= sigma_t <= 5.0
+    assert "ATO etiketi yok" in note_t
