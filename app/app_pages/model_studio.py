@@ -700,6 +700,7 @@ if analysis_view == "Genel bakış":
             threshold=metrics["threshold"],
             sigma=sigma,
             ato_idx=metrics["ato_idx"],
+            scoring_mode=str(scoring_mode),
             key="studio_anomaly_timeline",
         )
 
@@ -798,6 +799,7 @@ else:
                 eval_bundle["val_errors"],
                 eval_bundle["test_errors"],
                 threshold=metrics["threshold"],
+                scoring_mode=str(scoring_mode),
                 key="studio_error_dist",
             )
 
@@ -870,7 +872,7 @@ else:
             filtered_df = filtered_df[filtered_df["rba_tier"].isin(selected_tiers)]
 
         if sort_mode == "En yüksek skor":
-            filtered_df = filtered_df.sort_values("mse", ascending=False)
+            filtered_df = filtered_df.sort_values("score", ascending=False)
         else:
             filtered_df = filtered_df.sort_values("window_idx", ascending=True)
 

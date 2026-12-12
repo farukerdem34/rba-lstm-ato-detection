@@ -12,21 +12,27 @@ def render_anomaly_timeline(
     threshold: float,
     sigma: float,
     ato_idx: int | None = None,
+    scoring_mode: str = "mse",
     height: int = 380,
     key: str = "anomaly_timeline",
 ) -> None:
-    """Render test-set reconstruction errors with threshold and ATO highlight."""
-    chart_df = window_df[["window_idx", "mse", "status"]].copy()
+    """Render test-set anomaly scores with threshold and ATO highlight."""
+    score_col = "score" if "score" in window_df.columns else "mse"
+    is_maha = scoring_mode.lower() == "mahalanobis"
+    series_name = "Mahalanobis Mesafesi" if is_maha else "Reconstruction MSE"
+    y_axis_name = "Mahalanobis" if is_maha else "MSE"
+
+    chart_df = window_df[["window_idx", score_col, "status"]].copy()
     chart_df["window_label"] = chart_df["window_idx"].astype(str)
 
     series_item: dict = {
         "type": "line",
-        "name": "Reconstruction MSE",
+        "name": series_name,
         "showSymbol": False,
         "encode": {
             "x": "window_label",
-            "y": "mse",
-            "tooltip": ["window_idx", "mse", "status"],
+            "y": score_col,
+            "tooltip": ["window_idx", score_col, "status"],
         },
         "markLine": {
             "symbol": ["none", "none"],
@@ -37,7 +43,7 @@ def render_anomaly_timeline(
     }
 
     if ato_idx is not None and 0 <= ato_idx < len(chart_df):
-        ato_val = float(chart_df.loc[chart_df["window_idx"] == ato_idx, "mse"].iloc[0])
+        ato_val = float(chart_df.loc[chart_df["window_idx"] == ato_idx, score_col].iloc[0])
         series_item["markPoint"] = {
             "symbol": "pin",
             "symbolSize": 46,
@@ -57,13 +63,13 @@ def render_anomaly_timeline(
         "grid": {"left": 56, "right": 24, "top": 40, "bottom": 64},
         "dataset": {"source": chart_df},
         "xAxis": {"type": "category", "name": "Pencere", "nameLocation": "middle", "nameGap": 28},
-        "yAxis": {"type": "value", "name": "MSE"},
+        "yAxis": {"type": "value", "name": y_axis_name},
         "dataZoom": [{"type": "inside"}, {"type": "slider", "height": 20, "bottom": 8}],
         "series": [series_item],
     }
 
     takeaway = (
-        f"Test seti boyunca yeniden yapılandırma MSE değerleri; {sigma:.1f} sigma eşiği {threshold:.4f}"
+        f"Test seti boyunca {series_name} değerleri; {sigma:.1f} sigma eşiği {threshold:.4f}"
         + (f" ve ATO olayı {ato_idx}. pencerede" if ato_idx is not None else "")
     )
     st.echarts_chart(option, height=height, key=key, alt=takeaway)
@@ -120,11 +126,13 @@ def render_error_distribution(
     val_errors: np.ndarray,
     test_errors: np.ndarray,
     threshold: float,
+    scoring_mode: str = "mse",
     bins: int = 24,
     height: int = 320,
     key: str = "error_dist",
 ) -> None:
-    """Render binned histogram comparing Validation (normal) vs Test errors."""
+    """Render binned histogram comparing Validation (normal) vs Test anomaly scores."""
+    x_axis_name = "Mahalanobis Aralığı" if scoring_mode.lower() == "mahalanobis" else "MSE Aralığı"
     combined = np.concatenate([val_errors, test_errors])
     lo = float(np.min(combined))
     hi = float(np.percentile(combined, 99.5))
@@ -154,7 +162,7 @@ def render_error_distribution(
         "dataset": {"source": dist_df},
         "xAxis": {
             "type": "category",
-            "name": "MSE Aralığı",
+            "name": x_axis_name,
             "nameLocation": "middle",
             "nameGap": 30,
         },

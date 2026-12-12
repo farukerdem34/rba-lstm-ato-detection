@@ -178,7 +178,7 @@ def build_test_window_table(
     window_df = pd.DataFrame(
         {
             "window_idx": np.arange(n_windows, dtype=int),
-            "mse": np.round(test_errors, 6),
+            "score": np.round(test_errors, 6),
             "percentile_pct": np.round(percentiles * 100.0, 1),
             "rba_tier": [d["tier"] for d in decisions],
             "rule_escalated": [d["escalated"] for d in decisions],
@@ -259,39 +259,41 @@ def compute_sigma_sweep(
             sigma_max=6.0,
             steps=24,
         )
-        rows = [
-            {
-                "sigma": r["sigma"],
-                "threshold": round(r["threshold"], 5),
-                "far_pct": r["far_pct"],
-                "flagged_count": r["flagged_count"],
-                "ato_detected": 100.0 if r["detected"] else 0.0,
-                "ato_status": "Tespit edildi" if r["detected"] else "Kaçırıldı",
-                "f2_score": r["f2_score"],
-                "f05_score": r["f05_score"],
-            }
-            for r in raw_rows
-        ]
-        return pd.DataFrame(rows)
-
-    if sigmas is None:
-        sigmas = np.round(np.arange(0.5, 6.25, 0.25), 2)
-
-    rows = []
-    for s in sigmas:
-        m = evaluate_predictions(test_errors, val_errors, y_test, sigma=float(s))
-        rows.append(
-            {
-                "sigma": float(s),
-                "threshold": round(m["threshold"], 5),
-                "far_pct": round(m["far"] * 100.0, 2),
-                "flagged_count": m["flagged_count"],
-                "ato_detected": 100.0 if m["detected"] else 0.0,
-                "ato_status": "Tespit edildi" if m["detected"] else "Kaçırıldı",
-                "f2_score": round(m["f2_score"], 4),
-                "f05_score": round(m["f05_score"], 4),
-            }
+    elif sigmas is None:
+        raw_rows = compute_threshold_sweep(
+            test_errors,
+            val_errors,
+            y_test,
+            sampling="linear",
+            sigma_min=0.5,
+            sigma_max=6.0,
+            steps=23,
         )
+    else:
+        sig_arr = np.asarray(sigmas, dtype=np.float64)
+        raw_rows = compute_threshold_sweep(
+            test_errors,
+            val_errors,
+            y_test,
+            sampling="linear",
+            sigma_min=float(np.min(sig_arr)),
+            sigma_max=float(np.max(sig_arr)),
+            steps=max(2, len(sig_arr)),
+        )
+
+    rows = [
+        {
+            "sigma": r["sigma"],
+            "threshold": round(r["threshold"], 5),
+            "far_pct": r["far_pct"],
+            "flagged_count": r["flagged_count"],
+            "ato_detected": 100.0 if r["detected"] else 0.0,
+            "ato_status": "Tespit edildi" if r["detected"] else "Kaçırıldı",
+            "f2_score": r["f2_score"],
+            "f05_score": r["f05_score"],
+        }
+        for r in raw_rows
+    ]
     return pd.DataFrame(rows)
 
 
