@@ -11,6 +11,12 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from core.decision import (
+    DecisionConfig,
+    build_feature_rows_from_scaled,
+    decide_batch,
+    summarize_decisions,
+)
 from core.evaluate import compute_test_errors, evaluate_predictions, save_anomaly_plot
 from core.explain import explain_all_windows, format_explanation_summary, load_scaler
 
@@ -28,6 +34,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="Anomali skorlama modu (varsayılan: mse)",
     )
     parser.add_argument("--f-beta", type=float, default=2.0, help="Tamamlayıcı F-beta metriği için beta katsayısı")
+    parser.add_argument(
+        "--decision-mode",
+        type=str,
+        default="sigma",
+        choices=["sigma", "percentile"],
+        help="4 kademeli karar motoru eşik modu (varsayılan: sigma)",
+    )
+    parser.add_argument(
+        "--no-rule-escalation",
+        action="store_true",
+        help="Deterministik RBA kural eskalasyonunu devre dışı bırak",
+    )
     parser.add_argument("--plot-path", type=str, default="artifacts/anomaly_scores.png", help="Grafiğin kaydedileceği yol")
     parser.add_argument("--no-show", action="store_true", help="Grafik penceresini açmadan sadece diske kaydet")
 
@@ -46,15 +64,38 @@ def run(args: argparse.Namespace) -> None:
     metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=args.sigma, f_beta=args.f_beta)
     threshold = metrics["threshold"]
 
+    scaler = load_scaler(args.data_dir)
+    feature_rows = build_feature_rows_from_scaled(
+        eval_bundle["test_last_inputs"],
+        eval_bundle["meta"]["num_cols"],
+        scaler=scaler,
+    )
+    decision_cfg = DecisionConfig(
+        mode=args.decision_mode,
+        sigma_alert=args.sigma,
+        enable_rule_escalation=not args.no_rule_escalation,
+    )
+    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
+    tier_summary = summarize_decisions(decisions)
+
     print(f"Skorlama Modu            : {eval_bundle['scoring_mode'].upper()}")
     print(f"Belirlenen Anomali Eşiği (Mean + {args.sigma}*Std): {threshold:.4f}")
     print(f"Yanlış Alarm Oranı (FAR): %{metrics['far'] * 100:.2f}")
+    print(
+        f"RBA Karar Dağılımı      : ALLOW={tier_summary['ALLOW']} | MFA={tier_summary['MFA']} "
+        f"| ALERT={tier_summary['ALERT']} | BLOCK={tier_summary['BLOCK']} "
+        f"(Kural Eskalasyonu: {tier_summary['escalated']})"
+    )
 
     if metrics["ato_idx"] is not None:
+        ato_dec = decisions[metrics["ato_idx"]]
         print("\n--- ATO TESPİT SONUÇLARI ---")
         print(f"ATO Penceresi İndeksi   : {metrics['ato_idx']}")
         print(f"ATO Penceresi Skoru     : {metrics['ato_score']:.4f}")
         print(f"ATO Anomali Yüzdeliği   : %{metrics['ato_percentile'] * 100:.1f}")
+        print(f"ATO RBA Kararı          : {ato_dec['tier_label']} (ML: {ato_dec['ml_tier']})")
+        if ato_dec["triggered_rules"]:
+            print(f"Tetiklenen Kurallar     : {'; '.join(ato_dec['triggered_rules'])}")
         print(f"ATO Sıralaması (Rank)   : {metrics['rank']} / {metrics['total_windows']}")
         print(f"Eşiği Geçti mi?         : {'Evet' if metrics['detected'] else 'Hayır'}")
 
@@ -63,7 +104,6 @@ def run(args: argparse.Namespace) -> None:
             print(f"PR-AUC                  : {metrics['pr_auc']:.4f}")
             print(f"F2 / F0.5 Skoru         : {metrics['f2_score']:.4f} / {metrics['f05_score']:.4f}")
 
-        scaler = load_scaler(args.data_dir)
         explanations = explain_all_windows(
             eval_bundle["test_last_sq_errors"],
             eval_bundle["meta"]["num_cols"],
