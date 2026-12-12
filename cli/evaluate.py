@@ -70,9 +70,9 @@ def run(args: argparse.Namespace) -> None:
         eval_bundle["meta"]["num_cols"],
         scaler=scaler,
     )
-    decision_cfg = DecisionConfig(
+    decision_cfg = DecisionConfig.from_sigma(
+        args.sigma,
         mode=args.decision_mode,
-        sigma_alert=args.sigma,
         enable_rule_escalation=not args.no_rule_escalation,
     )
     decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)

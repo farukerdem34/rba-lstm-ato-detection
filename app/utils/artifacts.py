@@ -148,9 +148,9 @@ def build_test_window_table(
         num_cols,
         scaler=scaler,
     )
-    decision_cfg = DecisionConfig(
+    decision_cfg = DecisionConfig.from_sigma(
+        sigma,
         mode=decision_mode,
-        sigma_alert=sigma,
         enable_rule_escalation=enable_rule_escalation,
     )
     decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)

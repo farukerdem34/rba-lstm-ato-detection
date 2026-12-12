@@ -40,6 +40,40 @@ class DecisionConfig:
     pct_block: float = 0.995
     enable_rule_escalation: bool = True
 
+    def __post_init__(self) -> None:
+        if not (self.sigma_mfa < self.sigma_alert < self.sigma_block):
+            raise ValueError(
+                f"Sigma eşikleri artan sırada olmalıdır: "
+                f"sigma_mfa ({self.sigma_mfa}) < sigma_alert ({self.sigma_alert}) < sigma_block ({self.sigma_block})."
+            )
+        if not (0.0 < self.pct_mfa < self.pct_alert < self.pct_block <= 1.0):
+            raise ValueError(
+                f"Yüzdelik eşikleri (0, 1] aralığında artan sırada olmalıdır: "
+                f"pct_mfa ({self.pct_mfa}) < pct_alert ({self.pct_alert}) < pct_block ({self.pct_block})."
+            )
+
+    @classmethod
+    def from_sigma(
+        cls,
+        sigma: float,
+        *,
+        mode: str = "sigma",
+        enable_rule_escalation: bool = True,
+    ) -> "DecisionConfig":
+        """Build a valid 4-tier config centered on sigma_alert=sigma."""
+        sigma_alert = float(sigma)
+        sigma_mfa = round(max(sigma_alert * 0.5, sigma_alert - 1.0), 4)
+        if sigma_mfa >= sigma_alert:
+            sigma_mfa = round(sigma_alert - 0.1, 4)
+        sigma_block = round(sigma_alert + 1.5, 4)
+        return cls(
+            mode=mode,
+            sigma_mfa=sigma_mfa,
+            sigma_alert=sigma_alert,
+            sigma_block=sigma_block,
+            enable_rule_escalation=enable_rule_escalation,
+        )
+
 
 def _ml_tier_from_score(
     score: float,
@@ -170,14 +204,15 @@ def build_feature_rows_from_scaled(
     test_last_inputs: np.ndarray,
     num_cols: list[str],
     scaler: Any | None = None,
-) -> list[dict[str, float]]:
-    """Reconstruct per-window last-step feature dicts from scaled inputs for rule evaluation."""
-    arr = np.asarray(test_last_inputs, dtype=np.float64)
-    if scaler is not None:
-        try:
-            arr = scaler.inverse_transform(arr)
-        except Exception:
-            pass
+) -> list[dict[str, float]] | None:
+    """Reconstruct per-window last-step feature dicts from scaled inputs for rule evaluation.
+
+    Returns None when scaler is unavailable so raw-threshold rules are skipped rather than
+    evaluating Z-scores against raw feature thresholds.
+    """
+    if scaler is None:
+        return None
+    arr = scaler.inverse_transform(np.asarray(test_last_inputs, dtype=np.float64))
     return [
         {col: float(arr[i, j]) for j, col in enumerate(num_cols)}
         for i in range(len(arr))
