@@ -13,18 +13,52 @@ from torch.utils.data import DataLoader
 from core.model import LSTMAutoencoder, RBADataset
 
 
+def compute_empirical_percentiles(
+    scores: np.ndarray,
+    val_scores: np.ndarray,
+) -> np.ndarray:
+    """Map anomaly scores to [0, 1] empirical percentiles against normal validation scores."""
+    val_sorted = np.sort(np.asarray(val_scores, dtype=np.float64))
+    if len(val_sorted) == 0:
+        return np.zeros(len(scores), dtype=np.float64)
+    ranks = np.searchsorted(val_sorted, np.asarray(scores, dtype=np.float64), side="right")
+    return ranks.astype(np.float64) / float(len(val_sorted))
+
+
+def compute_f_beta(y_true: np.ndarray, y_pred: np.ndarray, beta: float = 2.0) -> tuple[float, float, float]:
+    """Return (f_beta, precision, recall) safely for imbalanced binary predictions."""
+    y_t = np.asarray(y_true, dtype=int)
+    y_p = np.asarray(y_pred, dtype=int)
+    tp = int(np.sum((y_t == 1) & (y_p == 1)))
+    fp = int(np.sum((y_t == 0) & (y_p == 1)))
+    fn = int(np.sum((y_t == 1) & (y_p == 0)))
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    beta_sq = beta * beta
+    denom = beta_sq * precision + recall
+    f_score = (1.0 + beta_sq) * precision * recall / denom if denom > 0.0 else 0.0
+    return float(f_score), float(precision), float(recall)
+
+
 def compute_test_errors(
     data_dir: str = "artifacts/processed",
     model_dir: str = "artifacts/model",
     batch_size: int = 32,
+    scoring_mode: str = "mse",
 ) -> dict:
+    mode = scoring_mode.lower()
+    if mode not in ("mse", "mahalanobis"):
+        raise ValueError(f"Desteklenmeyen scoring_mode: {scoring_mode!r}. 'mse' veya 'mahalanobis' olmalıdır.")
+
     with open(os.path.join(data_dir, "meta.json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
     with open(os.path.join(model_dir, "model_config.json"), "r", encoding="utf-8") as f:
         mcfg = json.load(f)
 
     test_data = torch.load(os.path.join(data_dir, "test.pt"), weights_only=True)
-    val_errors = np.load(os.path.join(model_dir, "val_errors.npy"))
+    val_mse_errors = np.load(os.path.join(model_dir, "val_errors.npy")).astype(np.float64)
+    stats_path = os.path.join(model_dir, "val_error_stats.npz")
+    has_maha_stats = os.path.exists(stats_path)
 
     model = LSTMAutoencoder(
         num_dim=len(meta["num_cols"]),
@@ -32,6 +66,7 @@ def compute_test_errors(
         hidden_dim=mcfg["hidden_dim"],
         num_layers=mcfg["num_layers"],
         dropout=mcfg["dropout"],
+        rnn_type=mcfg.get("rnn_type", "lstm"),
     )
     model.load_state_dict(
         torch.load(os.path.join(model_dir, "best_model.pt"), map_location="cpu", weights_only=True)
@@ -44,16 +79,51 @@ def compute_test_errors(
         shuffle=False,
     )
 
-    test_errors = []
+    test_mse_list = []
+    last_residuals_list = []
+    last_sq_errors_list = []
+    last_inputs_list = []
     with torch.no_grad():
         for batch_num, batch_cat in test_loader:
             recon = model(batch_num, batch_cat)
             err = torch.mean((recon - batch_num) ** 2, dim=[1, 2])
-            test_errors.extend(err.numpy())
+            test_mse_list.extend(err.numpy())
+            last_res = recon[:, -1, :] - batch_num[:, -1, :]
+            last_residuals_list.append(last_res.numpy())
+            last_sq_errors_list.append((last_res ** 2).numpy())
+            last_inputs_list.append(batch_num[:, -1, :].numpy())
+
+    test_mse_errors = np.array(test_mse_list, dtype=np.float64)
+    test_last_residuals = np.concatenate(last_residuals_list, axis=0).astype(np.float64)
+    test_last_sq_errors = np.concatenate(last_sq_errors_list, axis=0).astype(np.float64)
+    test_last_inputs = np.concatenate(last_inputs_list, axis=0).astype(np.float64)
+
+    if mode == "mahalanobis":
+        if not has_maha_stats:
+            raise FileNotFoundError(
+                f"Mahalanobis skorlaması için '{stats_path}' bulunamadı. "
+                "Lütfen modeli yeniden eğitin veya --scoring-mode mse kullanın."
+            )
+        stats = np.load(stats_path)
+        mu = stats["mu"].astype(np.float64)
+        precision = stats["precision"].astype(np.float64)
+        val_errors = stats["val_mahalanobis"].astype(np.float64)
+        diff = test_last_residuals - mu
+        test_errors = np.maximum(np.einsum("ij,jk,ik->i", diff, precision, diff), 0.0)
+    else:
+        test_errors = test_mse_errors
+        val_errors = val_mse_errors
 
     return {
-        "test_errors": np.array(test_errors, dtype=np.float64),
-        "val_errors": np.array(val_errors, dtype=np.float64),
+        "test_errors": test_errors,
+        "val_errors": val_errors,
+        "test_mse_errors": test_mse_errors,
+        "val_mse_errors": val_mse_errors,
+        "test_last_residuals": test_last_residuals,
+        "test_last_sq_errors": test_last_sq_errors,
+        "test_last_inputs": test_last_inputs,
+        "scoring_mode": mode,
+        "has_mahalanobis_stats": has_maha_stats,
         "y_test": test_data["y"].numpy().astype(int),
         "meta": meta,
         "model_config": mcfg,
@@ -65,11 +135,13 @@ def evaluate_predictions(
     val_errors: np.ndarray,
     y_test: np.ndarray,
     sigma: float = 3.0,
+    f_beta: float = 2.0,
 ) -> dict:
     val_mean = float(np.mean(val_errors))
     val_std = float(np.std(val_errors))
     threshold = float(val_mean + sigma * val_std)
     preds = (test_errors > threshold).astype(int)
+    percentiles = compute_empirical_percentiles(test_errors, val_errors)
 
     normal_count = int(np.sum(y_test == 0))
     false_alarms = int(np.sum((preds == 1) & (y_test == 0)))
@@ -79,6 +151,7 @@ def evaluate_predictions(
     has_ato = len(ato_indices) > 0
     ato_idx = int(ato_indices[0]) if has_ato else None
     ato_score = float(test_errors[ato_idx]) if ato_idx is not None else None
+    ato_percentile = float(percentiles[ato_idx]) if ato_idx is not None else None
     rank = int(np.sum(test_errors > ato_score) + 1) if ato_score is not None else None
     detected = bool(ato_score > threshold) if ato_score is not None else False
 
@@ -86,12 +159,17 @@ def evaluate_predictions(
     roc_auc = float(roc_auc_score(y_test, test_errors)) if has_both_classes else None
     pr_auc = float(average_precision_score(y_test, test_errors)) if has_both_classes else None
 
+    f_beta_val, precision, recall = compute_f_beta(y_test, preds, beta=f_beta)
+    f2_score, _, _ = compute_f_beta(y_test, preds, beta=2.0)
+    f05_score, _, _ = compute_f_beta(y_test, preds, beta=0.5)
+
     return {
         "sigma": sigma,
         "val_mean": val_mean,
         "val_std": val_std,
         "threshold": threshold,
         "preds": preds,
+        "percentiles": percentiles,
         "normal_count": normal_count,
         "false_alarms": false_alarms,
         "far": float(far),
@@ -100,11 +178,57 @@ def evaluate_predictions(
         "ato_indices": ato_indices.tolist(),
         "ato_idx": ato_idx,
         "ato_score": ato_score,
+        "ato_percentile": ato_percentile,
         "rank": rank,
         "detected": detected,
         "roc_auc": roc_auc,
         "pr_auc": pr_auc,
+        "precision": precision,
+        "recall": recall,
+        "f_beta_param": float(f_beta),
+        "f_beta": f_beta_val,
+        "f2_score": f2_score,
+        "f05_score": f05_score,
     }
+
+
+def compute_threshold_sweep(
+    test_errors: np.ndarray,
+    val_errors: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    sampling: str = "linear",
+    sigma_min: float = 0.5,
+    sigma_max: float = 6.0,
+    steps: int = 56,
+) -> list[dict]:
+    """Sweep anomaly thresholds linearly in sigma or logarithmically over score range."""
+    val_mean = float(np.mean(val_errors))
+    val_std = float(np.std(val_errors))
+    eps = 1e-9
+
+    if sampling == "log":
+        low = max(val_mean + sigma_min * val_std, float(np.min(test_errors)), eps)
+        high = max(val_mean + sigma_max * val_std, float(np.max(test_errors)) * 1.05, low * 2.0)
+        thresholds = np.geomspace(low, high, num=max(2, steps))
+        sigmas = (thresholds - val_mean) / max(val_std, eps)
+    else:
+        sigmas = np.linspace(sigma_min, sigma_max, num=max(2, steps))
+        thresholds = val_mean + sigmas * val_std
+
+    rows: list[dict] = []
+    for s_val, thr in zip(sigmas, thresholds):
+        m = evaluate_predictions(test_errors, val_errors, y_test, sigma=float(s_val))
+        rows.append({
+            "sigma": round(float(s_val), 3),
+            "threshold": float(thr),
+            "far_pct": round(m["far"] * 100.0, 2),
+            "detected": m["detected"],
+            "flagged_count": m["flagged_count"],
+            "f2_score": round(m["f2_score"], 4),
+            "f05_score": round(m["f05_score"], 4),
+        })
+    return rows
 
 
 def save_anomaly_plot(
@@ -112,13 +236,15 @@ def save_anomaly_plot(
     metrics: dict,
     plot_path: str = "artifacts/anomaly_scores.png",
     show: bool = False,
+    scoring_mode: str = "mse",
 ) -> str:
-    """Save a static matplotlib reconstruction-error plot for test windows."""
+    """Save a static matplotlib anomaly-score plot for test windows."""
     import matplotlib.pyplot as plt
 
+    y_label = "Mahalanobis Mesafesi" if scoring_mode == "mahalanobis" else "MSE"
     os.makedirs(os.path.dirname(plot_path) or ".", exist_ok=True)
     plt.figure(figsize=(12, 5))
-    plt.plot(test_errors, label="Reconstruction Error", color="blue", alpha=0.7)
+    plt.plot(test_errors, label=f"Anomaly Score ({y_label})", color="blue", alpha=0.7)
     plt.axhline(
         metrics["threshold"],
         color="red",
@@ -134,9 +260,9 @@ def save_anomaly_plot(
             label="ATO Event",
             zorder=5,
         )
-    plt.title("Test Seti Anomali Skorları")
+    plt.title(f"Test Seti Anomali Skorları ({scoring_mode.upper()})")
     plt.xlabel("Zaman Adımı (Pencere İndeksi)")
-    plt.ylabel("MSE")
+    plt.ylabel(y_label)
     plt.legend()
     plt.grid(True)
     plt.savefig(plot_path, dpi=150, bbox_inches="tight")

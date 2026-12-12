@@ -19,19 +19,33 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model-dir", type=str, default="artifacts/model", help="Eğitilmiş model klasörü")
     parser.add_argument("--batch-size", type=int, default=32, help="Değerlendirme batch boyutu")
     parser.add_argument("--sigma", type=float, default=3.0, help="Eşik için standart sapma katsayısı (mean + sigma * std)")
+    parser.add_argument(
+        "--scoring-mode",
+        type=str,
+        default="mse",
+        choices=["mse", "mahalanobis"],
+        help="Anomali skorlama modu (varsayılan: mse)",
+    )
+    parser.add_argument("--f-beta", type=float, default=2.0, help="Tamamlayıcı F-beta metriği için beta katsayısı")
     parser.add_argument("--plot-path", type=str, default="artifacts/anomaly_scores.png", help="Grafiğin kaydedileceği yol")
     parser.add_argument("--no-show", action="store_true", help="Grafik penceresini açmadan sadece diske kaydet")
 
 
 def run(args: argparse.Namespace) -> None:
-    eval_bundle = compute_test_errors(args.data_dir, args.model_dir, batch_size=args.batch_size)
+    eval_bundle = compute_test_errors(
+        args.data_dir,
+        args.model_dir,
+        batch_size=args.batch_size,
+        scoring_mode=args.scoring_mode,
+    )
     test_errors = eval_bundle["test_errors"]
     val_errors = eval_bundle["val_errors"]
     y_test = eval_bundle["y_test"]
 
-    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=args.sigma)
+    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=args.sigma, f_beta=args.f_beta)
     threshold = metrics["threshold"]
 
+    print(f"Skorlama Modu            : {eval_bundle['scoring_mode'].upper()}")
     print(f"Belirlenen Anomali Eşiği (Mean + {args.sigma}*Std): {threshold:.4f}")
     print(f"Yanlış Alarm Oranı (FAR): %{metrics['far'] * 100:.2f}")
 
@@ -39,12 +53,14 @@ def run(args: argparse.Namespace) -> None:
         print("\n--- ATO TESPİT SONUÇLARI ---")
         print(f"ATO Penceresi İndeksi   : {metrics['ato_idx']}")
         print(f"ATO Penceresi Skoru     : {metrics['ato_score']:.4f}")
+        print(f"ATO Anomali Yüzdeliği   : %{metrics['ato_percentile'] * 100:.1f}")
         print(f"ATO Sıralaması (Rank)   : {metrics['rank']} / {metrics['total_windows']}")
         print(f"Eşiği Geçti mi?         : {'Evet' if metrics['detected'] else 'Hayır'}")
 
         if metrics["roc_auc"] is not None:
             print(f"ROC-AUC                 : {metrics['roc_auc']:.4f}")
             print(f"PR-AUC                  : {metrics['pr_auc']:.4f}")
+            print(f"F2 / F0.5 Skoru         : {metrics['f2_score']:.4f} / {metrics['f05_score']:.4f}")
     else:
         print("Test setinde ATO etiketi bulunamadı.")
 
@@ -53,6 +69,7 @@ def run(args: argparse.Namespace) -> None:
         metrics,
         plot_path=args.plot_path,
         show=not args.no_show,
+        scoring_mode=eval_bundle["scoring_mode"],
     )
     print(f"\nGrafik kaydedildi -> {plot_path}")
 
