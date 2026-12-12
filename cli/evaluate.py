@@ -12,6 +12,7 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.evaluate import compute_test_errors, evaluate_predictions, save_anomaly_plot
+from core.explain import explain_all_windows, format_explanation_summary, load_scaler
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -61,6 +62,17 @@ def run(args: argparse.Namespace) -> None:
             print(f"ROC-AUC                 : {metrics['roc_auc']:.4f}")
             print(f"PR-AUC                  : {metrics['pr_auc']:.4f}")
             print(f"F2 / F0.5 Skoru         : {metrics['f2_score']:.4f} / {metrics['f05_score']:.4f}")
+
+        scaler = load_scaler(args.data_dir)
+        explanations = explain_all_windows(
+            eval_bundle["test_last_sq_errors"],
+            eval_bundle["meta"]["num_cols"],
+            test_last_inputs=eval_bundle["test_last_inputs"],
+            scaler=scaler,
+            top_k=3,
+        )
+        ato_reasons = explanations[metrics["ato_idx"]]
+        print(f"Başlıca Nedenler (Top-3): {format_explanation_summary(ato_reasons)}")
     else:
         print("Test setinde ATO etiketi bulunamadı.")
 
