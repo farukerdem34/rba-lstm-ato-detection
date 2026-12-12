@@ -53,6 +53,16 @@ uv run src/evaluate.py \
   --no-show
 ```
 
+## Interactive Streamlit Demo
+
+Launch the multipage interactive demo to extract users, inspect causal features, train the LSTM-Autoencoder with live progress, and tune the anomaly threshold interactively:
+
+```bash
+uv run streamlit run streamlit_app.py
+```
+
+The demo is organized into four pages under `app_pages/` (`overview.py`, `data_explorer.py`, `training_lab.py`, `anomaly_inspector.py`) backed by shared utilities in `utils/` (`artifacts.py`, `charts.py`, `ui.py`) that reuse the `src/` pipeline directly without duplicating ML logic.
+
 ## Design Principles
 
 - **Leakage-free processing:** `Is Account Takeover` is strictly reserved for evaluation, `Is Attack IP` is excluded from model inputs, and all scalers, vocabularies, and rolling statistics are fit/computed causally without future lookahead.
