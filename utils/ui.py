@@ -32,7 +32,7 @@ def init_shared_state() -> None:
 
     parquets = discover_parquet_files(st.session_state.data_dir)
     if st.session_state.selected_parquet not in parquets:
-        st.session_state.selected_parquet = parquets[0] if parquets else None
+        st.session_state.selected_parquet = None
 
 
 def card_header(
@@ -64,11 +64,12 @@ def render_workspace_sidebar() -> None:
         if parquets:
             labels = {p: os.path.basename(p) for p in parquets}
             current = st.session_state.selected_parquet
-            idx = parquets.index(current) if current in parquets else 0
+            idx = parquets.index(current) if current in parquets else None
             chosen = st.selectbox(
                 "Aktif kullanıcı verisi",
                 options=parquets,
                 index=idx,
+                placeholder="Bir kullanıcı verisi seçin...",
                 format_func=lambda p: labels[p],
                 key="sidebar_parquet_select",
             )

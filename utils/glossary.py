@@ -139,4 +139,18 @@ TERMS: dict[str, str] = {
         "kullanılır; `Is Attack IP` modele verilmez. Ölçekleyici (StandardScaler) ve kategorik "
         "sözlükler yalnızca Train setinde öğrenilir."
     ),
+    "synthetic_data": (
+        "**Sentetik Kullanıcı Verisi:** 9 GB'lık ham RBA CSV dosyasına ihtiyaç duymadan, "
+        "gerçekçi günlük giriş ritmi, sabit cihaz/ASN profili ve seçilen saldırı senaryosuna "
+        "uygun bir ATO olayı içeren tekil kullanıcı Parquet dosyası üretir."
+    ),
+    "ato_scenario": (
+        "**ATO Saldırı Senaryosu:** Üretilecek hesap ele geçirme davranışının türünü belirler — "
+        "*İmkânsız seyahat* (kısa sürede başka ülke/cihaz), *Credential stuffing* (ardışık başarısız "
+        "denemeler sonrası giriş) veya *Gece yeni cihaz* (olağandışı saatte yabancı cihaz/ASN)."
+    ),
+    "noise_level": (
+        "**Doğal Değişkenlik (Gürültü):** Normal oturumlar sırasında kullanıcının ikincil şehir "
+        "veya mobil operatör ASN'inden giriş yapma olasılığıdır. Veriyi gerçekçi kılar."
+    ),
 }
