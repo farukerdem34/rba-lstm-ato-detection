@@ -11,6 +11,7 @@ from app.utils.artifacts import (
     artifact_dirs_for_parquet,
     build_test_window_table,
     clear_artifact_caches,
+    clear_model_artifacts,
     compute_sigma_sweep,
     discover_parquet_files,
     has_model_artifacts,
@@ -32,6 +33,7 @@ from core.autotune import (
     suggest_preprocess_params,
     tune_model_hyperparams,
 )
+from core.evaluate import ModelCompatibilityError
 from core.preprocess import run_preprocessing
 from core.train import available_devices, train_model
 
@@ -84,7 +86,11 @@ def _init_studio_state() -> None:
             st.session_state[k] = v
 
 
-def _render_preprocess_card(selected_parquet: str, processed_dir: str) -> None:
+def _render_preprocess_card(
+    selected_parquet: str,
+    processed_dir: str,
+    model_dir: str,
+) -> None:
     """Render leakage-free preprocessing auto-suggest, form, and processed tensor summary."""
     with st.container(border=True):
         card_header(
@@ -212,10 +218,16 @@ def _render_preprocess_card(selected_parquet: str, processed_dir: str) -> None:
                             fail_window=int(fail_window),
                             fast_switch_sec=int(fast_switch_sec),
                         )
+                    cleared_stale = clear_model_artifacts(model_dir)
                     clear_artifact_caches()
                     wc = meta["window_counts"]
+                    stale_note = (
+                        " Önceki model yeni tensörlerle uyumsuz olmaması için temizlendi; lütfen modeli yeniden eğitin."
+                        if cleared_stale
+                        else ""
+                    )
                     st.success(
-                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.",
+                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.{stale_note}",
                         title="Ön işleme tamamlandı",
                         icon=":material/check_circle:",
                     )
@@ -564,7 +576,15 @@ def _render_evaluation_section(
         if not has_maha:
             st.caption("Not: Mahalanobis skorlamasını etkinleştirmek için modeli güncel sürümle bir kez yeniden eğitin.")
 
-        eval_bundle = load_evaluation_bundle(processed_dir, model_dir, scoring_mode=str(scoring_mode))
+        try:
+            eval_bundle = load_evaluation_bundle(processed_dir, model_dir, scoring_mode=str(scoring_mode))
+        except ModelCompatibilityError as exc:
+            st.warning(
+                str(exc),
+                title="Kayıtlı model işlenmiş veriyle uyumsuz",
+                icon=":material/warning:",
+            )
+            return
 
         sig_col, btn_col = st.columns([3, 2], vertical_alignment="bottom")
         with sig_col:
@@ -906,7 +926,7 @@ def main() -> None:
 
     prep_col, train_col = st.columns(2)
     with prep_col:
-        _render_preprocess_card(selected_parquet, processed_dir)
+        _render_preprocess_card(selected_parquet, processed_dir, model_dir)
     with train_col:
         _render_training_card(processed_dir, model_dir)
 

@@ -297,6 +297,19 @@ def compute_sigma_sweep(
     return pd.DataFrame(rows)
 
 
+def clear_model_artifacts(model_dir: str | None) -> bool:
+    """Remove stale model artifacts from model_dir when preprocessing is re-run."""
+    if not model_dir or not os.path.isdir(model_dir):
+        return False
+    removed = False
+    for name in ("best_model.pt", "model_config.json", "val_errors.npy", "val_error_stats.npz"):
+        path = os.path.join(model_dir, name)
+        if os.path.isfile(path):
+            os.remove(path)
+            removed = True
+    return removed
+
+
 def clear_artifact_caches() -> None:
     """Clear artifact caches after generating new parquets, tensors, or models."""
     for fn in (
