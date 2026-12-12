@@ -90,7 +90,7 @@ def build_features(df: pl.DataFrame, fail_window: int, fast_switch_sec: int) -> 
         (2 * np.pi * pl.col("weekday") / 7.0).sin().alias("weekday_sin"),
         (2 * np.pi * pl.col("weekday") / 7.0).cos().alias("weekday_cos"),
         pl.col("time_since_last_login_sec")
-          .fill_null(pl.col("time_since_last_login_sec").median())
+          .fill_null(0.0)
           .clip(lower_bound=0)
           .log1p()
           .alias("log_time_delta"),
@@ -200,8 +200,16 @@ def create_windows(
     n = len(X_num)
     if n < seq_len:
         raise ValueError(f"Veri uzunluğu ({n}) pencere boyutundan ({seq_len}) küçük.")
-    X_num_win = np.array([X_num[i:i + seq_len] for i in range(n - seq_len + 1)], dtype=np.float32)
-    X_cat_win = np.array([X_cat[i:i + seq_len] for i in range(n - seq_len + 1)], dtype=np.int64)
+    X_num_win = (
+        np.lib.stride_tricks.sliding_window_view(X_num, seq_len, axis=0)
+        .swapaxes(1, 2)
+        .astype(np.float32, copy=True)
+    )
+    X_cat_win = (
+        np.lib.stride_tricks.sliding_window_view(X_cat, seq_len, axis=0)
+        .swapaxes(1, 2)
+        .astype(np.int64, copy=True)
+    )
     y_win = y[seq_len - 1:]
     return torch.tensor(X_num_win), torch.tensor(X_cat_win), torch.tensor(y_win, dtype=torch.float32)
 
@@ -218,8 +226,20 @@ def compute_split_indices(
     ato_idx = int(ato_rows[0])
 
     # Reserve a normal pre-ATO buffer so Test windows preserve context before ATO
-    val_end_idx = max(seq_len * 2, ato_idx - max(test_buffer, seq_len))
+    effective_buffer = max(test_buffer, seq_len)
+    val_end_idx = ato_idx - effective_buffer
+    if val_end_idx < seq_len * 2:
+        raise ValueError(
+            f"ATO öncesi normal oturum sayısı ({ato_idx}) yetersiz: "
+            f"en az {effective_buffer + seq_len * 2} normal oturum gerekir "
+            f"(test_buffer={effective_buffer}, seq_len={seq_len})."
+        )
     train_end_idx = int(val_end_idx * train_ratio)
+    if train_end_idx < seq_len or (val_end_idx - train_end_idx) < seq_len:
+        raise ValueError(
+            f"Train ({train_end_idx}) veya Validation ({val_end_idx - train_end_idx}) "
+            f"bölümü seq_len ({seq_len}) değerinden küçük."
+        )
     return {
         "ato_idx": ato_idx,
         "train_end_idx": train_end_idx,
