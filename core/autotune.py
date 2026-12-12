@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import tempfile
+import warnings
 
 import numpy as np
 import polars as pl
+import torch
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import Matern, WhiteKernel
 
 from core.preprocess import build_features, compute_split_indices
 from core.train import train_model
@@ -182,6 +188,98 @@ def suggest_preprocess_params(
     return params, summary
 
 
+def _encode_candidates(candidates: list[tuple]) -> np.ndarray:
+    """Encode hyperparameter tuples into a [0, 1] normalized feature matrix for surrogate modeling."""
+    raw = np.array(
+        [
+            [
+                math.log2(max(1, int(h_dim))),
+                float(n_layers),
+                float(drop) if int(n_layers) > 1 else 0.0,
+                math.log10(max(1e-8, float(lr))),
+                math.log2(max(1, int(b_size))),
+                1.0 if str(r_type).lower() == "gru" else 0.0,
+                float(n_std),
+            ]
+            for h_dim, n_layers, drop, lr, b_size, r_type, n_std in candidates
+        ],
+        dtype=np.float64,
+    )
+    mins = raw.min(axis=0)
+    spans = raw.max(axis=0) - mins
+    return np.where(spans > 1e-12, (raw - mins) / np.where(spans > 1e-12, spans, 1.0), 0.0)
+
+
+def _pick_maximin(X: np.ndarray, evaluated: list[int], remaining: list[int]) -> int:
+    """Pick the unevaluated candidate farthest (Euclidean) from all evaluated candidates."""
+    eval_pts = X[evaluated]
+    rem_pts = X[remaining]
+    dists = np.linalg.norm(rem_pts[:, None, :] - eval_pts[None, :, :], axis=2)
+    min_dists = dists.min(axis=1)
+    return remaining[int(np.argmax(min_dists))]
+
+
+def _pick_gp_ei(
+    X: np.ndarray,
+    evaluated: list[int],
+    y_log: list[float],
+    remaining: list[int],
+    seed: int,
+) -> int:
+    """Pick the next candidate maximizing Expected Improvement under a Matérn GP surrogate."""
+    y_arr = np.asarray(y_log, dtype=np.float64)
+    if len(y_arr) < 3 or float(np.std(y_arr)) < 1e-9:
+        return _pick_maximin(X, evaluated, remaining)
+
+    try:
+        kernel = Matern(nu=2.5, length_scale=1.0, length_scale_bounds=(1e-2, 1e2)) + WhiteKernel(
+            noise_level=1e-3, noise_level_bounds=(1e-6, 1.0)
+        )
+        gp = GaussianProcessRegressor(
+            kernel=kernel,
+            normalize_y=True,
+            n_restarts_optimizer=1,
+            random_state=seed,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            gp.fit(X[evaluated], y_arr)
+        mu, sigma = gp.predict(X[remaining], return_std=True)
+    except Exception:
+        return _pick_maximin(X, evaluated, remaining)
+
+    y_best = float(np.min(y_arr))
+    imp = y_best - mu
+    safe_sigma = np.maximum(sigma, 1e-9)
+    z = np.where(sigma > 1e-9, imp / safe_sigma, 0.0)
+    phi = np.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+    cdf = 0.5 * (1.0 + np.array([math.erf(val / math.sqrt(2.0)) for val in z], dtype=np.float64))
+    ei = np.where(sigma > 1e-9, imp * cdf + sigma * phi, np.maximum(imp, 0.0))
+
+    if float(np.max(ei)) <= 1e-12:
+        return _pick_maximin(X, evaluated, remaining)
+    return remaining[int(np.argmax(ei))]
+
+
+def _compute_tune_score(cfg: dict, val_errors: np.ndarray) -> tuple[float, float]:
+    """Combine Validation MSE with upper-tail tightness (p95) and overfitting gap (leakage-free)."""
+    val_mse = float(cfg["best_val_loss"])
+    val_p95 = float(np.quantile(val_errors, 0.95)) if len(val_errors) > 0 else val_mse
+    tail_ratio = val_p95 / max(val_mse, 1e-8)
+
+    best_ep = int(cfg.get("best_epoch", 0))
+    history = cfg.get("history", [])
+    train_mse = val_mse
+    for row in history:
+        if int(row.get("epoch", -1)) == best_ep:
+            train_mse = float(row.get("train_mse", val_mse))
+            break
+    overfit_gap = max(0.0, (val_mse - train_mse) / max(train_mse, 1e-8))
+    # Softly penalize heavy validation error tails (which inflate sigma thresholds) and severe overfitting
+    tune_score = val_mse * (1.0 + 0.15 * max(0.0, tail_ratio - 1.5) + 0.10 * min(overfit_gap, 2.0))
+    return float(tune_score), float(val_p95)
+
+
 def tune_model_hyperparams(
     data_dir: str,
     *,
@@ -201,13 +299,13 @@ def tune_model_hyperparams(
     device_arg: str = "auto",
     on_trial_end=None,
 ) -> tuple[dict, list[dict]]:
-    """Search LSTM/GRU-Autoencoder hyperparameters using Validation MSE only (no test leakage)."""
-    hidden_dims = hidden_dims or [16, 32, 64]
-    num_layers_options = num_layers_options or [1, 2]
-    lr_options = lr_options or [5e-4, 1e-3, 3e-3]
-    batch_sizes = batch_sizes or [16, 32]
-    rnn_types = rnn_types or ["lstm"]
-    noise_std_options = noise_std_options if noise_std_options is not None else [0.0]
+    """Search LSTM/GRU-Autoencoder hyperparameters via GP-EI Bayesian optimization on Validation only."""
+    hidden_dims = list(dict.fromkeys(hidden_dims or [16, 32, 64]))
+    num_layers_options = list(dict.fromkeys(num_layers_options or [1, 2]))
+    lr_options = list(dict.fromkeys(lr_options or [5e-4, 1e-3, 3e-3]))
+    batch_sizes = list(dict.fromkeys(batch_sizes or [16, 32]))
+    rnn_types = list(dict.fromkeys(str(r).lower() for r in (rnn_types or ["lstm"])))
+    noise_std_options = list(dict.fromkeys(noise_std_options if noise_std_options is not None else [0.0]))
 
     if dropout_min > dropout_max:
         raise ValueError("Dropout alt sınırı üst sınırdan büyük olamaz.")
@@ -215,46 +313,91 @@ def tune_model_hyperparams(
     mid_drop = round((dropout_min + dropout_max) / 2.0, 2)
     dropout_options = sorted({round(dropout_min, 2), mid_drop, round(dropout_max, 2)})
 
-    grid = list(
-        itertools.product(
-            hidden_dims,
-            num_layers_options,
-            dropout_options,
-            lr_options,
-            batch_sizes,
-            rnn_types,
-            noise_std_options,
-        )
-    )
-    if not grid:
+    # Filter oversized batch sizes when smaller valid batch sizes exist for this user's train set
+    train_pt = os.path.join(data_dir, "train.pt")
+    n_train = len(torch.load(train_pt, weights_only=True)["X_num"]) if os.path.exists(train_pt) else 64
+    valid_batches = [b for b in batch_sizes if b <= n_train]
+    effective_batches = valid_batches if valid_batches else [min(batch_sizes)]
+
+    # Deduplicate inert dropout when num_layers == 1 (PyTorch RNN ignores dropout for single-layer models)
+    candidates: list[tuple] = []
+    for h_dim, n_layers, lr, b_size, r_type, n_std in itertools.product(
+        hidden_dims, num_layers_options, lr_options, effective_batches, rnn_types, noise_std_options
+    ):
+        drops = [round(dropout_min, 2)] if int(n_layers) == 1 else dropout_options
+        for drop in drops:
+            candidates.append((h_dim, n_layers, drop, lr, b_size, r_type, n_std))
+
+    if not candidates:
         raise ValueError("Arama uzayı boş; en az birer seçenek belirleyin.")
 
-    rng = np.random.default_rng(seed)
-    n_trials = min(max_trials, len(grid))
-    chosen_indices = rng.choice(len(grid), size=n_trials, replace=False)
+    X_cand = _encode_candidates(candidates)
+    n_trials = min(max_trials, len(candidates))
+    n_init = min(max(3, n_trials // 2), n_trials)
+
+    # Pick Trial 1 closest to a data-aware prior (hidden_dim & batch_size scaled to train size, lr ~ 1e-3)
+    h_prior = float(np.clip(n_train / 8.0, 16.0, 64.0))
+    b_prior = float(np.clip(n_train / 8.0, 16.0, 32.0))
+    prior_scores = [
+        abs(math.log2(max(1, int(c[0]))) - math.log2(h_prior))
+        + abs(math.log10(max(1e-8, float(c[3]))) - math.log10(1e-3))
+        + 0.5 * abs(math.log2(max(1, int(c[4]))) - math.log2(b_prior))
+        for c in candidates
+    ]
+    first_idx = int(np.argmin(prior_scores))
+
+    evaluated: list[int] = []
+    y_log_scores: list[float] = []
+    remaining = list(range(len(candidates)))
 
     trials: list[dict] = []
     best_trial: dict | None = None
 
     with tempfile.TemporaryDirectory(prefix="rba_lstm_tune_") as tmp_dir:
-        for idx, grid_idx in enumerate(chosen_indices, start=1):
-            h_dim, n_layers, drop, lr, b_size, r_type, n_std = grid[int(grid_idx)]
-            cfg = train_model(
-                data_dir=data_dir,
-                output_dir=tmp_dir,
-                hidden_dim=int(h_dim),
-                num_layers=int(n_layers),
-                dropout=float(drop),
-                batch_size=int(b_size),
-                epochs=int(tune_epochs),
-                lr=float(lr),
-                patience=int(patience),
-                seed=int(seed),
-                device_arg=device_arg,
-                rnn_type=str(r_type),
-                grad_clip=float(grad_clip),
-                noise_std=float(n_std),
-            )
+        for idx in range(1, n_trials + 1):
+            if idx == 1:
+                cand_idx = first_idx
+            elif idx <= n_init:
+                cand_idx = _pick_maximin(X_cand, evaluated, remaining)
+            else:
+                cand_idx = _pick_gp_ei(X_cand, evaluated, y_log_scores, remaining, seed=seed + idx)
+
+            remaining.remove(cand_idx)
+            evaluated.append(cand_idx)
+            h_dim, n_layers, drop, lr, b_size, r_type, n_std = candidates[cand_idx]
+
+            try:
+                cfg = train_model(
+                    data_dir=data_dir,
+                    output_dir=tmp_dir,
+                    hidden_dim=int(h_dim),
+                    num_layers=int(n_layers),
+                    dropout=float(drop),
+                    batch_size=int(b_size),
+                    epochs=int(tune_epochs),
+                    lr=float(lr),
+                    patience=int(patience),
+                    seed=int(seed),
+                    device_arg=device_arg,
+                    rnn_type=str(r_type),
+                    grad_clip=float(grad_clip),
+                    noise_std=float(n_std),
+                )
+                val_errors = np.load(os.path.join(tmp_dir, "val_errors.npy"))
+                tune_score, val_p95 = _compute_tune_score(cfg, val_errors)
+                val_mse = float(cfg["best_val_loss"])
+                best_ep = int(cfg["best_epoch"])
+                y_log_scores.append(math.log(max(tune_score, 1e-12)))
+            except RuntimeError as exc:
+                if "NaN/Inf" not in str(exc):
+                    raise
+                val_mse = float("inf")
+                val_p95 = float("inf")
+                tune_score = float("inf")
+                best_ep = 0
+                finite_logs = [v for v in y_log_scores if math.isfinite(v)]
+                y_log_scores.append((max(finite_logs) + 2.0) if finite_logs else 5.0)
+
             record = {
                 "trial": idx,
                 "rnn_type": str(r_type),
@@ -264,19 +407,25 @@ def tune_model_hyperparams(
                 "lr": float(lr),
                 "batch_size": int(b_size),
                 "noise_std": float(n_std),
-                "best_val_mse": round(float(cfg["best_val_loss"]), 6),
-                "best_epoch": int(cfg["best_epoch"]),
+                "best_val_mse": round(val_mse, 6) if math.isfinite(val_mse) else float("inf"),
+                "val_p95": round(val_p95, 6) if math.isfinite(val_p95) else float("inf"),
+                "tune_score": round(tune_score, 6) if math.isfinite(tune_score) else float("inf"),
+                "best_epoch": best_ep,
             }
             trials.append(record)
-            is_best = best_trial is None or record["best_val_mse"] < best_trial["best_val_mse"]
+            is_best = math.isfinite(tune_score) and (
+                best_trial is None or record["tune_score"] < best_trial["tune_score"]
+            )
             if is_best:
                 best_trial = record
 
             if on_trial_end is not None:
                 on_trial_end(idx, n_trials, record, is_best)
 
-    assert best_trial is not None
-    trials_sorted = sorted(trials, key=lambda r: r["best_val_mse"])
+    if best_trial is None:
+        raise RuntimeError("Tüm hiperparametre denemeleri geçersiz (NaN/Inf) kayıpla sonuçlandı.")
+
+    trials_sorted = sorted(trials, key=lambda r: (r["tune_score"], r["best_val_mse"]))
     best_params = {
         "rnn_type": best_trial["rnn_type"],
         "hidden_dim": best_trial["hidden_dim"],
