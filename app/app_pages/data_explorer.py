@@ -10,10 +10,16 @@ from core.extract import (
     resolve_csv_path,
 )
 from core.preprocess import compute_split_indices
-from core.synthetic import SCENARIO_CHOICES, generate_synthetic_user
+from core.synthetic import (
+    SCENARIO_CHOICES,
+    SYNTHESIZER_CHOICES,
+    generate_synthetic_user,
+    load_sdv_report,
+)
 from app.utils.artifacts import (
     clear_artifact_caches,
     detect_local_csv,
+    discover_parquet_files,
     load_candidate_users,
     load_engineered_features,
     load_user_parquet,
@@ -31,6 +37,16 @@ SCENARIO_LABELS = {
     "impossible_travel": "İmkânsız seyahat (hızlı ülke + cihaz değişimi)",
     "credential_stuffing": "Credential stuffing (ardışık başarısız denemeler + ATO)",
     "new_device_night": "Gece yabancı cihaz / ASN girişi",
+    "bot_takeover": "Bot / otomasyon ele geçirme (Headless/script UA + hızlı denemeler)",
+    "session_hijack": "Oturum kaçırma (kısa sürede farklı ASN + tarayıcı ailesi)",
+}
+
+SYNTHESIZER_LABELS = {
+    "gaussian_copula": "SDV GaussianCopula (Hızlı + CAG kısıtlı — Önerilen)",
+    "ctgan": "SDV CTGAN (Derin GAN + CAG kısıtlı)",
+    "tvae": "SDV TVAE (Varyasyonel Otokodlayıcı + CAG kısıtlı)",
+    "par": "SDV PAR (Ardışık / Sequential derin model)",
+    "heuristic": "Hafif kural tabanlı (SDV olmadan hızlı önizleme)",
 }
 
 local_csv = detect_local_csv()
@@ -162,7 +178,25 @@ with st.container(border=True):
                     except Exception as exc:
                         st.error(f"Tarama başarısız oldu: {exc}", title="Tarama hatası")
     else:
+        existing_parquets = discover_parquet_files(st.session_state.data_dir)
+        ref_options = [None, *existing_parquets]
         with st.form("synthetic_user_form"):
+            m1, m2 = st.columns(2)
+            with m1:
+                synth_model = st.selectbox(
+                    "SDV üretici modeli",
+                    options=list(SYNTHESIZER_CHOICES),
+                    format_func=lambda k: SYNTHESIZER_LABELS[k],
+                    help=TERMS["sdv_synthesizer"],
+                )
+            with m2:
+                synth_ref = st.selectbox(
+                    "Referans kullanıcı Parquet (isteğe bağlı)",
+                    options=ref_options,
+                    format_func=lambda p: "Bağımsız çok-modlu kişi profili" if p is None else os.path.basename(p),
+                    help=TERMS["sdv_reference"],
+                )
+
             s1, s2, s3 = st.columns(3)
             with s1:
                 synth_logins = st.number_input("Oturum sayısı", min_value=100, max_value=2000, value=400, step=50)
@@ -170,6 +204,13 @@ with st.container(border=True):
                     "Sentetik User ID (isteğe bağlı)",
                     value="",
                     placeholder="Boş bırakılırsa otomatik üretilir",
+                )
+                synth_epochs = st.number_input(
+                    "SDV epoch (CTGAN/TVAE/PAR)",
+                    min_value=10,
+                    max_value=300,
+                    value=40,
+                    step=10,
                 )
             with s2:
                 synth_scenario = st.selectbox(
@@ -185,6 +226,11 @@ with st.container(border=True):
                     value=0.75,
                     step=0.05,
                 )
+                synth_eval = st.checkbox(
+                    "SDV kalite & tanısal raporu hesapla",
+                    value=True,
+                    help=TERMS["sdv_quality_report"],
+                )
             with s3:
                 synth_noise = st.slider(
                     "Doğal değişkenlik (gürültü)",
@@ -197,7 +243,7 @@ with st.container(border=True):
                 synth_seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, value=42, help=TERMS["seed"])
 
             synth_submitted = st.form_submit_button(
-                "Sentetik kullanıcı üret",
+                "SDV ile sentetik kullanıcı üret",
                 type="primary",
                 icon=":material/science:",
                 width="stretch",
@@ -206,20 +252,31 @@ with st.container(border=True):
         if synth_submitted:
             try:
                 parsed_uid = int(synth_uid.strip()) if synth_uid.strip() else None
-                synth_df, out_path = generate_synthetic_user(
-                    user_id=parsed_uid,
-                    num_logins=int(synth_logins),
-                    ato_position=float(synth_ato_pos),
-                    scenario=str(synth_scenario),
-                    noise_level=float(synth_noise),
-                    seed=int(synth_seed),
-                    output_dir=st.session_state.data_dir,
-                )
+                with st.spinner(f"SDV ({synth_model}) normal davranış dağılımını öğrenip sentetik oturumlar üretiyor..."):
+                    synth_df, out_path = generate_synthetic_user(
+                        user_id=parsed_uid,
+                        num_logins=int(synth_logins),
+                        ato_position=float(synth_ato_pos),
+                        scenario=str(synth_scenario),
+                        noise_level=float(synth_noise),
+                        seed=int(synth_seed),
+                        output_dir=st.session_state.data_dir,
+                        synthesizer=str(synth_model),
+                        reference_parquet=synth_ref,
+                        epochs=int(synth_epochs),
+                        evaluate=bool(synth_eval),
+                    )
                 clear_artifact_caches()
                 st.session_state.selected_parquet = out_path
+                rep = load_sdv_report(out_path)
+                qual_note = (
+                    f" · SDV Kalite: **%{rep['overall_quality_pct']:.1f}** · Tanısal: **%{rep['diagnostic_pct']:.1f}**"
+                    if rep and "overall_quality_pct" in rep
+                    else ""
+                )
                 st.session_state.last_extract_notice = (
-                    f"Sentetik kullanıcı verisi (**{synth_df.height:,}** oturum, "
-                    f"senaryo: `{synth_scenario}`) `{out_path}` konumuna kaydedildi."
+                    f"Sentetik kullanıcı verisi (**{synth_df.height:,}** oturum, model: `{synth_model}`, "
+                    f"senaryo: `{synth_scenario}`{qual_note}) `{out_path}` konumuna kaydedildi."
                 )
                 st.rerun()
             except Exception as exc:
@@ -262,6 +319,25 @@ with st.grid(4, gap="medium"):
     st.metric("ATO olayı", f"{ato_count}", help=TERMS["ato"], border=True, height="stretch")
     st.metric("Başarılı giriş oranı", f"%{success_rate:.1f}", border=True, height="stretch")
     st.metric("Benzersiz ülke / ASN", f"{unique_countries} / {unique_asns}", help=TERMS["asn"], border=True, height="stretch")
+
+sdv_report = load_sdv_report(selected_parquet)
+if sdv_report:
+    with st.container(border=True):
+        card_header(
+            "SDV sentetik veri kalite ve tanısal raporu",
+            f"Üretici: `{sdv_report.get('synthesizer', '—')}` · Referans: `{sdv_report.get('reference_source', '—')}` · "
+            f"Senaryo: `{sdv_report.get('scenario', '—')}`",
+            badge=":green-badge[:material/verified: SDV 2.2]",
+            help=TERMS["sdv_quality_report"],
+        )
+        if "overall_quality_pct" in sdv_report:
+            with st.grid(4, gap="medium"):
+                st.metric("Genel SDV kalitesi", f"%{sdv_report['overall_quality_pct']:.1f}", border=True, height="stretch")
+                st.metric("Sütun şekilleri", f"%{sdv_report['column_shapes_pct']:.1f}", border=True, height="stretch")
+                st.metric("Sütun çifti trendleri", f"%{sdv_report['column_pair_trends_pct']:.1f}", border=True, height="stretch")
+                st.metric("Tanısal geçerlilik", f"%{sdv_report['diagnostic_pct']:.1f}", border=True, height="stretch")
+        if sdv_report.get("cag_constraints"):
+            st.caption("CAG Kısıtları: " + " · ".join(f"`{c}`" for c in sdv_report["cag_constraints"]))
 
 with st.container(border=True):
     card_header(
@@ -323,8 +399,8 @@ with st.container(border=True):
         causal_cols = [
             c
             for c in feat_df.columns
-            if c in ("Login Timestamp", "Country", "ASN", "Device Type", "Is Account Takeover")
-            or c.startswith(("hour_", "weekday_", "log_time", "country_", "asn_", "device_", "prev_", "fast_", "recent_", "is_new_", "hist_freq_"))
+            if c in ("Login Timestamp", "Country", "ASN", "Device Type", "Is Account Takeover", "is_weekend", "causal_hour_zscore", "is_legacy_or_auto_ua")
+            or c.startswith(("hour_", "weekday_", "log_time", "country_", "asn_", "device_", "prev_", "fast_", "recent_", "is_new_", "hist_freq_", "login_count_", "failed_count_", "distinct_"))
         ]
         st.dataframe(
             feat_df.select(causal_cols).to_pandas(),

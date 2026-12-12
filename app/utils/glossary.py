@@ -147,7 +147,24 @@ TERMS: dict[str, str] = {
     "ato_scenario": (
         "**ATO Saldırı Senaryosu:** Üretilecek hesap ele geçirme davranışının türünü belirler — "
         "*İmkânsız seyahat* (kısa sürede başka ülke/cihaz), *Credential stuffing* (ardışık başarısız "
-        "denemeler sonrası giriş) veya *Gece yeni cihaz* (olağandışı saatte yabancı cihaz/ASN)."
+        "denemeler sonrası giriş), *Gece yeni cihaz* (olağandışı saatte yabancı cihaz/ASN), "
+        "*Bot/otomasyon ele geçirme* (headless/script UA + hızlı IP denemeleri) veya "
+        "*Oturum kaçırma* (farklı ASN/tarayıcı ile gizli geçiş)."
+    ),
+    "sdv_synthesizer": (
+        "**SDV Üretici Modeli:** Synthetic Data Vault (SDV 2.2) sentetik veri üreticisidir. "
+        "**GaussianCopula** hızlı ve yüksek istatistiksel doğruluk sunar; **CTGAN** ve **TVAE** derin üretici "
+        "ağlarla karmaşık korelasyonları öğrenir; **PAR** ardışık (sequential) oturum dinamiklerini modeller. "
+        "Tüm SDV modelleri coğrafya/ASN ve cihaz/UA tutarlılığı için `FixedCombinations` (CAG) kısıtlarını uygular."
+    ),
+    "sdv_reference": (
+        "**Referans Kullanıcı Verisi:** Seçilirse SDV yalnızca bu kullanıcının normal (`ATO == 0`) oturumlarından "
+        "öğrenir ve hedef ATO olayını yeni sentetik zaman çizelgesine enjekte eder. Boş bırakılırsa çok-modlu "
+        "gerçekçi kişi profili üzerinde eğitilir."
+    ),
+    "sdv_quality_report": (
+        "**SDV Kalite & Tanısal Raporu:** SDV'nin resmi `evaluate_quality` (Sütun Şekilleri + Sütun Çifti Trendleri) "
+        "ve `run_diagnostic` (Veri Geçerliliği + Yapı) metrikleridir. Tanısal geçerliliğin %100 olması beklenir."
     ),
     "noise_level": (
         "**Doğal Değişkenlik (Gürültü):** Normal oturumlar sırasında kullanıcının ikincil şehir "
