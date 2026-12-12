@@ -63,7 +63,7 @@ Launch the multipage interactive demo to extract users, inspect causal features,
 uv run streamlit run streamlit_app.py
 ```
 
-The demo is organized into four pages under `app_pages/` (`overview.py`, `data_explorer.py`, `training_lab.py`, `anomaly_inspector.py`) backed by shared utilities in `utils/` (`artifacts.py`, `charts.py`, `ui.py`) that reuse the `src/` pipeline directly without duplicating ML logic.
+The demo is organized into two pages under `app_pages/` (`model_studio.py` for Parquet selection, preprocessing, LSTM training, overview, and anomaly inspection; `data_explorer.py` for real user extraction, synthetic generation, and feature inspection) backed by shared utilities in `utils/` (`artifacts.py`, `charts.py`, `glossary.py`, `ui.py`) that reuse the `src/` pipeline directly without duplicating ML logic.
 
 ## Design Principles
 
