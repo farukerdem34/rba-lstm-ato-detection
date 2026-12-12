@@ -618,7 +618,7 @@ def _render_evaluation_section(
                         "Sigma (σ) aralığı",
                         min_value=0.5,
                         max_value=20.0,
-                        value=(1.0, 10.0),
+                        value=(1.0, 15.0),
                         step=0.1,
                         key="bound_sigma_range",
                     )
