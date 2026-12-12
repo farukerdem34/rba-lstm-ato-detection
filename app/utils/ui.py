@@ -6,14 +6,14 @@ import os
 
 import streamlit as st
 
-from utils.artifacts import (
+from app.utils.artifacts import (
     DEFAULT_DATA_DIR,
     artifact_dirs_for_parquet,
     discover_parquet_files,
     has_model_artifacts,
     has_processed_artifacts,
 )
-from utils.glossary import TERMS
+from app.utils.glossary import TERMS
 
 
 def init_shared_state() -> None:

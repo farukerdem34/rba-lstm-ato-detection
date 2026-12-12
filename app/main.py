@@ -1,8 +1,17 @@
 """Main entry point for the RBA-LSTM behavioral Account Takeover detection demo."""
 
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 import streamlit as st
 
-from utils.ui import init_shared_state, render_workspace_sidebar
+from app.utils.ui import init_shared_state, render_workspace_sidebar
 
 st.set_page_config(layout="wide")
 

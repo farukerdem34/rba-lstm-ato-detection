@@ -5,14 +5,14 @@ import os
 import pandas as pd
 import streamlit as st
 
-from src.autotune import (
+from core.autotune import (
     find_optimal_sigma,
     suggest_preprocess_params,
     tune_model_hyperparams,
 )
-from src.preprocess import run_preprocessing
-from src.train import available_devices, train_model
-from utils.artifacts import (
+from core.preprocess import run_preprocessing
+from core.train import available_devices, train_model
+from app.utils.artifacts import (
     artifact_dirs_for_parquet,
     build_test_window_table,
     clear_artifact_caches,
@@ -24,14 +24,14 @@ from utils.artifacts import (
     load_model_config,
     load_processed_meta,
 )
-from utils.charts import (
+from app.utils.charts import (
     render_anomaly_timeline,
     render_error_distribution,
     render_loss_curve,
     render_sigma_sensitivity,
 )
-from utils.glossary import TERMS
-from utils.ui import card_header, render_kpi_metrics, render_parquet_selector
+from app.utils.glossary import TERMS
+from app.utils.ui import card_header, render_kpi_metrics, render_parquet_selector
 
 # Apply queued widget updates from auto-tune buttons before widgets are instantiated
 pending_updates = st.session_state.pop("_pending_studio_updates", None)

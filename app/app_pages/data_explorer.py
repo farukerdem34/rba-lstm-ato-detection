@@ -5,22 +5,22 @@ import os
 import polars as pl
 import streamlit as st
 
-from src.extract_user import (
+from core.extract import (
     extract_user_sessions,
     resolve_csv_path,
 )
-from src.generate_synthetic import SCENARIO_CHOICES, generate_synthetic_user
-from src.preprocess import compute_split_indices
-from utils.artifacts import (
+from core.preprocess import compute_split_indices
+from core.synthetic import SCENARIO_CHOICES, generate_synthetic_user
+from app.utils.artifacts import (
     clear_artifact_caches,
     detect_local_csv,
     load_candidate_users,
     load_engineered_features,
     load_user_parquet,
 )
-from utils.charts import render_split_breakdown
-from utils.glossary import TERMS
-from utils.ui import card_header, render_parquet_selector
+from app.utils.charts import render_split_breakdown
+from app.utils.glossary import TERMS
+from app.utils.ui import card_header, render_parquet_selector
 
 st.caption(
     "RBA veri setinden tekil kullanıcı çıkarın, kronolojik oturum geçmişini ve "

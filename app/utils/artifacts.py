@@ -11,9 +11,9 @@ import pandas as pd
 import polars as pl
 import streamlit as st
 
-from src.evaluate import compute_test_errors, evaluate_predictions
-from src.extract_user import list_candidate_users
-from src.preprocess import build_features, compute_split_indices
+from core.evaluate import compute_test_errors, evaluate_predictions
+from core.extract import list_candidate_users
+from core.preprocess import build_features, compute_split_indices
 
 DEFAULT_DATA_DIR = "data"
 DEFAULT_PROCESSED_DIR = "artifacts/processed"
