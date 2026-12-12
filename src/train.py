@@ -29,14 +29,33 @@ def parse_args():
     return parser.parse_args()
 
 
-def resolve_device(device_arg: str) -> torch.device:
-    if device_arg != "auto":
-        return torch.device(device_arg)
+def available_devices() -> list[str]:
+    devices = ["cpu"]
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        devices.insert(0, "cuda")
     if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+        devices.insert(0, "mps")
+    return devices
+
+
+def resolve_device(device_arg: str) -> torch.device:
+    available = available_devices()
+    if device_arg == "auto":
+        return torch.device(available[0])
+
+    if device_arg == "cuda" and not torch.cuda.is_available():
+        alts = ", ".join(f"'{d}'" for d in ["auto", *available])
+        raise RuntimeError(
+            "CUDA bu sistemde kullanılamıyor (uyumlu NVIDIA GPU bulunamadı veya PyTorch CUDA desteğiyle kurulmamış). "
+            f"Kullanılabilir seçenekler: {alts}."
+        )
+    if device_arg == "mps" and not torch.backends.mps.is_available():
+        alts = ", ".join(f"'{d}'" for d in ["auto", *available])
+        raise RuntimeError(
+            "Apple Silicon GPU (MPS) bu sistemde kullanılamıyor. "
+            f"Kullanılabilir seçenekler: {alts}."
+        )
+    return torch.device(device_arg)
 
 
 def train_model(

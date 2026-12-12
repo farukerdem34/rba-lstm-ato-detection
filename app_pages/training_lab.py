@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from src.preprocess import run_preprocessing
-from src.train import train_model
+from src.train import available_devices, train_model
 from utils.artifacts import (
     clear_artifact_caches,
     has_model_artifacts,
@@ -137,6 +137,10 @@ with train_col:
                     required=True,
                     help=TERMS["device"],
                 )
+                st.caption(
+                    "Bu sistemde kullanılabilir donanım: "
+                    + ", ".join(f"`{d}`" for d in available_devices())
+                )
 
                 run_train = st.form_submit_button(
                     "Modeli eğit",
@@ -180,7 +184,15 @@ with train_col:
                         title="Model kaydedildi",
                         icon=":material/check_circle:",
                     )
+                except RuntimeError as exc:
+                    progress_bar.empty()
+                    status_slot.warning(
+                        str(exc),
+                        title="Seçilen cihaz kullanılamıyor",
+                        icon=":material/memory:",
+                    )
                 except Exception as exc:
+                    progress_bar.empty()
                     status_slot.error(f"Eğitim sırasında hata oluştu: {exc}", title="Eğitim hatası")
 
 if has_model_artifacts(st.session_state.model_dir):
