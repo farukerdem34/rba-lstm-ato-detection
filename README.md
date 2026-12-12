@@ -2,6 +2,8 @@
 
 An unsupervised/semi-supervised anomaly detection framework for identifying **Account Takeover (ATO)** events in single-user login histories using a **PyTorch LSTM-Autoencoder**.
 
+![How the LSTM-Autoencoder flags an ATO login](docs/assets/readme.gif)
+
 ## Quickstart
 
 ```bash
