@@ -43,23 +43,22 @@ def suggest_preprocess_params(
     raw_df = pl.read_parquet(input_parquet)
     feat_df = build_features(raw_df, fail_window=5, fast_switch_sec=7200)
     ato_rows = feat_df.with_row_index().filter(pl.col("Is Account Takeover") == 1)["index"].to_list()
-    if not ato_rows:
-        raise ValueError("Veri setinde Is Account Takeover == 1 kaydı bulunamadı.")
-    ato_idx = int(ato_rows[0])
+    ato_idx = int(ato_rows[0]) if ato_rows else None
+    anchor_idx = ato_idx if ato_idx is not None else len(feat_df)
 
-    # Choose seq_len proportional to pre-ATO normal history, clamped to user bounds
-    target_seq = int(round(ato_idx * 0.04))
+    # Choose seq_len proportional to available normal history, clamped to user bounds
+    target_seq = int(round(anchor_idx * 0.04))
     seq_len = int(np.clip(target_seq, seq_len_min, seq_len_max))
 
     # Ensure test_buffer >= seq_len and leaves room for train + validation windows
-    max_safe_buffer = max(seq_len, ato_idx - max(seq_len * 3, min_val_windows + seq_len * 2))
+    max_safe_buffer = max(seq_len, anchor_idx - max(seq_len * 3, min_val_windows + seq_len * 2))
     effective_buf_max = max(seq_len, min(buffer_max, max_safe_buffer))
     effective_buf_min = max(seq_len, min(buffer_min, effective_buf_max))
-    target_buf = int(round(ato_idx * 0.12))
+    target_buf = int(round(anchor_idx * 0.12))
     test_buffer = int(np.clip(target_buf, effective_buf_min, effective_buf_max))
 
     # Choose train_ratio so validation has at least min_val_windows when possible
-    val_end_idx = max(seq_len * 2, ato_idx - max(test_buffer, seq_len))
+    val_end_idx = max(seq_len * 2, anchor_idx - max(test_buffer, seq_len))
     needed_val_rows = min_val_windows + seq_len - 1
     max_train_ratio_for_val = 1.0 - (needed_val_rows / max(1, val_end_idx))
     raw_ratio = float(np.clip(max_train_ratio_for_val, train_ratio_min, train_ratio_max))
@@ -89,8 +88,13 @@ def suggest_preprocess_params(
         "fail_window": fail_window,
         "fast_switch_sec": fast_switch_sec,
     }
+    basis_note = (
+        f"ATO öncesi **{ato_idx}** normal oturuma göre"
+        if ato_idx is not None
+        else f"ATO içermeyen **{anchor_idx}** kronolojik oturuma göre"
+    )
     summary = (
-        f"ATO öncesi **{ato_idx}** normal oturuma göre önerildi: "
+        f"{basis_note} önerildi: "
         f"`seq_len={seq_len}`, `test_buffer={test_buffer}`, `train_ratio={train_ratio:.2f}`, "
         f"`fail_window={fail_window}`, `fast_switch_sec={fast_switch_sec} sn`."
     )
@@ -245,18 +249,28 @@ def find_optimal_sigma(
             evaluate_predictions(test_errors, val_errors, y_test, sigma=float(s))
             for s in grid
         ]
-        detected_within_far = [m for m in evaluated if m["detected"] and m["far"] <= target_far]
-        detected_any = [m for m in evaluated if m["detected"]]
-
-        if detected_within_far:
-            chosen = max(detected_within_far, key=lambda m: (m["sigma"], -m["far"]))
-            note = f"ATO yakalanırken hedef FAR (≤ %{target_far * 100:.1f}) sağlandı"
-        elif detected_any:
-            chosen = min(detected_any, key=lambda m: (m["far"], -m["sigma"]))
-            note = f"ATO yakalanan en düşük FAR (%{chosen['far'] * 100:.2f}) noktası seçildi"
+        has_ato = bool(np.any(y_test == 1))
+        if not has_ato:
+            within_far = [m for m in evaluated if m["far"] <= target_far]
+            if within_far:
+                chosen = min(within_far, key=lambda m: m["sigma"])
+                note = f"Test setinde ATO etiketi yok; hedef FAR (≤ %{target_far * 100:.1f}) sağlayan en hassas eşik seçildi"
+            else:
+                chosen = min(evaluated, key=lambda m: (m["far"], -m["sigma"]))
+                note = f"Test setinde ATO etiketi yok; en düşük FAR (%{chosen['far'] * 100:.2f}) noktası seçildi"
         else:
-            chosen = min(evaluated, key=lambda m: m["sigma"])
-            note = "Bu aralıkta ATO eşiği aşamadı; en hassas sınır seçildi"
+            detected_within_far = [m for m in evaluated if m["detected"] and m["far"] <= target_far]
+            detected_any = [m for m in evaluated if m["detected"]]
+
+            if detected_within_far:
+                chosen = max(detected_within_far, key=lambda m: (m["sigma"], -m["far"]))
+                note = f"ATO yakalanırken hedef FAR (≤ %{target_far * 100:.1f}) sağlandı"
+            elif detected_any:
+                chosen = min(detected_any, key=lambda m: (m["far"], -m["sigma"]))
+                note = f"ATO yakalanan en düşük FAR (%{chosen['far'] * 100:.2f}) noktası seçildi"
+            else:
+                chosen = min(evaluated, key=lambda m: m["sigma"])
+                note = "Bu aralıkta ATO eşiği aşamadı; en hassas sınır seçildi"
 
         best_sigma = round(float(chosen["sigma"]), 2)
         summary = f"Test duyarlılık taramasına göre **σ = {best_sigma:.1f}** seçildi ({note})."
