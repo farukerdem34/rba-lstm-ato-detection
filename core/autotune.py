@@ -93,10 +93,11 @@ def suggest_preprocess_params(
         if ato_idx is not None
         else f"ATO içermeyen **{anchor_idx}** kronolojik oturuma göre"
     )
+    adapted_note = " (kısa geçmiş nedeniyle uyarlamalı bölünme/dolgu uygulanacak)" if splits.get("adapted") else ""
     summary = (
         f"{basis_note} önerildi: "
         f"`seq_len={seq_len}`, `test_buffer={test_buffer}`, `train_ratio={train_ratio:.2f}`, "
-        f"`fail_window={fail_window}`, `fast_switch_sec={fast_switch_sec} sn`."
+        f"`fail_window={fail_window}`, `fast_switch_sec={fast_switch_sec} sn`{adapted_note}."
     )
     return params, summary
 
