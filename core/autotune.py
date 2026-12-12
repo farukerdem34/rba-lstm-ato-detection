@@ -106,6 +106,9 @@ def tune_model_hyperparams(
     dropout_max: float = 0.3,
     lr_options: list[float] | None = None,
     batch_sizes: list[int] | None = None,
+    rnn_types: list[str] | None = None,
+    noise_std_options: list[float] | None = None,
+    grad_clip: float = 1.0,
     max_trials: int = 6,
     tune_epochs: int = 15,
     patience: int = 4,
@@ -113,11 +116,13 @@ def tune_model_hyperparams(
     device_arg: str = "auto",
     on_trial_end=None,
 ) -> tuple[dict, list[dict]]:
-    """Search LSTM-Autoencoder hyperparameters using Validation MSE only (no test leakage)."""
+    """Search LSTM/GRU-Autoencoder hyperparameters using Validation MSE only (no test leakage)."""
     hidden_dims = hidden_dims or [16, 32, 64]
     num_layers_options = num_layers_options or [1, 2]
     lr_options = lr_options or [5e-4, 1e-3, 3e-3]
     batch_sizes = batch_sizes or [16, 32]
+    rnn_types = rnn_types or ["lstm"]
+    noise_std_options = noise_std_options if noise_std_options is not None else [0.0]
 
     if dropout_min > dropout_max:
         raise ValueError("Dropout alt sınırı üst sınırdan büyük olamaz.")
@@ -132,6 +137,8 @@ def tune_model_hyperparams(
             dropout_options,
             lr_options,
             batch_sizes,
+            rnn_types,
+            noise_std_options,
         )
     )
     if not grid:
@@ -146,7 +153,7 @@ def tune_model_hyperparams(
 
     with tempfile.TemporaryDirectory(prefix="rba_lstm_tune_") as tmp_dir:
         for idx, grid_idx in enumerate(chosen_indices, start=1):
-            h_dim, n_layers, drop, lr, b_size = grid[int(grid_idx)]
+            h_dim, n_layers, drop, lr, b_size, r_type, n_std = grid[int(grid_idx)]
             cfg = train_model(
                 data_dir=data_dir,
                 output_dir=tmp_dir,
@@ -159,14 +166,19 @@ def tune_model_hyperparams(
                 patience=int(patience),
                 seed=int(seed),
                 device_arg=device_arg,
+                rnn_type=str(r_type),
+                grad_clip=float(grad_clip),
+                noise_std=float(n_std),
             )
             record = {
                 "trial": idx,
+                "rnn_type": str(r_type),
                 "hidden_dim": int(h_dim),
                 "num_layers": int(n_layers),
                 "dropout": float(drop),
                 "lr": float(lr),
                 "batch_size": int(b_size),
+                "noise_std": float(n_std),
                 "best_val_mse": round(float(cfg["best_val_loss"]), 6),
                 "best_epoch": int(cfg["best_epoch"]),
             }
@@ -181,11 +193,13 @@ def tune_model_hyperparams(
     assert best_trial is not None
     trials_sorted = sorted(trials, key=lambda r: r["best_val_mse"])
     best_params = {
+        "rnn_type": best_trial["rnn_type"],
         "hidden_dim": best_trial["hidden_dim"],
         "num_layers": best_trial["num_layers"],
         "dropout": best_trial["dropout"],
         "lr": best_trial["lr"],
         "batch_size": best_trial["batch_size"],
+        "noise_std": best_trial["noise_std"],
     }
     return best_params, trials_sorted
 

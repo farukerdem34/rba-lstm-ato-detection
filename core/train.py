@@ -9,9 +9,40 @@ from collections.abc import Callable
 import numpy as np
 import torch
 import torch.nn as nn
+from sklearn.covariance import LedoitWolf
 from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
+
+
+def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> dict[str, np.ndarray]:
+    """Fit mean, Ledoit-Wolf regularized covariance, precision, and validation Mahalanobis scores."""
+    res = np.asarray(val_residuals, dtype=np.float64)
+    n_samples, n_features = res.shape
+    mu = np.mean(res, axis=0)
+    centered = res - mu
+
+    if n_samples >= 2:
+        try:
+            lw = LedoitWolf(assume_centered=True).fit(centered)
+            cov = lw.covariance_ + reg_eps * np.eye(n_features, dtype=np.float64)
+        except Exception:
+            cov = np.cov(centered, rowvar=False)
+            if cov.ndim == 0:
+                cov = np.array([[float(cov)]], dtype=np.float64)
+            cov = cov + reg_eps * np.eye(n_features, dtype=np.float64)
+    else:
+        cov = np.eye(n_features, dtype=np.float64)
+
+    precision = np.linalg.pinv(cov)
+    val_mahalanobis = np.einsum("ij,jk,ik->i", centered, precision, centered)
+    val_mahalanobis = np.maximum(val_mahalanobis, 0.0)
+    return {
+        "mu": mu,
+        "cov": cov,
+        "precision": precision,
+        "val_mahalanobis": val_mahalanobis,
+    }
 
 
 def available_devices() -> list[str]:
@@ -55,6 +86,10 @@ def train_model(
     patience: int = 5,
     seed: int = 42,
     device_arg: str = "auto",
+    rnn_type: str = "lstm",
+    grad_clip: float = 1.0,
+    noise_std: float = 0.0,
+    use_lr_scheduler: bool = True,
     on_epoch_end: Callable[[int, int, float, float, bool], None] | None = None,
 ) -> dict:
     os.makedirs(output_dir, exist_ok=True)
@@ -89,14 +124,27 @@ def train_model(
         hidden_dim=hidden_dim,
         num_layers=num_layers,
         dropout=dropout,
+        rnn_type=rnn_type,
     ).to(device)
 
     criterion = nn.MSELoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = (
+        torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=0.5,
+            patience=max(2, patience // 2),
+            min_lr=1e-6,
+        )
+        if use_lr_scheduler
+        else None
+    )
 
     best_val_loss = float("inf")
     best_epoch = 0
     best_val_errors = None
+    best_val_last_residuals = None
     patience_counter = 0
     stopped_early = False
     history: list[dict[str, float | int]] = []
@@ -107,15 +155,22 @@ def train_model(
         for batch_num, batch_cat in train_loader:
             batch_num, batch_cat = batch_num.to(device), batch_cat.to(device)
             optimizer.zero_grad()
-            recon = model(batch_num, batch_cat)
+            if noise_std > 0.0:
+                noisy_num = batch_num + noise_std * torch.randn_like(batch_num)
+                recon = model(noisy_num, batch_cat)
+            else:
+                recon = model(batch_num, batch_cat)
             loss = criterion(recon, batch_num)
             loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
             train_loss += loss.item() * batch_num.size(0)
 
         model.eval()
         val_loss = 0.0
         val_errors = []
+        val_last_residuals = []
         with torch.no_grad():
             for batch_num, batch_cat in val_loader:
                 batch_num, batch_cat = batch_num.to(device), batch_cat.to(device)
@@ -124,16 +179,28 @@ def train_model(
                 val_loss += loss.item() * batch_num.size(0)
                 err = torch.mean((recon - batch_num) ** 2, dim=[1, 2])
                 val_errors.extend(err.cpu().numpy())
+                last_res = (recon[:, -1, :] - batch_num[:, -1, :]).cpu().numpy()
+                val_last_residuals.append(last_res)
 
         train_loss /= len(train_data["X_num"])
         val_loss /= len(val_data["X_num"])
-        history.append({"epoch": epoch, "train_mse": float(train_loss), "val_mse": float(val_loss)})
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        history.append({
+            "epoch": epoch,
+            "train_mse": float(train_loss),
+            "val_mse": float(val_loss),
+            "lr": current_lr,
+        })
+
+        if scheduler is not None:
+            scheduler.step(val_loss)
 
         is_best = val_loss < best_val_loss
         if is_best:
             best_val_loss = float(val_loss)
             best_epoch = epoch
-            best_val_errors = np.array(val_errors)
+            best_val_errors = np.array(val_errors, dtype=np.float64)
+            best_val_last_residuals = np.concatenate(val_last_residuals, axis=0)
             patience_counter = 0
             torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pt"))
         else:
@@ -147,10 +214,18 @@ def train_model(
             break
 
     np.save(os.path.join(output_dir, "val_errors.npy"), best_val_errors)
+    if best_val_last_residuals is not None:
+        maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
+        np.savez(os.path.join(output_dir, "val_error_stats.npz"), **maha_stats)
+
     train_config = {
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "dropout": dropout,
+        "rnn_type": model.rnn_type,
+        "grad_clip": float(grad_clip),
+        "noise_std": float(noise_std),
+        "use_lr_scheduler": bool(use_lr_scheduler),
         "batch_size": batch_size,
         "lr": lr,
         "patience": patience,

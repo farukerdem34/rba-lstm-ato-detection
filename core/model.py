@@ -27,8 +27,14 @@ class LSTMAutoencoder(nn.Module):
         hidden_dim: int = 32,
         num_layers: int = 2,
         dropout: float = 0.2,
+        rnn_type: str = "lstm",
     ):
         super().__init__()
+        rnn_key = rnn_type.lower()
+        if rnn_key not in ("lstm", "gru"):
+            raise ValueError(f"Desteklenmeyen rnn_type: {rnn_type!r}. 'lstm' veya 'gru' olmalıdır.")
+        self.rnn_type = rnn_key
+
         self.embeddings = nn.ModuleList([
             nn.Embedding(num_embeddings=sz, embedding_dim=min(16, (sz + 1) // 2))
             for sz in cat_dims
@@ -36,20 +42,21 @@ class LSTMAutoencoder(nn.Module):
         emb_total_dim = sum(e.embedding_dim for e in self.embeddings)
         self.input_dim = num_dim + emb_total_dim
 
-        lstm_dropout = dropout if num_layers > 1 else 0.0
-        self.encoder = nn.LSTM(
+        rnn_dropout = dropout if num_layers > 1 else 0.0
+        rnn_cls = nn.LSTM if self.rnn_type == "lstm" else nn.GRU
+        self.encoder = rnn_cls(
             self.input_dim,
             hidden_dim,
             num_layers=num_layers,
             batch_first=True,
-            dropout=lstm_dropout,
+            dropout=rnn_dropout,
         )
-        self.decoder = nn.LSTM(
+        self.decoder = rnn_cls(
             hidden_dim,
             hidden_dim,
             num_layers=num_layers,
             batch_first=True,
-            dropout=lstm_dropout,
+            dropout=rnn_dropout,
         )
         self.reconstruct_num = nn.Linear(hidden_dim, num_dim)
 
@@ -58,7 +65,10 @@ class LSTMAutoencoder(nn.Module):
         x_emb = torch.cat(emb_out, dim=-1)
         x = torch.cat([x_num, x_emb], dim=-1)
 
-        _, (hn, _) = self.encoder(x)
+        if self.rnn_type == "lstm":
+            _, (hn, _) = self.encoder(x)
+        else:
+            _, hn = self.encoder(x)
         latent = hn[-1].unsqueeze(1).repeat(1, x.size(1), 1)
         dec_out, _ = self.decoder(latent)
         return self.reconstruct_num(dec_out)

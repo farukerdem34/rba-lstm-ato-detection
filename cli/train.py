@@ -26,6 +26,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--patience", type=int, default=5, help="Early stopping sabır sayısı")
     parser.add_argument("--seed", type=int, default=42, help="Rastgelelik tohumu")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Çalıştırma cihazı")
+    parser.add_argument("--rnn-type", type=str, default="lstm", choices=["lstm", "gru"], help="RNN omurga tipi (lstm veya gru)")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradyan norm kırpma sınırı (0 ise kapalı)")
+    parser.add_argument("--noise-std", type=float, default=0.0, help="Denoising eğitimi için Gauss gürültüsü std (0 ise kapalı)")
+    parser.add_argument("--no-lr-scheduler", action="store_true", help="ReduceLROnPlateau öğrenme oranı zamanlayıcısını kapat")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -47,6 +51,10 @@ def run(args: argparse.Namespace) -> None:
         patience=args.patience,
         seed=args.seed,
         device_arg=args.device,
+        rnn_type=args.rnn_type,
+        grad_clip=args.grad_clip,
+        noise_std=args.noise_std,
+        use_lr_scheduler=not args.no_lr_scheduler,
         on_epoch_end=log_epoch,
     )
     if config["stopped_early"]:
