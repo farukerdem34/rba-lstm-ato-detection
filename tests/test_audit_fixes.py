@@ -265,7 +265,7 @@ def test_autotune_suggest_preprocess_and_find_optimal_sigma(tmp_path: Path) -> N
     assert 1.0 <= s_val <= 5.0 and "sızıntısız" in msg_val
     assert 1.0 <= s_test <= 5.0 and "Test duyarlılık" in msg_test
 
-    # Vectorized search matches reference evaluate_predictions across edge cases
+    # Margin-centered test_far_constrained places threshold in the center of the optimal FAR plateau
     for test_case, y_case, tfar in [
         (np.concatenate([np.linspace(0.1, 0.35, 30), [0.42]]), np.array([0] * 30 + [1]), 0.05),
         (np.concatenate([np.linspace(0.1, 0.40, 30), [0.22]]), np.array([0] * 30 + [1]), 0.05),
@@ -280,13 +280,41 @@ def test_autotune_suggest_preprocess_and_find_optimal_sigma(tmp_path: Path) -> N
         if np.any(y_case == 1):
             dwf = [m for m in evals if m["detected"] and m["far"] <= tfar]
             da = [m for m in evals if m["detected"]]
-            ref = max(dwf, key=lambda m: (m["sigma"], -m["far"])) if dwf else (
-                min(da, key=lambda m: (m["far"], -m["sigma"])) if da else min(evals, key=lambda m: m["sigma"])
-            )
+            if dwf:
+                bf = min(m["far"] for m in dwf)
+                plat = [m for m in dwf if m["far"] <= bf + 1e-9]
+                ref = plat[len(plat) // 2]
+            elif da:
+                bf = min(m["far"] for m in da)
+                plat = [m for m in da if m["far"] <= bf + 1e-9]
+                ref = plat[len(plat) // 2]
+            else:
+                ref = min(evals, key=lambda m: m["sigma"])
         else:
             wf = [m for m in evals if m["far"] <= tfar]
-            ref = min(wf, key=lambda m: m["sigma"]) if wf else min(evals, key=lambda m: (m["far"], -m["sigma"]))
+            if wf:
+                bf = min(m["far"] for m in wf)
+                plat = [m for m in wf if m["far"] <= bf + 1e-9]
+                ref = plat[0]
+            else:
+                ref = min(evals, key=lambda m: (m["far"], -m["sigma"]))
         assert vec_sigma == round(float(ref["sigma"]), 2)
+
+    # Conformal + IQR validation_quantile clears mild normal drift better than raw 95th percentile
+    rng = np.random.default_rng(7)
+    val_clean = np.clip(rng.normal(0.50, 0.14, size=60), 0.25, 0.90)
+    drifted_norm = np.concatenate([rng.normal(0.55, 0.09, 90), rng.uniform(0.90, 1.08, 20)])
+    drifted_test = np.concatenate([drifted_norm, [3.4]])
+    drifted_y = np.array([0] * len(drifted_norm) + [1])
+
+    s_cal, _ = find_optimal_sigma(
+        val_clean, drifted_test, drifted_y, method="validation_quantile", sigma_min=0.5, sigma_max=15.0, target_far=0.05
+    )
+    raw_q95_sigma = (float(np.quantile(val_clean, 0.95)) - float(val_clean.mean())) / float(val_clean.std())
+    cal_eval = evaluate_predictions(drifted_test, val_clean, drifted_y, sigma=s_cal)
+    raw_eval = evaluate_predictions(drifted_test, val_clean, drifted_y, sigma=raw_q95_sigma)
+    assert cal_eval["detected"] is True
+    assert cal_eval["far"] < raw_eval["far"]
 
 
 def test_cli_end_to_end_smoke(tmp_path: Path) -> None:
