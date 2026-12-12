@@ -27,6 +27,13 @@ from app.utils.charts import (
     render_sigma_sensitivity,
 )
 from app.utils.glossary import TERMS
+from app.utils.i18n import (
+    format_pct,
+    t,
+    translate_feature_reason,
+    translate_rule_text,
+    translate_tier_label,
+)
 from app.utils.ui import card_header, render_kpi_metrics, render_parquet_selector
 from core.autotune import (
     find_optimal_sigma,
@@ -58,19 +65,10 @@ _FORM_DEFAULTS = {
     "train_use_lr_scheduler": True,
 }
 
-_SCORING_LABELS = {
-    "mse": "MSE (Skaler)",
-    "mahalanobis": "Mahalanobis (Çok değişkenli)",
-}
-
-_DECISION_LABELS = {
-    "sigma": "Sigma (2σ / σ / 4.5σ)",
-    "percentile": "Yüzdelik (%90 / %98 / %99.5)",
-}
-
-_SIGMA_METHOD_LABELS = {
-    "validation_quantile": "Doğrulama yüzdeliği (sızıntısız)",
-    "test_far_constrained": "Test duyarlılık (FAR kısıtlı analiz)",
+_STATUS_LABEL_KEYS = {
+    "ATO": "common.status_ato",
+    "False alarm": "common.status_false_alarm",
+    "Normal": "common.status_normal",
 }
 
 
@@ -94,23 +92,43 @@ def _render_preprocess_card(
     """Render leakage-free preprocessing auto-suggest, form, and processed tensor summary."""
     with st.container(border=True):
         card_header(
-            "2. Ön işleme ve pencereleme",
-            "StandardScaler ve kategorik sözlük yalnızca Train setinde fit edilir.",
+            t("studio.prep_title"),
+            t("studio.prep_caption"),
             help=TERMS["data_leakage"],
         )
-        st.caption(f"Seçili girdi: `{selected_parquet}`")
+        st.caption(t("studio.selected_input", path=selected_parquet))
 
         with st.container(horizontal=True, vertical_alignment="center"):
-            with st.popover("Otomatik sınırlar", icon=":material/tune:"):
-                b_seq = st.slider("seq_len aralığı", 3, 40, (5, 20), key="bound_seq_len")
-                b_buf = st.slider("test_buffer aralığı", 10, 150, (15, 60), key="bound_test_buffer")
-                b_ratio = st.slider("train_ratio aralığı", 0.50, 0.90, (0.65, 0.85), step=0.05, key="bound_train_ratio")
-                b_fail = st.slider("fail_window aralığı", 2, 20, (3, 10), key="bound_fail_window")
-                b_fast = st.slider("fast_switch_sec aralığı (sn)", 600, 28800, (1800, 14400), step=300, key="bound_fast_switch")
-                b_min_val = st.number_input("Minimum doğrulama penceresi", min_value=5, max_value=100, value=15, key="bound_min_val")
+            with st.popover(t("studio.auto_bounds_btn"), icon=":material/tune:"):
+                b_seq = st.slider(t("studio.bound_seq_len"), 3, 40, (5, 20), key="bound_seq_len")
+                b_buf = st.slider(t("studio.bound_test_buffer"), 10, 150, (15, 60), key="bound_test_buffer")
+                b_ratio = st.slider(
+                    t("studio.bound_train_ratio"),
+                    0.50,
+                    0.90,
+                    (0.65, 0.85),
+                    step=0.05,
+                    key="bound_train_ratio",
+                )
+                b_fail = st.slider(t("studio.bound_fail_window"), 2, 20, (3, 10), key="bound_fail_window")
+                b_fast = st.slider(
+                    t("studio.bound_fast_switch"),
+                    600,
+                    28800,
+                    (1800, 14400),
+                    step=300,
+                    key="bound_fast_switch",
+                )
+                b_min_val = st.number_input(
+                    t("studio.bound_min_val"),
+                    min_value=5,
+                    max_value=100,
+                    value=15,
+                    key="bound_min_val",
+                )
 
             auto_prep_clicked = st.button(
-                "Parametreleri otomatik bul",
+                t("studio.auto_prep_btn"),
                 icon=":material/auto_fix_high:",
                 help=TERMS["auto_preprocess"],
                 key="btn_auto_preprocess",
@@ -118,7 +136,7 @@ def _render_preprocess_card(
 
         if auto_prep_clicked:
             try:
-                suggested, summary = suggest_preprocess_params(
+                suggested, _ = suggest_preprocess_params(
                     selected_parquet,
                     seq_len_min=int(b_seq[0]),
                     seq_len_max=int(b_seq[1]),
@@ -139,15 +157,25 @@ def _render_preprocess_card(
                     "prep_fail_window": suggested["fail_window"],
                     "prep_fast_switch_sec": suggested["fast_switch_sec"],
                 }
-                st.session_state.auto_prep_notice = summary
+                st.session_state.auto_prep_notice = t(
+                    "studio.auto_prep_summary",
+                    seq_len=suggested["seq_len"],
+                    test_buffer=suggested["test_buffer"],
+                    train_ratio=suggested["train_ratio"],
+                    fail_window=suggested["fail_window"],
+                    fast_switch_sec=suggested["fast_switch_sec"],
+                )
                 st.rerun()
             except Exception as exc:
-                st.error(f"Otomatik ön işleme önerisi başarısız oldu: {exc}", title="Otomasyon hatası")
+                st.error(
+                    t("studio.auto_prep_err_body", exc=exc),
+                    title=t("studio.auto_prep_err_title"),
+                )
 
         if st.session_state.get("auto_prep_notice"):
             st.info(
                 st.session_state.pop("auto_prep_notice"),
-                title="Ön işleme parametreleri güncellendi",
+                title=t("studio.auto_prep_updated_title"),
                 icon=":material/auto_fix_high:",
             )
 
@@ -155,14 +183,14 @@ def _render_preprocess_card(
             c1, c2 = st.columns(2)
             with c1:
                 seq_len = st.number_input(
-                    "Pencere uzunluğu (seq_len)",
+                    t("studio.seq_len_label"),
                     min_value=3,
                     max_value=50,
                     key="prep_seq_len",
                     help=TERMS["seq_len"],
                 )
                 train_ratio = st.slider(
-                    "Train oranı",
+                    t("studio.train_ratio_label"),
                     min_value=0.5,
                     max_value=0.9,
                     step=0.05,
@@ -170,7 +198,7 @@ def _render_preprocess_card(
                     help=TERMS["train_ratio"],
                 )
                 fail_window = st.number_input(
-                    "Başarısız giriş penceresi",
+                    t("studio.fail_window_label"),
                     min_value=2,
                     max_value=20,
                     key="prep_fail_window",
@@ -178,14 +206,14 @@ def _render_preprocess_card(
                 )
             with c2:
                 test_buffer = st.number_input(
-                    "Test tamponu (test_buffer)",
+                    t("studio.test_buffer_label"),
                     min_value=10,
                     max_value=200,
                     key="prep_test_buffer",
                     help=TERMS["test_buffer"],
                 )
                 fast_switch_sec = st.number_input(
-                    "Hızlı ülke değişimi (sn)",
+                    t("studio.fast_switch_label"),
                     min_value=300,
                     max_value=86400,
                     step=300,
@@ -194,7 +222,7 @@ def _render_preprocess_card(
                 )
 
             run_prep = st.form_submit_button(
-                "Ön işlemeyi çalıştır",
+                t("studio.run_prep_btn"),
                 type="primary",
                 icon=":material/tune:",
                 width="stretch",
@@ -203,12 +231,12 @@ def _render_preprocess_card(
         if run_prep:
             if test_buffer < seq_len:
                 st.error(
-                    f"`test_buffer` ({test_buffer}) en az `seq_len` ({seq_len}) kadar olmalıdır.",
-                    title="Geçersiz tampon boyutu",
+                    t("studio.invalid_buffer_body", test_buffer=test_buffer, seq_len=seq_len),
+                    title=t("studio.invalid_buffer_title"),
                 )
             else:
                 try:
-                    with st.spinner("Özellik mühendisliği ve 3B tensörler oluşturuluyor..."):
+                    with st.spinner(t("studio.prep_spinner")):
                         meta = run_preprocessing(
                             input_parquet=selected_parquet,
                             output_dir=processed_dir,
@@ -222,39 +250,51 @@ def _render_preprocess_card(
                     clear_artifact_caches()
                     wc = meta["window_counts"]
                     adapted_note = (
-                        " Kısa oturum geçmişi nedeniyle uyarlamalı bölünme ve pencere dolgusu (padding) uygulandı."
+                        t("studio.prep_adapted_note")
                         if meta.get("splits", {}).get("adapted")
                         else ""
                     )
-                    stale_note = (
-                        " Önceki model yeni tensörlerle uyumsuz olmaması için temizlendi; lütfen modeli yeniden eğitin."
-                        if cleared_stale
-                        else ""
-                    )
+                    stale_note = t("studio.prep_stale_note") if cleared_stale else ""
                     st.success(
-                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.{adapted_note}{stale_note}",
-                        title="Ön işleme tamamlandı",
+                        t(
+                            "studio.prep_done_body",
+                            train=wc["train"],
+                            val=wc["val"],
+                            test=wc["test"],
+                            adapted_note=adapted_note,
+                            stale_note=stale_note,
+                        ),
+                        title=t("studio.prep_done_title"),
                         icon=":material/check_circle:",
                     )
                 except Exception as exc:
-                    st.error(f"Ön işleme başarısız oldu: {exc}", title="Ön işleme hatası")
+                    st.error(
+                        t("studio.prep_err_body", exc=exc),
+                        title=t("studio.prep_err_title"),
+                    )
 
         if has_processed_artifacts(processed_dir):
             meta = load_processed_meta(processed_dir)
             wc = meta.get("window_counts", {})
-            src_name = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
-            st.markdown("**Bu kullanıcı için işlenmiş tensörler**")
+            src_name = os.path.basename(meta.get("input_parquet", t("common.unknown")))
+            st.markdown(t("studio.processed_tensors_heading"))
             st.table(
                 pd.DataFrame(
                     [
-                        ("Kaynak Parquet", src_name),
-                        ("Pencere uzunluğu", str(meta.get("seq_len", "—"))),
-                        ("Sayısal / Kategorik öznitelik", f"{len(meta['num_cols'])} / {len(meta['cat_cols'])}"),
-                        ("Train / Val / Test pencere", f"{wc.get('train', '—')} / {wc.get('val', '—')} / {wc.get('test', '—')}"),
+                        (t("studio.row_source_parquet"), src_name),
+                        (t("studio.row_seq_len"), str(meta.get("seq_len", "—"))),
+                        (
+                            t("studio.row_num_cat_features"),
+                            f"{len(meta['num_cols'])} / {len(meta['cat_cols'])}",
+                        ),
+                        (
+                            t("studio.row_split_windows"),
+                            f"{wc.get('train', '—')} / {wc.get('val', '—')} / {wc.get('test', '—')}",
+                        ),
                     ],
-                    columns=["Özellik", "Değer"],
+                    columns=[t("studio.table_col_property"), t("studio.table_col_value")],
                 ),
-                alt="Seçili kullanıcıya ait işlenmiş tensörlerin boyut ve öznitelik özeti",
+                alt=t("studio.processed_tensors_alt"),
             )
 
 
@@ -262,36 +302,36 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
     """Render hyperparameter search and LSTM/GRU-Autoencoder training controls."""
     with st.container(border=True):
         card_header(
-            "3. LSTM-Autoencoder eğitimi",
-            "Yalnızca normal oturum pencereleri üzerinde Early Stopping ile eğitilir.",
+            t("studio.train_title"),
+            t("studio.train_caption"),
             help=TERMS["reconstruction_mse"],
         )
         if not has_processed_artifacts(processed_dir):
             st.info(
-                "Eğitim başlatmak için önce sol panelden **Ön işlemeyi çalıştır** adımını tamamlayın.",
-                title="İşlenmiş tensörler bekleniyor",
+                t("studio.wait_tensors_body"),
+                title=t("studio.wait_tensors_title"),
                 icon=":material/info:",
             )
             return
 
         with st.container(horizontal=True, vertical_alignment="center"):
-            with st.popover("Arama sınırları", icon=":material/tune:"):
+            with st.popover(t("studio.search_bounds_btn"), icon=":material/tune:"):
                 t_hidden = st.pills(
-                    "Gizli boyut adayları (hidden_dim)",
+                    t("studio.tune_hidden_dims"),
                     options=[16, 32, 64, 128],
                     default=[16, 32, 64],
                     selection_mode="multi",
                     key="tune_hidden_dims",
                 )
                 t_layers = st.pills(
-                    "LSTM katman adayları",
+                    t("studio.tune_num_layers"),
                     options=[1, 2, 3],
                     default=[1, 2],
                     selection_mode="multi",
                     key="tune_num_layers",
                 )
                 t_drop = st.slider(
-                    "Dropout aralığı",
+                    t("studio.tune_dropout"),
                     min_value=0.0,
                     max_value=0.5,
                     value=(0.1, 0.3),
@@ -299,28 +339,28 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
                     key="tune_dropout_range",
                 )
                 t_lrs = st.pills(
-                    "Öğrenme oranı adayları (lr)",
+                    t("studio.tune_lrs"),
                     options=[0.0005, 0.001, 0.003, 0.005],
                     default=[0.0005, 0.001, 0.003],
                     selection_mode="multi",
                     key="tune_lrs",
                 )
                 t_batches = st.pills(
-                    "Batch boyutu adayları",
+                    t("studio.tune_batches"),
                     options=[16, 32, 64],
                     default=[16, 32],
                     selection_mode="multi",
                     key="tune_batches",
                 )
                 t_rnn_types = st.pills(
-                    "RNN omurgası adayları",
+                    t("studio.tune_rnn_types"),
                     options=["lstm", "gru"],
                     default=["lstm"],
                     selection_mode="multi",
                     key="tune_rnn_types",
                 )
                 t_noise_stds = st.pills(
-                    "Denoising gürültü adayları (noise_std)",
+                    t("studio.tune_noise_stds"),
                     options=[0.0, 0.05, 0.1],
                     default=[0.0],
                     selection_mode="multi",
@@ -328,28 +368,46 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
                 )
                 tc1, tc2 = st.columns(2)
                 with tc1:
-                    t_trials = st.number_input("Maksimum deneme", min_value=2, max_value=24, value=6, key="tune_max_trials")
+                    t_trials = st.number_input(
+                        t("studio.tune_max_trials"),
+                        min_value=2,
+                        max_value=24,
+                        value=6,
+                        key="tune_max_trials",
+                    )
                 with tc2:
-                    t_epochs = st.number_input("Deneme başına epoch", min_value=5, max_value=50, value=15, key="tune_epochs")
+                    t_epochs = st.number_input(
+                        t("studio.tune_epochs"),
+                        min_value=5,
+                        max_value=50,
+                        value=15,
+                        key="tune_epochs",
+                    )
 
             auto_train_clicked = st.button(
-                "Hiperparametreleri otomatik bul",
+                t("studio.auto_train_btn"),
                 icon=":material/auto_fix_high:",
                 help=TERMS["auto_train"],
                 key="btn_auto_train",
             )
 
         if auto_train_clicked:
-            tune_bar = st.progress(0.0, text="Hiperparametre araması başlatılıyor...")
+            tune_bar = st.progress(0.0, text=t("studio.tune_starting"))
             tune_status = st.empty()
 
             def on_trial(idx: int, total: int, rec: dict, is_best: bool) -> None:
-                tag = " · en iyi" if is_best else ""
+                tag = t("studio.tune_best_tag") if is_best else ""
                 tune_bar.progress(
                     idx / total,
-                    text=(
-                        f"Deneme {idx}/{total} | h={rec['hidden_dim']}, L={rec['num_layers']}, "
-                        f"lr={rec['lr']} -> Val MSE: {rec['best_val_mse']:.5f}{tag}"
+                    text=t(
+                        "studio.tune_trial_progress",
+                        idx=idx,
+                        total=total,
+                        hidden_dim=rec["hidden_dim"],
+                        num_layers=rec["num_layers"],
+                        lr=rec["lr"],
+                        val_mse=rec["best_val_mse"],
+                        tag=tag,
                     ),
                 )
 
@@ -383,40 +441,53 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
                     "train_noise_std": best_hp["noise_std"],
                 }
                 st.session_state.tune_trials_df = pd.DataFrame(trials)
-                st.session_state.auto_train_notice = (
-                    f"{len(trials)} deneme arasından en düşük doğrulama MSE (**{trials[0]['best_val_mse']:.5f}**) "
-                    f"ile `rnn_type={best_hp['rnn_type']}`, `hidden_dim={best_hp['hidden_dim']}`, "
-                    f"`num_layers={best_hp['num_layers']}`, `dropout={best_hp['dropout']}`, "
-                    f"`lr={best_hp['lr']}`, `batch_size={best_hp['batch_size']}`, `noise_std={best_hp['noise_std']}` seçildi."
+                st.session_state.auto_train_notice = t(
+                    "studio.auto_train_notice",
+                    count=len(trials),
+                    val_mse=trials[0]["best_val_mse"],
+                    rnn_type=best_hp["rnn_type"],
+                    hidden_dim=best_hp["hidden_dim"],
+                    num_layers=best_hp["num_layers"],
+                    dropout=best_hp["dropout"],
+                    lr=best_hp["lr"],
+                    batch_size=best_hp["batch_size"],
+                    noise_std=best_hp["noise_std"],
                 )
                 st.rerun()
             except RuntimeError as exc:
                 tune_bar.empty()
-                tune_status.warning(str(exc), title="Seçilen cihaz kullanılamıyor", icon=":material/memory:")
+                tune_status.warning(
+                    str(exc),
+                    title=t("studio.device_unavailable_title"),
+                    icon=":material/memory:",
+                )
             except Exception as exc:
                 tune_bar.empty()
-                tune_status.error(f"Otomatik arama başarısız oldu: {exc}", title="Otomasyon hatası")
+                tune_status.error(
+                    t("studio.auto_train_err_body", exc=exc),
+                    title=t("studio.auto_prep_err_title"),
+                )
 
         if st.session_state.get("auto_train_notice"):
             st.info(
                 st.session_state.pop("auto_train_notice"),
-                title="En iyi eğitim parametreleri forma aktarıldı",
+                title=t("studio.auto_train_updated_title"),
                 icon=":material/auto_fix_high:",
             )
 
         if "tune_trials_df" in st.session_state:
-            trials_exp = st.expander("Son hiperparametre arama denemeleri", on_change="rerun")
+            trials_exp = st.expander(t("studio.recent_trials_exp"), on_change="rerun")
             if trials_exp.open:
                 with trials_exp:
                     st.dataframe(
                         st.session_state.tune_trials_df,
                         hide_index=True,
-                        alt="Hiperparametre arama denemeleri ve doğrulama MSE skorları",
+                        alt=t("studio.recent_trials_alt"),
                     )
 
         with st.form("train_form"):
             rnn_type = st.segmented_control(
-                "RNN omurgası",
+                t("studio.rnn_backbone_label"),
                 options=["lstm", "gru"],
                 format_func=lambda v: v.upper(),
                 required=True,
@@ -425,51 +496,128 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
             )
             t1, t2 = st.columns(2)
             with t1:
-                hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, step=8, key="train_hidden_dim", help=TERMS["hidden_dim"])
-                num_layers = st.number_input("Katman sayısı", min_value=1, max_value=4, key="train_num_layers", help=TERMS["num_layers"])
-                dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, step=0.05, key="train_dropout", help=TERMS["dropout"])
-                batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, step=8, key="train_batch_size", help=TERMS["batch_size"])
-                grad_clip = st.number_input("Gradyan kırpma (grad_clip)", min_value=0.0, max_value=10.0, step=0.5, key="train_grad_clip", help=TERMS["grad_clip"])
+                hidden_dim = st.number_input(
+                    t("studio.hidden_dim_label"),
+                    min_value=8,
+                    max_value=256,
+                    step=8,
+                    key="train_hidden_dim",
+                    help=TERMS["hidden_dim"],
+                )
+                num_layers = st.number_input(
+                    t("studio.num_layers_label"),
+                    min_value=1,
+                    max_value=4,
+                    key="train_num_layers",
+                    help=TERMS["num_layers"],
+                )
+                dropout = st.slider(
+                    t("studio.dropout_label"),
+                    min_value=0.0,
+                    max_value=0.5,
+                    step=0.05,
+                    key="train_dropout",
+                    help=TERMS["dropout"],
+                )
+                batch_size = st.number_input(
+                    t("studio.batch_size_label"),
+                    min_value=8,
+                    max_value=256,
+                    step=8,
+                    key="train_batch_size",
+                    help=TERMS["batch_size"],
+                )
+                grad_clip = st.number_input(
+                    t("studio.grad_clip_label"),
+                    min_value=0.0,
+                    max_value=10.0,
+                    step=0.5,
+                    key="train_grad_clip",
+                    help=TERMS["grad_clip"],
+                )
             with t2:
-                epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, step=5, key="train_epochs", help=TERMS["epochs"])
-                lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, format="%.5f", key="train_lr", help=TERMS["lr"])
-                patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, key="train_patience", help=TERMS["patience"])
-                seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, key="train_seed", help=TERMS["seed"])
-                noise_std = st.number_input("Denoising gürültü (noise_std)", min_value=0.0, max_value=0.5, step=0.01, format="%.2f", key="train_noise_std", help=TERMS["noise_std"])
+                epochs = st.number_input(
+                    t("studio.max_epochs_label"),
+                    min_value=5,
+                    max_value=200,
+                    step=5,
+                    key="train_epochs",
+                    help=TERMS["epochs"],
+                )
+                lr = st.number_input(
+                    t("studio.lr_label"),
+                    min_value=1e-5,
+                    max_value=1e-1,
+                    format="%.5f",
+                    key="train_lr",
+                    help=TERMS["lr"],
+                )
+                patience = st.number_input(
+                    t("studio.patience_label"),
+                    min_value=2,
+                    max_value=25,
+                    key="train_patience",
+                    help=TERMS["patience"],
+                )
+                seed = st.number_input(
+                    t("studio.seed_label"),
+                    min_value=0,
+                    max_value=9999,
+                    key="train_seed",
+                    help=TERMS["seed"],
+                )
+                noise_std = st.number_input(
+                    t("studio.noise_std_label"),
+                    min_value=0.0,
+                    max_value=0.5,
+                    step=0.01,
+                    format="%.2f",
+                    key="train_noise_std",
+                    help=TERMS["noise_std"],
+                )
 
             use_lr_scheduler = st.checkbox(
-                "Adaptif öğrenme oranı (ReduceLROnPlateau)",
+                t("studio.lr_scheduler_label"),
                 key="train_use_lr_scheduler",
             )
 
             device_choice = st.segmented_control(
-                "Çalıştırma cihazı",
+                t("studio.device_label"),
                 options=["auto", "cpu", "mps", "cuda"],
                 required=True,
                 key="train_device",
                 help=TERMS["device"],
             )
             st.caption(
-                "Bu sistemde kullanılabilir donanım: "
-                + ", ".join(f"`{d}`" for d in available_devices())
+                t(
+                    "studio.available_devices_caption",
+                    devices=", ".join(f"`{d}`" for d in available_devices()),
+                )
             )
 
             run_train = st.form_submit_button(
-                "Modeli eğit",
+                t("studio.run_train_btn"),
                 type="primary",
                 icon=":material/play_arrow:",
                 width="stretch",
             )
 
         if run_train:
-            progress_bar = st.progress(0.0, text="Eğitim başlatılıyor...")
+            progress_bar = st.progress(0.0, text=t("studio.train_starting"))
             status_slot = st.empty()
 
             def on_epoch(ep: int, total: int, tr_loss: float, va_loss: float, is_best: bool) -> None:
-                best_tag = " · en iyi ağırlık kaydedildi" if is_best else ""
+                best_tag = t("studio.train_best_tag") if is_best else ""
                 progress_bar.progress(
                     ep / total,
-                    text=f"Epoch {ep}/{total} | Train MSE: {tr_loss:.5f} | Val MSE: {va_loss:.5f}{best_tag}",
+                    text=t(
+                        "studio.train_epoch_progress",
+                        ep=ep,
+                        total=total,
+                        tr_loss=tr_loss,
+                        va_loss=va_loss,
+                        best_tag=best_tag,
+                    ),
                 )
 
             try:
@@ -492,24 +640,32 @@ def _render_training_card(processed_dir: str, model_dir: str) -> None:
                     on_epoch_end=on_epoch,
                 )
                 clear_artifact_caches()
-                progress_bar.progress(1.0, text="Eğitim tamamlandı.")
-                early_note = " (Early stopping tetiklendi)" if config["stopped_early"] else ""
+                progress_bar.progress(1.0, text=t("studio.train_done_progress"))
+                early_note = t("studio.train_early_note") if config["stopped_early"] else ""
                 status_slot.success(
-                    f"En iyi doğrulama MSE: **{config['best_val_loss']:.5f}** "
-                    f"(Epoch {config['best_epoch']}/{config['epochs_run']}){early_note}.",
-                    title="Model kaydedildi",
+                    t(
+                        "studio.train_done_body",
+                        best_val_loss=config["best_val_loss"],
+                        best_epoch=config["best_epoch"],
+                        epochs_run=config["epochs_run"],
+                        early_note=early_note,
+                    ),
+                    title=t("studio.train_done_title"),
                     icon=":material/check_circle:",
                 )
             except RuntimeError as exc:
                 progress_bar.empty()
                 status_slot.warning(
                     str(exc),
-                    title="Seçilen cihaz kullanılamıyor",
+                    title=t("studio.device_unavailable_title"),
                     icon=":material/memory:",
                 )
             except Exception as exc:
                 progress_bar.empty()
-                status_slot.error(f"Eğitim sırasında hata oluştu: {exc}", title="Eğitim hatası")
+                status_slot.error(
+                    t("studio.train_err_body", exc=exc),
+                    title=t("studio.train_err_title"),
+                )
 
 
 def _render_evaluation_section(
@@ -520,9 +676,8 @@ def _render_evaluation_section(
     """Render evaluation controls, KPIs, anomaly plots, and filterable test-window table."""
     if not (has_processed_artifacts(processed_dir) and has_model_artifacts(model_dir)):
         st.info(
-            f"`{os.path.basename(selected_parquet)}` için henüz eğitilmiş model yok. "
-            "Sonuçları ve anomali grafiklerini görmek için yukarıdan **Ön işlemeyi çalıştır** ve **Modeli eğit** adımlarını tamamlayın.",
-            title="Bu kullanıcı için model henüz eğitilmedi",
+            t("studio.eval_not_ready_body", name=os.path.basename(selected_parquet)),
+            title=t("studio.eval_not_ready_title"),
             icon=":material/info:",
         )
         return
@@ -532,18 +687,19 @@ def _render_evaluation_section(
 
     model_cfg = load_model_config(model_dir)
     meta = load_processed_meta(processed_dir)
-    evaluated_source = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
+    evaluated_source = os.path.basename(meta.get("input_parquet", t("common.unknown")))
 
     with st.container(border=True):
         controls = card_header(
-            "4. Değerlendirme ve anomali analizi",
-            f"Değerlendirilen veri: `{evaluated_source}` · Doğrulama hatalarından türetilen eşik ve 4 kademeli RBA kararı anlık güncellenir.",
+            t("studio.eval_title"),
+            t("studio.eval_caption", source=evaluated_source),
             help=TERMS["threshold_sigma"],
         )
         analysis_view = controls.segmented_control(
-            "Analiz görünümü",
-            options=["Genel bakış", "Anomali inceleme"],
-            default="Genel bakış",
+            t("studio.analysis_view_label"),
+            options=["overview", "inspect"],
+            default="overview",
+            format_func=lambda k: t(f"studio.view_{k}"),
             required=True,
             label_visibility="collapsed",
             key="studio_analysis_view",
@@ -552,41 +708,46 @@ def _render_evaluation_section(
         mode_c1, mode_c2, mode_c3 = st.columns([2, 2, 1.5], vertical_alignment="center")
         with mode_c1:
             scoring_mode = st.segmented_control(
-                "Skorlama modu",
+                t("studio.scoring_mode_label"),
                 options=scoring_options,
                 default="mse",
-                format_func=lambda k: _SCORING_LABELS[k],
+                format_func=lambda k: t(f"studio.scoring_{k}"),
                 required=True,
                 key="studio_scoring_mode",
                 help=TERMS["scoring_mode"],
             )
         with mode_c2:
             decision_mode = st.segmented_control(
-                "RBA karar eşik modu",
-                options=list(_DECISION_LABELS.keys()),
+                t("studio.decision_mode_label"),
+                options=["sigma", "percentile"],
                 default="sigma",
-                format_func=lambda k: _DECISION_LABELS[k],
+                format_func=lambda k: t(f"studio.decision_{k}"),
                 required=True,
                 key="studio_decision_mode",
                 help=TERMS["rba_decision"],
             )
         with mode_c3:
             enable_rule_escalation = st.toggle(
-                "Kural eskalasyonu",
+                t("studio.rule_escalation_label"),
                 value=True,
                 key="studio_rule_escalation",
                 help=TERMS["rba_decision"],
             )
 
         if not has_maha:
-            st.caption("Not: Mahalanobis skorlamasını etkinleştirmek için modeli güncel sürümle bir kez yeniden eğitin.")
+            st.caption(t("studio.maha_retrain_note"))
 
         try:
-            eval_bundle = load_evaluation_bundle(processed_dir, model_dir, scoring_mode=str(scoring_mode))
+            with st.spinner(t("spinners.evaluating_test")):
+                eval_bundle = load_evaluation_bundle(
+                    processed_dir,
+                    model_dir,
+                    scoring_mode=str(scoring_mode),
+                )
         except ModelCompatibilityError as exc:
             st.warning(
                 str(exc),
-                title="Kayıtlı model işlenmiş veriyle uyumsuz",
+                title=t("studio.model_incompatible_title"),
                 icon=":material/warning:",
             )
             return
@@ -594,7 +755,7 @@ def _render_evaluation_section(
         sig_col, btn_col = st.columns([3, 2], vertical_alignment="bottom")
         with sig_col:
             sigma = st.slider(
-                "Anomali eşiği katsayısı (σ)",
+                t("studio.sigma_slider_label"),
                 min_value=0.5,
                 max_value=20.0,
                 value=float(st.session_state.sigma),
@@ -605,17 +766,21 @@ def _render_evaluation_section(
             st.session_state.sigma = sigma
         with btn_col:
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
-                with st.popover("Eşik sınırları", icon=":material/tune:"):
+                with st.popover(t("studio.threshold_bounds_btn"), icon=":material/tune:"):
                     s_method = st.segmented_control(
-                        "Eşik bulma yöntemi",
-                        options=list(_SIGMA_METHOD_LABELS.keys()),
+                        t("studio.sigma_method_label"),
+                        options=["validation_quantile", "test_far_constrained"],
                         default="validation_quantile",
-                        format_func=lambda k: _SIGMA_METHOD_LABELS[k],
+                        format_func=lambda k: (
+                            t("studio.sigma_method_val")
+                            if k == "validation_quantile"
+                            else t("studio.sigma_method_test")
+                        ),
                         required=True,
                         key="bound_sigma_method",
                     )
                     s_bounds = st.slider(
-                        "Sigma (σ) aralığı",
+                        t("studio.sigma_range_label"),
                         min_value=0.5,
                         max_value=20.0,
                         value=(1.0, 15.0),
@@ -623,7 +788,7 @@ def _render_evaluation_section(
                         key="bound_sigma_range",
                     )
                     s_target_far = st.slider(
-                        "Hedef yanlış alarm üst sınırı (FAR %)",
+                        t("studio.target_far_label"),
                         min_value=1.0,
                         max_value=20.0,
                         value=5.0,
@@ -631,7 +796,7 @@ def _render_evaluation_section(
                         key="bound_sigma_far",
                     )
                 auto_sigma_clicked = st.button(
-                    "Eşiği otomatik bul",
+                    t("studio.auto_sigma_btn"),
                     icon=":material/auto_fix_high:",
                     help=TERMS["auto_sigma"],
                     key="btn_auto_sigma",
@@ -639,7 +804,7 @@ def _render_evaluation_section(
 
         if auto_sigma_clicked:
             try:
-                best_sigma, sigma_summary = find_optimal_sigma(
+                best_sigma, _ = find_optimal_sigma(
                     eval_bundle["val_errors"],
                     eval_bundle["test_errors"],
                     eval_bundle["y_test"],
@@ -653,15 +818,27 @@ def _render_evaluation_section(
                     "sigma": best_sigma,
                     "studio_sigma_slider": best_sigma,
                 }
-                st.session_state.auto_sigma_notice = sigma_summary
+                notice_key = (
+                    "studio.auto_sigma_val_summary"
+                    if s_method == "validation_quantile"
+                    else "studio.auto_sigma_test_summary"
+                )
+                st.session_state.auto_sigma_notice = t(
+                    notice_key,
+                    sigma=best_sigma,
+                    target_far=float(s_target_far),
+                )
                 st.rerun()
             except Exception as exc:
-                st.error(f"Otomatik eşik hesaplanamadı: {exc}", title="Eşik otomasyon hatası")
+                st.error(
+                    t("studio.auto_sigma_err_body", exc=exc),
+                    title=t("studio.auto_sigma_err_title"),
+                )
 
         if st.session_state.get("auto_sigma_notice"):
             st.info(
                 st.session_state.pop("auto_sigma_notice"),
-                title="Anomali eşiği güncellendi",
+                title=t("studio.auto_sigma_updated_title"),
                 icon=":material/auto_fix_high:",
             )
 
@@ -676,20 +853,20 @@ def _render_evaluation_section(
 
     tsum = metrics["tier_summary"]
     st.markdown(
-        f"**RBA Karar Dağılımı:** "
+        f"{t('studio.rba_dist_heading')} "
         f":green-badge[ALLOW: {tsum['ALLOW']}] "
         f":blue-badge[MFA: {tsum['MFA']}] "
         f":orange-badge[ALERT: {tsum['ALERT']}] "
         f":red-badge[BLOCK: {tsum['BLOCK']}] "
-        f":gray-badge[Kural eskalasyonu: {tsum['escalated']}]",
+        f":gray-badge[{t('studio.rba_rule_escalated_badge', count=tsum['escalated'])}]",
         help=TERMS["rba_decision"],
     )
 
-    if analysis_view == "Genel bakış":
+    if analysis_view == "overview":
         with st.container(border=True):
             card_header(
-                "Test seti anomali skorları",
-                "Yakınlaştırmak için fare tekerleğini veya alttaki kaydırıcıyı kullanın.",
+                t("studio.timeline_title"),
+                t("studio.timeline_caption"),
                 badge=":blue-badge[:material/timeline: ECharts]",
                 help=TERMS["anomaly_timeline"],
             )
@@ -706,8 +883,8 @@ def _render_evaluation_section(
         with left_col:
             with st.container(border=True):
                 card_header(
-                    "ATO olayı özeti",
-                    "Test setindeki en yüksek skorlu gerçek hesap ele geçirme penceresi.",
+                    t("studio.ato_summary_title"),
+                    t("studio.ato_summary_caption"),
                     help=TERMS["ato"],
                 )
                 if metrics["ato_idx"] is not None:
@@ -715,53 +892,84 @@ def _render_evaluation_section(
                     ato_dec = metrics["decisions"][metrics["ato_idx"]]
                     ato_reasons = metrics["explanations"][metrics["ato_idx"]]
                     ratio = metrics["ato_score"] / max(metrics["val_mean"], 1e-9)
-                    score_label = "Mahalanobis skoru" if scoring_mode == "mahalanobis" else "Yeniden yapılandırma MSE"
+                    score_label = (
+                        t("studio.score_label_maha")
+                        if scoring_mode == "mahalanobis"
+                        else t("studio.score_label_mse")
+                    )
                     summary_rows = [
-                        ("ATO pencere indeksi", str(metrics["ato_idx"])),
+                        (t("studio.row_ato_idx"), str(metrics["ato_idx"])),
                         (score_label, f"{metrics['ato_score']:.5f}"),
-                        ("Anomali yüzdeliği", f"%{metrics['ato_percentile'] * 100:.1f}"),
-                        ("Doğrulama ortalamasına oranı", f"{ratio:.2f}×"),
-                        ("Sıralama (Rank)", f"{metrics['rank']} / {metrics['total_windows']}"),
-                        ("RBA kararı", f"{ato_dec['tier_label']} (ML: {ato_dec['ml_tier']})"),
-                        ("Eşik kararı", "Alarm üretildi (Eşik aşıldı)" if metrics["detected"] else "Kaçırıldı (Eşik altında)"),
+                        (
+                            t("studio.row_anomaly_pct"),
+                            format_pct(metrics["ato_percentile"] * 100.0, decimals=1),
+                        ),
+                        (t("studio.row_val_ratio"), f"{ratio:.2f}×"),
+                        (t("studio.row_rank"), f"{metrics['rank']} / {metrics['total_windows']}"),
+                        (
+                            t("studio.row_rba_decision"),
+                            f"{translate_tier_label(ato_dec['tier'])} (ML: {ato_dec['ml_tier']})",
+                        ),
+                        (
+                            t("studio.row_threshold_decision"),
+                            t("studio.threshold_alert_triggered")
+                            if metrics["detected"]
+                            else t("studio.threshold_missed"),
+                        ),
                     ]
                     if ato_dec["triggered_rules"]:
-                        summary_rows.append(("Tetiklenen kurallar", "; ".join(ato_dec["triggered_rules"])))
-                    for col_name, label in (
-                        ("Login Timestamp", "Oturum zamanı"),
-                        ("Country", "Ülke"),
-                        ("City", "Şehir"),
-                        ("ASN", "ASN"),
-                        ("Device Type", "Cihaz türü"),
-                        ("Is Attack IP", "Saldırı IP etiketi (yalnızca analiz)"),
+                        localized_rules = [translate_rule_text(r) for r in ato_dec["triggered_rules"]]
+                        summary_rows.append((t("studio.row_triggered_rules"), "; ".join(localized_rules)))
+                    for col_name, label_key in (
+                        ("Login Timestamp", "studio.ctx_timestamp"),
+                        ("Country", "studio.ctx_country"),
+                        ("City", "studio.ctx_city"),
+                        ("ASN", "studio.ctx_asn"),
+                        ("Device Type", "studio.ctx_device"),
+                        ("Is Attack IP", "studio.ctx_attack_ip"),
                     ):
                         if col_name in ato_row.index:
-                            summary_rows.append((label, str(ato_row[col_name])))
+                            summary_rows.append((t(label_key), str(ato_row[col_name])))
 
                     st.table(
-                        pd.DataFrame(summary_rows, columns=["Alan", "Değer"]),
-                        alt="ATO olay penceresinin özet metrikleri ve oturum bağlamı",
+                        pd.DataFrame(
+                            summary_rows,
+                            columns=[t("studio.table_col_field"), t("studio.table_col_value")],
+                        ),
+                        alt=t("studio.ato_summary_alt"),
                     )
-                    st.markdown("**Başlıca Anomali Nedenleri (Top-3)**", help=TERMS["explainability"])
+                    st.markdown(t("studio.top_reasons_heading"), help=TERMS["explainability"])
                     st.table(
                         pd.DataFrame(
                             [
-                                (r["reason"], r["feature"], f"%{r['share_pct']:.1f}")
+                                (
+                                    translate_feature_reason(str(r["feature"])),
+                                    r["feature"],
+                                    format_pct(float(r["share_pct"]), decimals=1),
+                                )
                                 for r in ato_reasons
                             ],
-                            columns=["Açıklama", "Özellik", "Hata Katkısı"],
+                            columns=[
+                                t("studio.table_col_explanation"),
+                                t("studio.table_col_feature"),
+                                t("studio.table_col_share"),
+                            ],
                         ),
-                        alt="ATO penceresinde anomali skoruna en yüksek katkıyı yapan ilk 3 özellik",
+                        alt=t("studio.top_reasons_alt"),
                     )
                 else:
-                    st.warning("Test setinde ATO etiketi bulunamadı.", icon=":material/warning:")
+                    st.warning(t("studio.no_ato_warning"), icon=":material/warning:")
 
         with right_col:
             with st.container(border=True):
                 card_header(
-                    "Model ve eğitim kayıp eğrisi",
-                    f"Cihaz: `{model_cfg.get('device', 'cpu')}` · En iyi epoch: {model_cfg.get('best_epoch', '—')} · "
-                    f"En iyi Val MSE: {model_cfg.get('best_val_loss', 0.0):.5f}",
+                    t("studio.model_card_title"),
+                    t(
+                        "studio.model_card_caption",
+                        device=model_cfg.get("device", "cpu"),
+                        best_epoch=model_cfg.get("best_epoch", "—"),
+                        best_val_loss=model_cfg.get("best_val_loss", 0.0),
+                    ),
                     help=TERMS["loss_curve"],
                 )
                 history = model_cfg.get("history")
@@ -773,24 +981,33 @@ def _render_evaluation_section(
                         key="studio_loss_curve",
                     )
                 config_rows = [
-                    ("RNN omurgası", str(model_cfg.get("rnn_type", "lstm")).upper()),
-                    ("Gizli katman (hidden_dim)", str(model_cfg.get("hidden_dim", "—"))),
-                    ("Katman sayısı", str(model_cfg.get("num_layers", "—"))),
-                    ("Dropout", str(model_cfg.get("dropout", "—"))),
-                    ("Gradyan kırpma / Gürültü", f"{model_cfg.get('grad_clip', 0.0)} / {model_cfg.get('noise_std', 0.0)}"),
-                    ("Sayısal / Kategorik öznitelik", f"{len(meta['num_cols'])} / {len(meta['cat_cols'])}"),
+                    (t("studio.row_rnn_backbone"), str(model_cfg.get("rnn_type", "lstm")).upper()),
+                    (t("studio.row_hidden_dim"), str(model_cfg.get("hidden_dim", "—"))),
+                    (t("studio.row_num_layers"), str(model_cfg.get("num_layers", "—"))),
+                    (t("studio.row_dropout"), str(model_cfg.get("dropout", "—"))),
+                    (
+                        t("studio.row_grad_noise"),
+                        f"{model_cfg.get('grad_clip', 0.0)} / {model_cfg.get('noise_std', 0.0)}",
+                    ),
+                    (
+                        t("studio.row_num_cat_features"),
+                        f"{len(meta['num_cols'])} / {len(meta['cat_cols'])}",
+                    ),
                 ]
                 st.table(
-                    pd.DataFrame(config_rows, columns=["Parametre", "Değer"]),
-                    alt="LSTM-Autoencoder mimari ve eğitim parametreleri",
+                    pd.DataFrame(
+                        config_rows,
+                        columns=[t("studio.table_col_param"), t("studio.table_col_value")],
+                    ),
+                    alt=t("studio.model_config_alt"),
                 )
     else:
         left_col, right_col = st.columns(2)
         with left_col:
             with st.container(border=True):
                 card_header(
-                    "Doğrulama vs. Test hata dağılımı",
-                    "Normal doğrulama pencereleri ile test pencerelerinin anomali skoru histogramı.",
+                    t("studio.error_dist_title"),
+                    t("studio.error_dist_caption"),
                     help=TERMS["error_distribution"],
                 )
                 render_error_distribution(
@@ -804,15 +1021,15 @@ def _render_evaluation_section(
         with right_col:
             with st.container(border=True):
                 sweep_ctrl = card_header(
-                    "Sigma (σ) eşiği duyarlılık analizi",
-                    "Yanlış alarm oranı (FAR) ile ATO tespit başarısı arasındaki denge.",
+                    t("studio.sigma_sweep_title"),
+                    t("studio.sigma_sweep_caption"),
                     help=TERMS["sweep_sampling"],
                 )
                 sweep_sampling = sweep_ctrl.segmented_control(
-                    "Tarama ölçeği",
+                    t("studio.sweep_scale_label"),
                     options=["linear", "log"],
                     default="linear",
-                    format_func=lambda v: "Doğrusal" if v == "linear" else "Logaritmik",
+                    format_func=lambda v: t("studio.sweep_linear") if v == "linear" else t("studio.sweep_log"),
                     required=True,
                     label_visibility="collapsed",
                     key="studio_sweep_sampling",
@@ -832,14 +1049,19 @@ def _render_evaluation_section(
 
         with st.container(border=True):
             table_controls = card_header(
-                "Test pencereleri tablosu",
-                "Seçili durumlara ve RBA kademelerine göre filtrelenmiş test pencereleri, nedenleri ve oturum bağlamı.",
+                t("studio.windows_table_title"),
+                t("studio.windows_table_caption"),
                 help=TERMS["explainability"],
             )
             sort_mode = table_controls.segmented_control(
-                "Sıralama",
-                options=["En yüksek skor", "Kronolojik"],
-                default="En yüksek skor",
+                t("studio.sort_label"),
+                options=["score_desc", "chronological"],
+                default="score_desc",
+                format_func=lambda k: (
+                    t("studio.sort_highest_score")
+                    if k == "score_desc"
+                    else t("studio.sort_chronological")
+                ),
                 required=True,
                 label_visibility="collapsed",
                 key="studio_sort_mode",
@@ -847,16 +1069,17 @@ def _render_evaluation_section(
             f_col1, f_col2 = st.columns(2)
             with f_col1:
                 selected_statuses = st.pills(
-                    "Pencere durumu filtresi",
+                    t("studio.filter_status_label"),
                     options=["ATO", "False alarm", "Normal"],
                     default=["ATO", "False alarm"],
+                    format_func=lambda s: t(_STATUS_LABEL_KEYS[s]),
                     selection_mode="multi",
                     help=TERMS["ato"],
                     key="studio_status_pills",
                 )
             with f_col2:
                 selected_tiers = st.pills(
-                    "RBA kademesi filtresi",
+                    t("studio.filter_tier_label"),
                     options=["ALLOW", "MFA", "ALERT", "BLOCK"],
                     default=["ALLOW", "MFA", "ALERT", "BLOCK"],
                     selection_mode="multi",
@@ -870,7 +1093,7 @@ def _render_evaluation_section(
             if selected_tiers:
                 filtered_df = filtered_df[filtered_df["rba_tier"].isin(selected_tiers)]
 
-            if sort_mode == "En yüksek skor":
+            if sort_mode == "score_desc":
                 filtered_df = filtered_df.sort_values("score", ascending=False)
             else:
                 filtered_df = filtered_df.sort_values("window_idx", ascending=True)
@@ -879,12 +1102,12 @@ def _render_evaluation_section(
                 filtered_df,
                 hide_index=True,
                 height=380,
-                alt="Filtrelenmiş test pencereleri, anomali skorları ve oturum detayları",
+                alt=t("studio.windows_table_alt"),
             )
 
             csv_bytes = filtered_df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                "Filtrelenmiş tabloyu CSV olarak indir",
+                t("studio.download_csv_btn"),
                 data=csv_bytes,
                 file_name=f"rba_lstm_test_windows_sigma_{sigma:.1f}.csv",
                 mime="text/csv",
@@ -895,23 +1118,18 @@ def _render_evaluation_section(
 def main() -> None:
     _init_studio_state()
 
-    st.caption(
-        "`data/` klasöründen bir kullanıcı Parquet dosyası seçin, sızıntısız ön işleme ve "
-        "LSTM-Autoencoder eğitimini çalıştırın, ardından ATO tespit sonuçlarını aynı ekranda inceleyin."
-    )
+    st.caption(t("studio.page_caption"))
 
     parquets = discover_parquet_files(st.session_state.data_dir)
     with st.container(border=True):
         card_header(
-            "1. Kullanıcı verisi seçimi (`data/`)",
-            "Ön işleme ve eğitim için `data/` klasöründeki bir `.parquet` dosyasını seçin.",
+            t("studio.step1_title"),
+            t("studio.step1_caption"),
         )
         if not parquets:
             st.info(
-                "`data/` klasöründe henüz `.parquet` dosyası bulunamadı. "
-                "Üst menüden **Veri keşfi** sayfasına giderek RBA CSV'den kullanıcı çıkarabilir "
-                "veya sentetik veri üretebilirsiniz.",
-                title="Parquet dosyası bulunamadı",
+                t("studio.no_parquet_body"),
+                title=t("studio.no_parquet_title"),
                 icon=":material/info:",
             )
             st.stop()
@@ -920,9 +1138,8 @@ def main() -> None:
 
     if not selected_parquet or not os.path.isfile(selected_parquet):
         st.info(
-            "Ön işleme, model eğitimi ve anomali analizini başlatmak için yukarıdan `data/` "
-            "klasöründeki bir `.parquet` dosyasını seçin.",
-            title="Kullanıcı Parquet dosyası seçilmedi",
+            t("studio.no_selection_body"),
+            title=t("studio.no_selection_title"),
             icon=":material/info:",
         )
         st.stop()

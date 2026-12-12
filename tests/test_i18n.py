@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import string
+from pathlib import Path
 from typing import Any
 
 from app.utils.i18n import (
@@ -102,3 +104,26 @@ def test_feature_rule_tier_and_pct_localization() -> None:
         lang="en",
     )
     assert "ASN" in summary_en and "42.3%" in summary_en
+
+
+def test_all_referenced_ui_keys_exist_in_locales() -> None:
+    app_dir = Path(__file__).resolve().parent.parent / "app"
+    en_flat = _flatten_keys(load_translations("en"))
+    tr_flat = _flatten_keys(load_translations("tr"))
+
+    t_call_re = re.compile(r"""\bt\(\s*["']([a-zA-Z0-9_.-]+)["']""")
+    terms_re = re.compile(r"""\bTERMS\[\s*["']([a-zA-Z0-9_.-]+)["']\s*\]""")
+
+    missing: list[str] = []
+    for py_file in sorted(app_dir.rglob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        for key in t_call_re.findall(src):
+            if key not in en_flat or key not in tr_flat:
+                missing.append(f"{py_file.name}: {key}")
+        for term in terms_re.findall(src):
+            full_key = f"glossary.{term}"
+            if full_key not in en_flat or full_key not in tr_flat:
+                missing.append(f"{py_file.name}: {full_key}")
+
+    assert not missing, f"Missing translation keys referenced in app/: {missing}"
+
