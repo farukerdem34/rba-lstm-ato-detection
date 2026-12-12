@@ -96,21 +96,48 @@ def create_windows(X_num, X_cat, y, seq_len):
     return torch.tensor(X_num_win), torch.tensor(X_cat_win), torch.tensor(y_win, dtype=torch.float32)
 
 
-def main():
-    args = parse_args()
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    df = pl.read_parquet(args.input_parquet)
-    df = build_features(df, args.fail_window, args.fast_switch_sec)
-
+def compute_split_indices(
+    df: pl.DataFrame,
+    seq_len: int = 10,
+    train_ratio: float = 0.8,
+    test_buffer: int = 30,
+) -> dict[str, int]:
     ato_rows = df.with_row_index().filter(pl.col("Is Account Takeover") == 1)["index"].to_list()
     if not ato_rows:
         raise ValueError("Veri setinde Is Account Takeover == 1 kaydı bulunamadı.")
-    ato_idx = ato_rows[0]
+    ato_idx = int(ato_rows[0])
 
     # ATO öncesi normal bölgeden Test için güvenli tampon (buffer) ayır
-    val_end_idx = max(args.seq_len * 2, ato_idx - max(args.test_buffer, args.seq_len))
-    train_end_idx = int(val_end_idx * args.train_ratio)
+    val_end_idx = max(seq_len * 2, ato_idx - max(test_buffer, seq_len))
+    train_end_idx = int(val_end_idx * train_ratio)
+    return {
+        "ato_idx": ato_idx,
+        "train_end_idx": train_end_idx,
+        "val_end_idx": val_end_idx,
+        "total_rows": len(df),
+    }
+
+
+def run_preprocessing(
+    input_parquet: str,
+    output_dir: str = "artifacts/processed",
+    seq_len: int = 10,
+    train_ratio: float = 0.8,
+    test_buffer: int = 30,
+    fail_window: int = 5,
+    fast_switch_sec: int = 7200,
+) -> dict:
+    if test_buffer < seq_len:
+        raise ValueError(f"test_buffer ({test_buffer}) en az seq_len ({seq_len}) kadar olmalıdır.")
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    df = pl.read_parquet(input_parquet)
+    df = build_features(df, fail_window, fast_switch_sec)
+
+    splits = compute_split_indices(df, seq_len=seq_len, train_ratio=train_ratio, test_buffer=test_buffer)
+    train_end_idx = splits["train_end_idx"]
+    val_end_idx = splits["val_end_idx"]
 
     train_df = df.slice(0, train_end_idx)
     val_df = df.slice(train_end_idx, val_end_idx - train_end_idx)
@@ -133,38 +160,64 @@ def main():
         for i, val in enumerate(train_df[col].unique().to_list(), start=1):
             vocab[col][str(val)] = i
 
-    def transform_split(split_df):
+    def transform_split(split_df: pl.DataFrame):
         X_num = scaler.transform(split_df[num_cols].to_numpy())
         X_cat = np.zeros((len(split_df), len(cat_cols)), dtype=np.int64)
         for i, col in enumerate(cat_cols):
             vals = split_df[col].cast(pl.String).to_list()
             X_cat[:, i] = [vocab[col].get(v, 0) for v in vals]
         y = split_df["Is Account Takeover"].to_numpy()
-        return create_windows(X_num, X_cat, y, args.seq_len)
+        return create_windows(X_num, X_cat, y, seq_len)
 
     train_tensors = transform_split(train_df)
     val_tensors = transform_split(val_df)
     test_tensors = transform_split(test_df)
 
-    torch.save({"X_num": train_tensors[0], "X_cat": train_tensors[1], "y": train_tensors[2]}, os.path.join(args.output_dir, "train.pt"))
-    torch.save({"X_num": val_tensors[0], "X_cat": val_tensors[1], "y": val_tensors[2]}, os.path.join(args.output_dir, "val.pt"))
-    torch.save({"X_num": test_tensors[0], "X_cat": test_tensors[1], "y": test_tensors[2]}, os.path.join(args.output_dir, "test.pt"))
+    torch.save({"X_num": train_tensors[0], "X_cat": train_tensors[1], "y": train_tensors[2]}, os.path.join(output_dir, "train.pt"))
+    torch.save({"X_num": val_tensors[0], "X_cat": val_tensors[1], "y": val_tensors[2]}, os.path.join(output_dir, "val.pt"))
+    torch.save({"X_num": test_tensors[0], "X_cat": test_tensors[1], "y": test_tensors[2]}, os.path.join(output_dir, "test.pt"))
 
-    with open(os.path.join(args.output_dir, "scaler.pkl"), "wb") as f:
+    with open(os.path.join(output_dir, "scaler.pkl"), "wb") as f:
         pickle.dump(scaler, f)
 
     meta = {
+        "input_parquet": input_parquet,
         "num_cols": num_cols,
         "cat_cols": cat_cols,
         "cat_dims": [len(vocab[c]) for c in cat_cols],
-        "seq_len": args.seq_len,
+        "seq_len": seq_len,
+        "train_ratio": train_ratio,
+        "test_buffer": test_buffer,
+        "fail_window": fail_window,
+        "fast_switch_sec": fast_switch_sec,
+        "splits": splits,
+        "window_counts": {
+            "train": len(train_tensors[0]),
+            "val": len(val_tensors[0]),
+            "test": len(test_tensors[0]),
+        },
         "vocab": vocab,
     }
-    with open(os.path.join(args.output_dir, "meta.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(output_dir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
+    return meta
+
+
+def main():
+    args = parse_args()
+    meta = run_preprocessing(
+        input_parquet=args.input_parquet,
+        output_dir=args.output_dir,
+        seq_len=args.seq_len,
+        train_ratio=args.train_ratio,
+        test_buffer=args.test_buffer,
+        fail_window=args.fail_window,
+        fast_switch_sec=args.fast_switch_sec,
+    )
+    wc = meta["window_counts"]
     print(f"Ön işleme tamamlandı -> {args.output_dir}")
-    print(f"Train: {len(train_tensors[0])} | Val: {len(val_tensors[0])} | Test: {len(test_tensors[0])} pencere")
+    print(f"Train: {wc['train']} | Val: {wc['val']} | Test: {wc['test']} pencere")
 
 
 if __name__ == "__main__":
