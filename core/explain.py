@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
-import pickle
 from typing import Any
 
 import numpy as np
+from sklearn.preprocessing import StandardScaler
 
 FEATURE_TEMPLATES: dict[str, str] = {
     "fast_country_switch": "Kısa sürede ülke değişikliği (imkansız seyahat sinyali)",
@@ -65,13 +66,23 @@ def feature_reason_text(feature_name: str) -> str:
     return f"'{feature_name}' özelliğinde beklenmedik sapma"
 
 
-def load_scaler(data_dir: str) -> Any | None:
-    """Load the Train-fitted StandardScaler from data_dir if available."""
-    scaler_path = os.path.join(data_dir, "scaler.pkl")
-    if not os.path.exists(scaler_path):
+def load_scaler(data_dir: str) -> StandardScaler | None:
+    """Reconstruct the Train-fitted StandardScaler safely from meta.json (no pickle)."""
+    meta_path = os.path.join(data_dir, "meta.json")
+    if not os.path.isfile(meta_path):
         return None
-    with open(scaler_path, "rb") as f:
-        return pickle.load(f)
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    mean = meta.get("scaler_mean")
+    scale = meta.get("scaler_scale")
+    if mean is None or scale is None:
+        return None
+    scaler = StandardScaler()
+    scaler.mean_ = np.asarray(mean, dtype=np.float64)
+    scaler.scale_ = np.asarray(scale, dtype=np.float64)
+    scaler.var_ = scaler.scale_ ** 2
+    scaler.n_features_in_ = int(len(scaler.mean_))
+    return scaler
 
 
 def explain_window(

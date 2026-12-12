@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 
 import numpy as np
 import polars as pl
@@ -311,9 +310,6 @@ def run_preprocessing(
     torch.save({"X_num": val_tensors[0], "X_cat": val_tensors[1], "y": val_tensors[2]}, os.path.join(output_dir, "val.pt"))
     torch.save({"X_num": test_tensors[0], "X_cat": test_tensors[1], "y": test_tensors[2]}, os.path.join(output_dir, "test.pt"))
 
-    with open(os.path.join(output_dir, "scaler.pkl"), "wb") as f:
-        pickle.dump(scaler, f)
-
     meta = {
         "input_parquet": input_parquet,
         "num_cols": num_cols,
@@ -330,6 +326,8 @@ def run_preprocessing(
             "val": len(val_tensors[0]),
             "test": len(test_tensors[0]),
         },
+        "scaler_mean": scaler.mean_.tolist(),
+        "scaler_scale": scaler.scale_.tolist(),
         "vocab": vocab,
     }
     with open(os.path.join(output_dir, "meta.json"), "w", encoding="utf-8") as f:
