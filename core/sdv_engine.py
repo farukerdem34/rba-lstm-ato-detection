@@ -291,8 +291,6 @@ def _fit_and_sample_single_table(
 
     # Choose safe batch_size divisible by pac=10 for small single-user tables
     safe_batch = max(20, min(200, (len(train_df) // 10) * 10))
-    if safe_batch < 10:
-        safe_batch = 10
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
