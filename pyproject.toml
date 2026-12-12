@@ -1,0 +1,27 @@
+[project]
+name = "rba-lstm"
+version = "0.1.0"
+description = "Behavioral Account Takeover detection on single-user login histories using a PyTorch LSTM/GRU Autoencoder"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "kagglehub>=1.0.0",
+    "matplotlib>=3.10.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "polars>=1.20.0",
+    "pyarrow>=18.0.0",
+    "scikit-learn>=1.6.0",
+    "sdv>=2.2.0",
+    "streamlit>=1.57.0",
+    "torch>=2.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
