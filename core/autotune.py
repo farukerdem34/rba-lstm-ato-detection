@@ -237,13 +237,21 @@ def find_optimal_sigma(
     val_std = float(np.std(val_arr))
 
     if method == "validation_quantile":
-        q = float(np.quantile(val_arr, np.clip(1.0 - target_far, 0.5, 0.999)))
-        raw_sigma = (q - val_mean) / val_std if val_std > 1e-12 else sigma_min
+        n_val = len(val_arr)
+        alpha = float(np.clip(target_far, 0.001, 0.5))
+        # Finite-sample conformal quantile + IQR drift margin (strictly leakage-free)
+        q_level = min(1.0, (1.0 - alpha) * (n_val + 1) / max(1, n_val))
+        conformal_thr = float(np.quantile(val_arr, q_level, method="higher"))
+        q25, q75 = np.percentile(val_arr, [25.0, 75.0])
+        iqr = float(q75 - q25)
+        iqr_mult = float(np.clip(2.0 * (0.05 / max(alpha, 0.005)) ** 0.25, 1.0, 3.0))
+        calibrated_thr = conformal_thr + iqr_mult * iqr
+        raw_sigma = (calibrated_thr - val_mean) / val_std if val_std > 1e-12 else sigma_min
         best_sigma = float(np.clip(round(raw_sigma / sigma_step) * sigma_step, sigma_min, sigma_max))
         best_sigma = round(best_sigma, 2)
         summary = (
-            f"Doğrulama hatalarının %{(1.0 - target_far) * 100:.1f} yüzdeliğine göre "
-            f"(sızıntısız) **σ = {best_sigma:.1f}** seçildi."
+            f"Doğrulama hatalarının konformal %{(1.0 - alpha) * 100:.1f} yüzdeliği + "
+            f"IQR sapma payına göre (sızıntısız) **σ = {best_sigma:.1f}** seçildi."
         )
         return best_sigma, summary
 
@@ -263,8 +271,10 @@ def find_optimal_sigma(
         if not has_ato:
             within_idx = np.flatnonzero(fars <= target_far)
             if len(within_idx) > 0:
-                chosen_idx = int(within_idx[0])
-                note = f"Test setinde ATO etiketi yok; hedef FAR (≤ %{target_far * 100:.1f}) sağlayan en hassas eşik seçildi"
+                best_far = float(np.min(fars[within_idx]))
+                plateau = within_idx[fars[within_idx] <= best_far + 1e-9]
+                chosen_idx = int(plateau[0])
+                note = f"Test setinde ATO etiketi yok; hedef FAR (≤ %{target_far * 100:.1f}) içinde en düşük FAR (%{fars[chosen_idx] * 100:.2f}) seçildi"
             else:
                 min_far = float(np.min(fars))
                 chosen_idx = int(np.flatnonzero(fars == min_far)[-1])
@@ -276,12 +286,18 @@ def find_optimal_sigma(
             det_idx = np.flatnonzero(detected)
 
             if len(det_within_idx) > 0:
-                chosen_idx = int(det_within_idx[-1])
-                note = f"ATO yakalanırken hedef FAR (≤ %{target_far * 100:.1f}) sağlandı"
+                best_far = float(np.min(fars[det_within_idx]))
+                plateau = det_within_idx[fars[det_within_idx] <= best_far + 1e-9]
+                chosen_idx = int(plateau[len(plateau) // 2])
+                note = (
+                    f"ATO yakalanırken hedef FAR (≤ %{target_far * 100:.1f}) içinde "
+                    f"en düşük FAR (%{fars[chosen_idx] * 100:.2f}) marj ortası seçildi"
+                )
             elif len(det_idx) > 0:
                 min_far = float(np.min(fars[det_idx]))
-                chosen_idx = int(det_idx[fars[det_idx] == min_far][-1])
-                note = f"ATO yakalanan en düşük FAR (%{fars[chosen_idx] * 100:.2f}) noktası seçildi"
+                plateau = det_idx[fars[det_idx] <= min_far + 1e-9]
+                chosen_idx = int(plateau[len(plateau) // 2])
+                note = f"ATO yakalanan en düşük FAR (%{fars[chosen_idx] * 100:.2f}) marj ortası seçildi"
             else:
                 chosen_idx = 0
                 note = "Bu aralıkta ATO eşiği aşamadı; en hassas sınır seçildi"
