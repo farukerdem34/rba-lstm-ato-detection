@@ -143,7 +143,16 @@ def render_kpi_metrics(metrics: dict) -> None:
         )
     )
 
-    with st.grid(5, gap="medium"):
+    ato_pct = metrics.get("ato_percentile")
+    pct_delta = (
+        f"Yüzdelik: %{ato_pct * 100:.1f} · Eşik: {metrics['threshold']:.4f}"
+        if ato_pct is not None
+        else f"Eşik: {metrics['threshold']:.4f}"
+    )
+    f2_val = metrics.get("f2_score", 0.0)
+    f05_val = metrics.get("f05_score", 0.0)
+
+    with st.grid(3, gap="medium"):
         st.metric(
             "ATO durumu",
             status_str,
@@ -156,7 +165,7 @@ def render_kpi_metrics(metrics: dict) -> None:
         st.metric(
             "ATO sıralaması (Rank)",
             rank_str,
-            f"Eşik: {metrics['threshold']:.4f}",
+            pct_delta,
             delta_color="off",
             help=TERMS["ato_rank"],
             border=True,
@@ -186,6 +195,15 @@ def render_kpi_metrics(metrics: dict) -> None:
             f"{metrics['false_alarms']} / {metrics['normal_count']} normal pencere",
             delta_color="off",
             help=TERMS["far"],
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "F2 / F0.5 skoru",
+            f"{f2_val:.3f} / {f05_val:.3f}",
+            "Hatırlama (F2) · Kesinlik (F0.5)",
+            delta_color="off",
+            help=TERMS["f_beta"],
             border=True,
             height="stretch",
         )

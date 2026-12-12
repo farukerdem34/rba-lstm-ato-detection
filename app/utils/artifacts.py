@@ -11,7 +11,14 @@ import pandas as pd
 import polars as pl
 import streamlit as st
 
-from core.evaluate import compute_test_errors, evaluate_predictions
+from core.decision import (
+    DecisionConfig,
+    build_feature_rows_from_scaled,
+    decide_batch,
+    summarize_decisions,
+)
+from core.evaluate import compute_test_errors, compute_threshold_sweep, evaluate_predictions
+from core.explain import explain_all_windows, format_explanation_summary, load_scaler
 from core.extract import list_candidate_users
 from core.preprocess import build_features, compute_split_indices
 
@@ -105,20 +112,26 @@ def load_evaluation_bundle(
     processed_dir: str = DEFAULT_PROCESSED_DIR,
     model_dir: str = DEFAULT_MODEL_DIR,
     batch_size: int = 32,
+    scoring_mode: str = "mse",
 ) -> dict:
-    """Run model inference on test windows and cache reconstruction errors."""
+    """Run model inference on test windows and cache anomaly scores."""
     return compute_test_errors(
         data_dir=processed_dir,
         model_dir=model_dir,
         batch_size=batch_size,
+        scoring_mode=scoring_mode,
     )
 
 
 def build_test_window_table(
     eval_bundle: dict,
     sigma: float,
+    *,
+    processed_dir: str | None = None,
+    decision_mode: str = "sigma",
+    enable_rule_escalation: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
-    """Combine test reconstruction errors with session metadata for inspection."""
+    """Combine test anomaly scores, 4-tier RBA decisions, explanations, and session metadata."""
     test_errors = eval_bundle["test_errors"]
     val_errors = eval_bundle["val_errors"]
     y_test = eval_bundle["y_test"]
@@ -126,12 +139,49 @@ def build_test_window_table(
 
     metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma)
     threshold = metrics["threshold"]
+    percentiles = metrics["percentiles"]
+
+    scaler = load_scaler(processed_dir) if processed_dir else None
+    num_cols = meta["num_cols"]
+    feature_rows = build_feature_rows_from_scaled(
+        eval_bundle["test_last_inputs"],
+        num_cols,
+        scaler=scaler,
+    )
+    decision_cfg = DecisionConfig(
+        mode=decision_mode,
+        sigma_alert=sigma,
+        enable_rule_escalation=enable_rule_escalation,
+    )
+    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
+    explanations = explain_all_windows(
+        eval_bundle["test_last_sq_errors"],
+        num_cols,
+        test_last_inputs=eval_bundle["test_last_inputs"],
+        scaler=scaler,
+        top_k=3,
+    )
+
+    metrics["decisions"] = decisions
+    metrics["tier_summary"] = summarize_decisions(decisions)
+    metrics["explanations"] = explanations
+    metrics["scoring_mode"] = eval_bundle.get("scoring_mode", "mse")
 
     n_windows = len(test_errors)
+    reason_summaries = []
+    for dec, reasons in zip(decisions, explanations):
+        summary = format_explanation_summary(reasons, max_items=3)
+        if dec["triggered_rules"]:
+            summary = f"{summary} | {'; '.join(dec['triggered_rules'])}"
+        reason_summaries.append(summary)
+
     window_df = pd.DataFrame(
         {
             "window_idx": np.arange(n_windows, dtype=int),
             "mse": np.round(test_errors, 6),
+            "percentile_pct": np.round(percentiles * 100.0, 1),
+            "rba_tier": [d["tier"] for d in decisions],
+            "rule_escalated": [d["escalated"] for d in decisions],
             "is_ato": y_test.astype(int),
             "flagged": (test_errors > threshold).astype(int),
             "status": np.where(
@@ -139,6 +189,7 @@ def build_test_window_table(
                 "ATO",
                 np.where(test_errors > threshold, "False alarm", "Normal"),
             ),
+            "top_reasons": reason_summaries,
         }
     )
 
@@ -195,8 +246,34 @@ def compute_sigma_sweep(
     val_errors: np.ndarray,
     y_test: np.ndarray,
     sigmas: np.ndarray | None = None,
+    sampling: str = "linear",
 ) -> pd.DataFrame:
-    """Evaluate threshold sensitivity across a grid of sigma multipliers."""
+    """Evaluate threshold sensitivity linearly in sigma or logarithmically over score range."""
+    if sampling == "log":
+        raw_rows = compute_threshold_sweep(
+            test_errors,
+            val_errors,
+            y_test,
+            sampling="log",
+            sigma_min=0.5,
+            sigma_max=6.0,
+            steps=24,
+        )
+        rows = [
+            {
+                "sigma": r["sigma"],
+                "threshold": round(r["threshold"], 5),
+                "far_pct": r["far_pct"],
+                "flagged_count": r["flagged_count"],
+                "ato_detected": 100.0 if r["detected"] else 0.0,
+                "ato_status": "Tespit edildi" if r["detected"] else "Kaçırıldı",
+                "f2_score": r["f2_score"],
+                "f05_score": r["f05_score"],
+            }
+            for r in raw_rows
+        ]
+        return pd.DataFrame(rows)
+
     if sigmas is None:
         sigmas = np.round(np.arange(0.5, 6.25, 0.25), 2)
 
@@ -211,6 +288,8 @@ def compute_sigma_sweep(
                 "flagged_count": m["flagged_count"],
                 "ato_detected": 100.0 if m["detected"] else 0.0,
                 "ato_status": "Tespit edildi" if m["detected"] else "Kaçırıldı",
+                "f2_score": round(m["f2_score"], 4),
+                "f05_score": round(m["f05_score"], 4),
             }
         )
     return pd.DataFrame(rows)

@@ -55,6 +55,10 @@ _FORM_DEFAULTS = {
     "train_patience": 5,
     "train_seed": 42,
     "train_device": "auto",
+    "train_rnn_type": "lstm",
+    "train_grad_clip": 1.0,
+    "train_noise_std": 0.0,
+    "train_use_lr_scheduler": True,
 }
 for _k, _v in _FORM_DEFAULTS.items():
     if _k not in st.session_state:
@@ -309,6 +313,20 @@ with train_col:
                         selection_mode="multi",
                         key="tune_batches",
                     )
+                    t_rnn_types = st.pills(
+                        "RNN omurgası adayları",
+                        options=["lstm", "gru"],
+                        default=["lstm"],
+                        selection_mode="multi",
+                        key="tune_rnn_types",
+                    )
+                    t_noise_stds = st.pills(
+                        "Denoising gürültü adayları (noise_std)",
+                        options=[0.0, 0.05, 0.1],
+                        default=[0.0],
+                        selection_mode="multi",
+                        key="tune_noise_stds",
+                    )
                     tc1, tc2 = st.columns(2)
                     with tc1:
                         t_trials = st.number_input("Maksimum deneme", min_value=2, max_value=24, value=6, key="tune_max_trials")
@@ -345,6 +363,9 @@ with train_col:
                         dropout_max=float(t_drop[1]),
                         lr_options=list(t_lrs) if t_lrs else [5e-4, 1e-3, 3e-3],
                         batch_sizes=list(t_batches) if t_batches else [16, 32],
+                        rnn_types=list(t_rnn_types) if t_rnn_types else ["lstm"],
+                        noise_std_options=[float(x) for x in t_noise_stds] if t_noise_stds else [0.0],
+                        grad_clip=float(st.session_state.train_grad_clip),
                         max_trials=int(t_trials),
                         tune_epochs=int(t_epochs),
                         patience=min(4, int(t_epochs)),
@@ -354,17 +375,20 @@ with train_col:
                     )
                     tune_bar.empty()
                     st.session_state._pending_studio_updates = {
+                        "train_rnn_type": best_hp["rnn_type"],
                         "train_hidden_dim": best_hp["hidden_dim"],
                         "train_num_layers": best_hp["num_layers"],
                         "train_dropout": best_hp["dropout"],
                         "train_lr": best_hp["lr"],
                         "train_batch_size": best_hp["batch_size"],
+                        "train_noise_std": best_hp["noise_std"],
                     }
                     st.session_state.tune_trials_df = pd.DataFrame(trials)
                     st.session_state.auto_train_notice = (
                         f"{len(trials)} deneme arasından en düşük doğrulama MSE (**{trials[0]['best_val_mse']:.5f}**) "
-                        f"ile `hidden_dim={best_hp['hidden_dim']}`, `num_layers={best_hp['num_layers']}`, "
-                        f"`dropout={best_hp['dropout']}`, `lr={best_hp['lr']}`, `batch_size={best_hp['batch_size']}` seçildi."
+                        f"ile `rnn_type={best_hp['rnn_type']}`, `hidden_dim={best_hp['hidden_dim']}`, "
+                        f"`num_layers={best_hp['num_layers']}`, `dropout={best_hp['dropout']}`, "
+                        f"`lr={best_hp['lr']}`, `batch_size={best_hp['batch_size']}`, `noise_std={best_hp['noise_std']}` seçildi."
                     )
                     st.rerun()
                 except RuntimeError as exc:
@@ -392,17 +416,32 @@ with train_col:
                         )
 
             with st.form("train_form"):
+                rnn_type = st.segmented_control(
+                    "RNN omurgası",
+                    options=["lstm", "gru"],
+                    format_func=lambda v: v.upper(),
+                    required=True,
+                    key="train_rnn_type",
+                    help=TERMS["rnn_type"],
+                )
                 t1, t2 = st.columns(2)
                 with t1:
                     hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, step=8, key="train_hidden_dim", help=TERMS["hidden_dim"])
-                    num_layers = st.number_input("LSTM katman sayısı", min_value=1, max_value=4, key="train_num_layers", help=TERMS["num_layers"])
+                    num_layers = st.number_input("Katman sayısı", min_value=1, max_value=4, key="train_num_layers", help=TERMS["num_layers"])
                     dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, step=0.05, key="train_dropout", help=TERMS["dropout"])
                     batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, step=8, key="train_batch_size", help=TERMS["batch_size"])
+                    grad_clip = st.number_input("Gradyan kırpma (grad_clip)", min_value=0.0, max_value=10.0, step=0.5, key="train_grad_clip", help=TERMS["grad_clip"])
                 with t2:
                     epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, step=5, key="train_epochs", help=TERMS["epochs"])
                     lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, format="%.5f", key="train_lr", help=TERMS["lr"])
                     patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, key="train_patience", help=TERMS["patience"])
                     seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, key="train_seed", help=TERMS["seed"])
+                    noise_std = st.number_input("Denoising gürültü (noise_std)", min_value=0.0, max_value=0.5, step=0.01, format="%.2f", key="train_noise_std", help=TERMS["noise_std"])
+
+                use_lr_scheduler = st.checkbox(
+                    "Adaptif öğrenme oranı (ReduceLROnPlateau)",
+                    key="train_use_lr_scheduler",
+                )
 
                 device_choice = st.segmented_control(
                     "Çalıştırma cihazı",
@@ -447,6 +486,10 @@ with train_col:
                         patience=int(patience),
                         seed=int(seed),
                         device_arg=str(device_choice),
+                        rnn_type=str(rnn_type),
+                        grad_clip=float(grad_clip),
+                        noise_std=float(noise_std),
+                        use_lr_scheduler=bool(use_lr_scheduler),
                         on_epoch_end=on_epoch,
                     )
                     clear_artifact_caches()
@@ -481,20 +524,30 @@ if not (has_processed_artifacts(processed_dir) and has_model_artifacts(model_dir
     )
     st.stop()
 
-eval_bundle = load_evaluation_bundle(processed_dir, model_dir)
-model_cfg = load_model_config(model_dir)
-meta = eval_bundle["meta"]
-evaluated_source = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
+has_maha = os.path.isfile(os.path.join(model_dir, "val_error_stats.npz"))
+scoring_options = ["mse", "mahalanobis"] if has_maha else ["mse"]
 
+SCORING_LABELS = {
+    "mse": "MSE (Skaler)",
+    "mahalanobis": "Mahalanobis (Çok değişkenli)",
+}
+DECISION_LABELS = {
+    "sigma": "Sigma (2σ / σ / 4.5σ)",
+    "percentile": "Yüzdelik (%90 / %98 / %99.5)",
+}
 SIGMA_METHOD_LABELS = {
     "validation_quantile": "Doğrulama yüzdeliği (sızıntısız)",
     "test_far_constrained": "Test duyarlılık (FAR kısıtlı analiz)",
 }
 
+model_cfg = load_model_config(model_dir)
+meta = load_processed_meta(processed_dir)
+evaluated_source = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
+
 with st.container(border=True):
     controls = card_header(
         "4. Değerlendirme ve anomali analizi",
-        f"Değerlendirilen veri: `{evaluated_source}` · Doğrulama hatalarından türetilen μ + σ·s eşiği anlık güncellenir.",
+        f"Değerlendirilen veri: `{evaluated_source}` · Doğrulama hatalarından türetilen eşik ve 4 kademeli RBA kararı anlık güncellenir.",
         help=TERMS["threshold_sigma"],
     )
     analysis_view = controls.segmented_control(
@@ -505,6 +558,40 @@ with st.container(border=True):
         label_visibility="collapsed",
         key="studio_analysis_view",
     )
+
+    mode_c1, mode_c2, mode_c3 = st.columns([2, 2, 1.5], vertical_alignment="center")
+    with mode_c1:
+        scoring_mode = st.segmented_control(
+            "Skorlama modu",
+            options=scoring_options,
+            default="mse",
+            format_func=lambda k: SCORING_LABELS[k],
+            required=True,
+            key="studio_scoring_mode",
+            help=TERMS["scoring_mode"],
+        )
+    with mode_c2:
+        decision_mode = st.segmented_control(
+            "RBA karar eşik modu",
+            options=list(DECISION_LABELS.keys()),
+            default="sigma",
+            format_func=lambda k: DECISION_LABELS[k],
+            required=True,
+            key="studio_decision_mode",
+            help=TERMS["rba_decision"],
+        )
+    with mode_c3:
+        enable_rule_escalation = st.toggle(
+            "Kural eskalasyonu",
+            value=True,
+            key="studio_rule_escalation",
+            help=TERMS["rba_decision"],
+        )
+
+    if not has_maha:
+        st.caption("Not: Mahalanobis skorlamasını etkinleştirmek için modeli güncel sürümle bir kez yeniden eğitin.")
+
+    eval_bundle = load_evaluation_bundle(processed_dir, model_dir, scoring_mode=str(scoring_mode))
 
     sig_col, btn_col = st.columns([3, 2], vertical_alignment="bottom")
     with sig_col:
@@ -580,8 +667,25 @@ with st.container(border=True):
             icon=":material/auto_fix_high:",
         )
 
-window_df, metrics = build_test_window_table(eval_bundle, sigma=sigma)
+window_df, metrics = build_test_window_table(
+    eval_bundle,
+    sigma=sigma,
+    processed_dir=processed_dir,
+    decision_mode=str(decision_mode),
+    enable_rule_escalation=bool(enable_rule_escalation),
+)
 render_kpi_metrics(metrics)
+
+tsum = metrics["tier_summary"]
+st.markdown(
+    f"**RBA Karar Dağılımı:** "
+    f":green-badge[ALLOW: {tsum['ALLOW']}] "
+    f":blue-badge[MFA: {tsum['MFA']}] "
+    f":orange-badge[ALERT: {tsum['ALERT']}] "
+    f":red-badge[BLOCK: {tsum['BLOCK']}] "
+    f":gray-badge[Kural eskalasyonu: {tsum['escalated']}]",
+    help=TERMS["rba_decision"],
+)
 
 if analysis_view == "Genel bakış":
     with st.container(border=True):
@@ -609,14 +713,21 @@ if analysis_view == "Genel bakış":
             )
             if metrics["ato_idx"] is not None:
                 ato_row = window_df.loc[window_df["window_idx"] == metrics["ato_idx"]].iloc[0]
+                ato_dec = metrics["decisions"][metrics["ato_idx"]]
+                ato_reasons = metrics["explanations"][metrics["ato_idx"]]
                 ratio = metrics["ato_score"] / max(metrics["val_mean"], 1e-9)
+                score_label = "Mahalanobis skoru" if scoring_mode == "mahalanobis" else "Yeniden yapılandırma MSE"
                 summary_rows = [
                     ("ATO pencere indeksi", str(metrics["ato_idx"])),
-                    ("Yeniden yapılandırma MSE", f"{metrics['ato_score']:.5f}"),
+                    (score_label, f"{metrics['ato_score']:.5f}"),
+                    ("Anomali yüzdeliği", f"%{metrics['ato_percentile'] * 100:.1f}"),
                     ("Doğrulama ortalamasına oranı", f"{ratio:.2f}×"),
                     ("Sıralama (Rank)", f"{metrics['rank']} / {metrics['total_windows']}"),
-                    ("Karar", "Alarm üretildi (Eşik aşıldı)" if metrics["detected"] else "Kaçırıldı (Eşik altında)"),
+                    ("RBA kararı", f"{ato_dec['tier_label']} (ML: {ato_dec['ml_tier']})"),
+                    ("Eşik kararı", "Alarm üretildi (Eşik aşıldı)" if metrics["detected"] else "Kaçırıldı (Eşik altında)"),
                 ]
+                if ato_dec["triggered_rules"]:
+                    summary_rows.append(("Tetiklenen kurallar", "; ".join(ato_dec["triggered_rules"])))
                 for col_name, label in (
                     ("Login Timestamp", "Oturum zamanı"),
                     ("Country", "Ülke"),
@@ -631,6 +742,17 @@ if analysis_view == "Genel bakış":
                 st.table(
                     pd.DataFrame(summary_rows, columns=["Alan", "Değer"]),
                     alt="ATO olay penceresinin özet metrikleri ve oturum bağlamı",
+                )
+                st.markdown("**Başlıca Anomali Nedenleri (Top-3)**", help=TERMS["explainability"])
+                st.table(
+                    pd.DataFrame(
+                        [
+                            (r["reason"], r["feature"], f"%{r['share_pct']:.1f}")
+                            for r in ato_reasons
+                        ],
+                        columns=["Açıklama", "Özellik", "Hata Katkısı"],
+                    ),
+                    alt="ATO penceresinde anomali skoruna en yüksek katkıyı yapan ilk 3 özellik",
                 )
             else:
                 st.warning("Test setinde ATO etiketi bulunamadı.", icon=":material/warning:")
@@ -652,9 +774,11 @@ if analysis_view == "Genel bakış":
                     key="studio_loss_curve",
                 )
             config_rows = [
+                ("RNN omurgası", str(model_cfg.get("rnn_type", "lstm")).upper()),
                 ("Gizli katman (hidden_dim)", str(model_cfg.get("hidden_dim", "—"))),
-                ("LSTM katman sayısı", str(model_cfg.get("num_layers", "—"))),
+                ("Katman sayısı", str(model_cfg.get("num_layers", "—"))),
                 ("Dropout", str(model_cfg.get("dropout", "—"))),
+                ("Gradyan kırpma / Gürültü", f"{model_cfg.get('grad_clip', 0.0)} / {model_cfg.get('noise_std', 0.0)}"),
                 ("Sayısal / Kategorik öznitelik", f"{len(meta['num_cols'])} / {len(meta['cat_cols'])}"),
             ]
             st.table(
@@ -662,18 +786,12 @@ if analysis_view == "Genel bakış":
                 alt="LSTM-Autoencoder mimari ve eğitim parametreleri",
             )
 else:
-    sweep_df = compute_sigma_sweep(
-        eval_bundle["test_errors"],
-        eval_bundle["val_errors"],
-        eval_bundle["y_test"],
-    )
-
     left_col, right_col = st.columns(2)
     with left_col:
         with st.container(border=True):
             card_header(
                 "Doğrulama vs. Test hata dağılımı",
-                "Normal doğrulama pencereleri ile test pencerelerinin MSE histogramı.",
+                "Normal doğrulama pencereleri ile test pencerelerinin anomali skoru histogramı.",
                 help=TERMS["error_distribution"],
             )
             render_error_distribution(
@@ -685,10 +803,25 @@ else:
 
     with right_col:
         with st.container(border=True):
-            card_header(
+            sweep_ctrl = card_header(
                 "Sigma (σ) eşiği duyarlılık analizi",
                 "Yanlış alarm oranı (FAR) ile ATO tespit başarısı arasındaki denge.",
-                help=TERMS["sigma_sensitivity"],
+                help=TERMS["sweep_sampling"],
+            )
+            sweep_sampling = sweep_ctrl.segmented_control(
+                "Tarama ölçeği",
+                options=["linear", "log"],
+                default="linear",
+                format_func=lambda v: "Doğrusal" if v == "linear" else "Logaritmik",
+                required=True,
+                label_visibility="collapsed",
+                key="studio_sweep_sampling",
+            )
+            sweep_df = compute_sigma_sweep(
+                eval_bundle["test_errors"],
+                eval_bundle["val_errors"],
+                eval_bundle["y_test"],
+                sampling=str(sweep_sampling),
             )
             render_sigma_sensitivity(
                 sweep_df,
@@ -699,31 +832,44 @@ else:
     with st.container(border=True):
         table_controls = card_header(
             "Test pencereleri tablosu",
-            "Seçili durumlara göre filtrelenmiş test pencereleri ve oturum bağlamı.",
-            help=TERMS["reconstruction_mse"],
+            "Seçili durumlara ve RBA kademelerine göre filtrelenmiş test pencereleri, nedenleri ve oturum bağlamı.",
+            help=TERMS["explainability"],
         )
         sort_mode = table_controls.segmented_control(
             "Sıralama",
-            options=["En yüksek MSE", "Kronolojik"],
-            default="En yüksek MSE",
+            options=["En yüksek skor", "Kronolojik"],
+            default="En yüksek skor",
             required=True,
             label_visibility="collapsed",
             key="studio_sort_mode",
         )
-        selected_statuses = st.pills(
-            "Pencere durumu filtresi",
-            options=["ATO", "False alarm", "Normal"],
-            default=["ATO", "False alarm"],
-            selection_mode="multi",
-            help=TERMS["ato"],
-            key="studio_status_pills",
-        )
+        f_col1, f_col2 = st.columns(2)
+        with f_col1:
+            selected_statuses = st.pills(
+                "Pencere durumu filtresi",
+                options=["ATO", "False alarm", "Normal"],
+                default=["ATO", "False alarm"],
+                selection_mode="multi",
+                help=TERMS["ato"],
+                key="studio_status_pills",
+            )
+        with f_col2:
+            selected_tiers = st.pills(
+                "RBA kademesi filtresi",
+                options=["ALLOW", "MFA", "ALERT", "BLOCK"],
+                default=["ALLOW", "MFA", "ALERT", "BLOCK"],
+                selection_mode="multi",
+                help=TERMS["rba_decision"],
+                key="studio_tier_pills",
+            )
 
         filtered_df = window_df.copy()
         if selected_statuses:
             filtered_df = filtered_df[filtered_df["status"].isin(selected_statuses)]
+        if selected_tiers:
+            filtered_df = filtered_df[filtered_df["rba_tier"].isin(selected_tiers)]
 
-        if sort_mode == "En yüksek MSE":
+        if sort_mode == "En yüksek skor":
             filtered_df = filtered_df.sort_values("mse", ascending=False)
         else:
             filtered_df = filtered_df.sort_values("window_idx", ascending=True)

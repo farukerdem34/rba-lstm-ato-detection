@@ -169,4 +169,43 @@ TERMS: dict[str, str] = {
         "doğrulama hatalarını kullanarak sızıntısız eşik hesaplar; *Test duyarlılık* ise belirlediğiniz "
         "σ sınırları ve hedef FAR altında ATO'yu yakalayan en yüksek σ değerini bulur."
     ),
+    "scoring_mode": (
+        "**Anomali Skorlama Modu:** *MSE* tüm pencere üzerinden skaler ortalama kare hatasını ölçer. "
+        "*Mahalanobis* ise yalnızca doğrulama setinden Ledoit-Wolf regülarizasyonuyla öğrenilen "
+        "çok değişkenli hata kovaryansını kullanarak özellikler arası korelasyonu ve ölçek farkını dikkate alır."
+    ),
+    "rnn_type": (
+        "**RNN Omurgası (LSTM / GRU):** *LSTM* uzun vadeli bellek hücresi kullanır; *GRU* yaklaşık %25 "
+        "daha az parametreye sahip olduğundan az oturumlu tekil kullanıcı veri setlerinde aşırı öğrenmeyi azaltabilir."
+    ),
+    "grad_clip": (
+        "**Gradyan Kırpma (`clip_grad_norm_`):** Geri yayılım sırasında gradyan normunu üst sınırda tutarak "
+        "çok katmanlı RNN eğitiminde gradyan patlamasını önler (0 ise kapalı)."
+    ),
+    "noise_std": (
+        "**Denoising Gürültü (`noise_std`):** Yalnızca eğitim (Train) sırasında sürekli sayısal girdilere "
+        "eklenen Gauss gürültüsünün standart sapmasıdır; modelin kimlik fonksiyonunu ezberlemesini önler. "
+        "Doğrulama ve test setleri temiz kalır."
+    ),
+    "anomaly_percentile": (
+        "**Ampirik Anomali Yüzdeliği:** Test penceresinin skorunun, yalnızca normal doğrulama hataları "
+        "dağılımındaki yüzdelik sırasını (`%0–%100`) gösterir. Farklı kullanıcı ve modeller arasında doğrudan kıyaslanabilir."
+    ),
+    "f_beta": (
+        "**F2 / F0.5 Skoru:** Aşırı dengesiz veri setlerinde hatırlama/kesinlik dengesini özetler. "
+        "**F2** ATO kaçırmayı daha ağır cezalandırırken, **F0.5** yanlış alarmları daha ağır cezalandırır."
+    ),
+    "rba_decision": (
+        "**4 Kademeli RBA Karar Motoru:** ML anomali skorunu `ALLOW`, `MFA`, `ALERT` ve `BLOCK` "
+        "aksiyonlarına ayırır. Kural eskalasyonu açıksa deterministik güvenlik sinyalleri (ör. imkânsız seyahat + yeni ASN) "
+        "karar kademesini yalnızca yukarı çekebilir (max-koruyucu); kurallar eğitim etiketi olarak asla kullanılmaz."
+    ),
+    "explainability": (
+        "**Özellik Bazlı Açıklanabilirlik:** Pencerenin son adımındaki özellik bazlı kare yeniden yapılandırma "
+        "hatalarını sıralayarak anomali skorunu en çok yükselten ilk 3 özelliği ve Türkçe açıklamasını gösterir."
+    ),
+    "sweep_sampling": (
+        "**Eşik Tarama Ölçeği:** *Doğrusal* mod σ değerlerini eşit adımlarla tarar; *Logaritmik* mod ise "
+        "sağa çarpık (ağır kuyruklu) hata dağılımlarında yüksek anomali bölgesini daha hassas örnekler."
+    ),
 }
