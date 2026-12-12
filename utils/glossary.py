@@ -153,4 +153,20 @@ TERMS: dict[str, str] = {
         "**Doğal Değişkenlik (Gürültü):** Normal oturumlar sırasında kullanıcının ikincil şehir "
         "veya mobil operatör ASN'inden giriş yapma olasılığıdır. Veriyi gerçekçi kılar."
     ),
+    "auto_preprocess": (
+        "**Otomatik Ön İşleme Önerisi:** Seçili kullanıcının ATO öncesi normal oturum sayısına ve "
+        "yalnızca Train bölümündeki zaman/hata istatistiklerine bakarak (veri sızıntısı olmadan) "
+        "belirlediğiniz sınırlar içinde en dengeli `seq_len`, `test_buffer`, `train_ratio`, "
+        "`fail_window` ve `fast_switch_sec` değerlerini önerir."
+    ),
+    "auto_train": (
+        "**Otomatik Hiperparametre Arama:** Belirlediğiniz arama sınırları ve deneme bütçesi "
+        "içinde farklı LSTM mimarilerini eğitir ve **yalnızca Doğrulama (Validation) MSE** skorunu "
+        "en düşük yapan kombinasyonu seçer. Test seti bu aramada kesinlikle kullanılmaz."
+    ),
+    "auto_sigma": (
+        "**Otomatik Eşik (σ) Bulma:** İki yöntem destekler: *Doğrulama yüzdeliği* yalnızca normal "
+        "doğrulama hatalarını kullanarak sızıntısız eşik hesaplar; *Test duyarlılık* ise belirlediğiniz "
+        "σ sınırları ve hedef FAR altında ATO'yu yakalayan en yüksek σ değerini bulur."
+    ),
 }

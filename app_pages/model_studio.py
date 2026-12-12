@@ -5,6 +5,11 @@ import os
 import pandas as pd
 import streamlit as st
 
+from src.autotune import (
+    find_optimal_sigma,
+    suggest_preprocess_params,
+    tune_model_hyperparams,
+)
 from src.preprocess import run_preprocessing
 from src.train import available_devices, train_model
 from utils.artifacts import (
@@ -27,6 +32,33 @@ from utils.charts import (
 )
 from utils.glossary import TERMS
 from utils.ui import card_header, render_kpi_metrics, render_parquet_selector
+
+# Apply queued widget updates from auto-tune buttons before widgets are instantiated
+pending_updates = st.session_state.pop("_pending_studio_updates", None)
+if isinstance(pending_updates, dict):
+    for k, v in pending_updates.items():
+        st.session_state[k] = v
+
+# Default widget state for preprocessing & training forms
+_FORM_DEFAULTS = {
+    "prep_seq_len": 10,
+    "prep_train_ratio": 0.80,
+    "prep_fail_window": 5,
+    "prep_test_buffer": 30,
+    "prep_fast_switch_sec": 7200,
+    "train_hidden_dim": 32,
+    "train_num_layers": 2,
+    "train_dropout": 0.20,
+    "train_batch_size": 32,
+    "train_epochs": 50,
+    "train_lr": 1e-3,
+    "train_patience": 5,
+    "train_seed": 42,
+    "train_device": "auto",
+}
+for _k, _v in _FORM_DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
 
 st.caption(
     "`data/` klasöründen bir kullanıcı Parquet dosyası seçin, sızıntısız ön işleme ve "
@@ -76,6 +108,59 @@ with prep_col:
             help=TERMS["data_leakage"],
         )
         st.caption(f"Seçili girdi: `{selected_parquet}`")
+
+        # Auto-suggest preprocessing parameters with user-configurable bounds
+        with st.container(horizontal=True, vertical_alignment="center"):
+            with st.popover("Otomatik sınırlar", icon=":material/tune:"):
+                b_seq = st.slider("seq_len aralığı", 3, 40, (5, 20), key="bound_seq_len")
+                b_buf = st.slider("test_buffer aralığı", 10, 150, (15, 60), key="bound_test_buffer")
+                b_ratio = st.slider("train_ratio aralığı", 0.50, 0.90, (0.65, 0.85), step=0.05, key="bound_train_ratio")
+                b_fail = st.slider("fail_window aralığı", 2, 20, (3, 10), key="bound_fail_window")
+                b_fast = st.slider("fast_switch_sec aralığı (sn)", 600, 28800, (1800, 14400), step=300, key="bound_fast_switch")
+                b_min_val = st.number_input("Minimum doğrulama penceresi", min_value=5, max_value=100, value=15, key="bound_min_val")
+
+            auto_prep_clicked = st.button(
+                "Parametreleri otomatik bul",
+                icon=":material/auto_fix_high:",
+                help=TERMS["auto_preprocess"],
+                key="btn_auto_preprocess",
+            )
+
+        if auto_prep_clicked:
+            try:
+                suggested, summary = suggest_preprocess_params(
+                    selected_parquet,
+                    seq_len_min=int(b_seq[0]),
+                    seq_len_max=int(b_seq[1]),
+                    buffer_min=int(b_buf[0]),
+                    buffer_max=int(b_buf[1]),
+                    train_ratio_min=float(b_ratio[0]),
+                    train_ratio_max=float(b_ratio[1]),
+                    fail_window_min=int(b_fail[0]),
+                    fail_window_max=int(b_fail[1]),
+                    fast_switch_min=int(b_fast[0]),
+                    fast_switch_max=int(b_fast[1]),
+                    min_val_windows=int(b_min_val),
+                )
+                st.session_state._pending_studio_updates = {
+                    "prep_seq_len": suggested["seq_len"],
+                    "prep_test_buffer": suggested["test_buffer"],
+                    "prep_train_ratio": suggested["train_ratio"],
+                    "prep_fail_window": suggested["fail_window"],
+                    "prep_fast_switch_sec": suggested["fast_switch_sec"],
+                }
+                st.session_state.auto_prep_notice = summary
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Otomatik ön işleme önerisi başarısız oldu: {exc}", title="Otomasyon hatası")
+
+        if st.session_state.get("auto_prep_notice"):
+            st.info(
+                st.session_state.pop("auto_prep_notice"),
+                title="Ön işleme parametreleri güncellendi",
+                icon=":material/auto_fix_high:",
+            )
+
         with st.form("preprocess_form"):
             c1, c2 = st.columns(2)
             with c1:
@@ -83,22 +168,22 @@ with prep_col:
                     "Pencere uzunluğu (seq_len)",
                     min_value=3,
                     max_value=50,
-                    value=10,
+                    key="prep_seq_len",
                     help=TERMS["seq_len"],
                 )
                 train_ratio = st.slider(
                     "Train oranı",
                     min_value=0.5,
                     max_value=0.9,
-                    value=0.8,
                     step=0.05,
+                    key="prep_train_ratio",
                     help=TERMS["train_ratio"],
                 )
                 fail_window = st.number_input(
                     "Başarısız giriş penceresi",
                     min_value=2,
                     max_value=20,
-                    value=5,
+                    key="prep_fail_window",
                     help=TERMS["fail_window"],
                 )
             with c2:
@@ -106,15 +191,15 @@ with prep_col:
                     "Test tamponu (test_buffer)",
                     min_value=10,
                     max_value=200,
-                    value=30,
+                    key="prep_test_buffer",
                     help=TERMS["test_buffer"],
                 )
                 fast_switch_sec = st.number_input(
                     "Hızlı ülke değişimi (sn)",
                     min_value=300,
                     max_value=86400,
-                    value=7200,
                     step=300,
+                    key="prep_fast_switch_sec",
                     help=TERMS["fast_switch_sec"],
                 )
 
@@ -185,24 +270,145 @@ with train_col:
                 icon=":material/info:",
             )
         else:
+            # Auto-tune LSTM hyperparameters on Validation MSE with user-configurable bounds
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.popover("Arama sınırları", icon=":material/tune:"):
+                    t_hidden = st.pills(
+                        "Gizli boyut adayları (hidden_dim)",
+                        options=[16, 32, 64, 128],
+                        default=[16, 32, 64],
+                        selection_mode="multi",
+                        key="tune_hidden_dims",
+                    )
+                    t_layers = st.pills(
+                        "LSTM katman adayları",
+                        options=[1, 2, 3],
+                        default=[1, 2],
+                        selection_mode="multi",
+                        key="tune_num_layers",
+                    )
+                    t_drop = st.slider(
+                        "Dropout aralığı",
+                        min_value=0.0,
+                        max_value=0.5,
+                        value=(0.1, 0.3),
+                        step=0.05,
+                        key="tune_dropout_range",
+                    )
+                    t_lrs = st.pills(
+                        "Öğrenme oranı adayları (lr)",
+                        options=[0.0005, 0.001, 0.003, 0.005],
+                        default=[0.0005, 0.001, 0.003],
+                        selection_mode="multi",
+                        key="tune_lrs",
+                    )
+                    t_batches = st.pills(
+                        "Batch boyutu adayları",
+                        options=[16, 32, 64],
+                        default=[16, 32],
+                        selection_mode="multi",
+                        key="tune_batches",
+                    )
+                    tc1, tc2 = st.columns(2)
+                    with tc1:
+                        t_trials = st.number_input("Maksimum deneme", min_value=2, max_value=24, value=6, key="tune_max_trials")
+                    with tc2:
+                        t_epochs = st.number_input("Deneme başına epoch", min_value=5, max_value=50, value=15, key="tune_epochs")
+
+                auto_train_clicked = st.button(
+                    "Hiperparametreleri otomatik bul",
+                    icon=":material/auto_fix_high:",
+                    help=TERMS["auto_train"],
+                    key="btn_auto_train",
+                )
+
+            if auto_train_clicked:
+                tune_bar = st.progress(0.0, text="Hiperparametre araması başlatılıyor...")
+                tune_status = st.empty()
+
+                def on_trial(idx: int, total: int, rec: dict, is_best: bool) -> None:
+                    tag = " · en iyi" if is_best else ""
+                    tune_bar.progress(
+                        idx / total,
+                        text=(
+                            f"Deneme {idx}/{total} | h={rec['hidden_dim']}, L={rec['num_layers']}, "
+                            f"lr={rec['lr']} -> Val MSE: {rec['best_val_mse']:.5f}{tag}"
+                        ),
+                    )
+
+                try:
+                    best_hp, trials = tune_model_hyperparams(
+                        data_dir=processed_dir,
+                        hidden_dims=list(t_hidden) if t_hidden else [16, 32, 64],
+                        num_layers_options=list(t_layers) if t_layers else [1, 2],
+                        dropout_min=float(t_drop[0]),
+                        dropout_max=float(t_drop[1]),
+                        lr_options=list(t_lrs) if t_lrs else [5e-4, 1e-3, 3e-3],
+                        batch_sizes=list(t_batches) if t_batches else [16, 32],
+                        max_trials=int(t_trials),
+                        tune_epochs=int(t_epochs),
+                        patience=min(4, int(t_epochs)),
+                        seed=int(st.session_state.train_seed),
+                        device_arg=str(st.session_state.train_device),
+                        on_trial_end=on_trial,
+                    )
+                    tune_bar.empty()
+                    st.session_state._pending_studio_updates = {
+                        "train_hidden_dim": best_hp["hidden_dim"],
+                        "train_num_layers": best_hp["num_layers"],
+                        "train_dropout": best_hp["dropout"],
+                        "train_lr": best_hp["lr"],
+                        "train_batch_size": best_hp["batch_size"],
+                    }
+                    st.session_state.tune_trials_df = pd.DataFrame(trials)
+                    st.session_state.auto_train_notice = (
+                        f"{len(trials)} deneme arasından en düşük doğrulama MSE (**{trials[0]['best_val_mse']:.5f}**) "
+                        f"ile `hidden_dim={best_hp['hidden_dim']}`, `num_layers={best_hp['num_layers']}`, "
+                        f"`dropout={best_hp['dropout']}`, `lr={best_hp['lr']}`, `batch_size={best_hp['batch_size']}` seçildi."
+                    )
+                    st.rerun()
+                except RuntimeError as exc:
+                    tune_bar.empty()
+                    tune_status.warning(str(exc), title="Seçilen cihaz kullanılamıyor", icon=":material/memory:")
+                except Exception as exc:
+                    tune_bar.empty()
+                    tune_status.error(f"Otomatik arama başarısız oldu: {exc}", title="Otomasyon hatası")
+
+            if st.session_state.get("auto_train_notice"):
+                st.info(
+                    st.session_state.pop("auto_train_notice"),
+                    title="En iyi eğitim parametreleri forma aktarıldı",
+                    icon=":material/auto_fix_high:",
+                )
+
+            if "tune_trials_df" in st.session_state:
+                trials_exp = st.expander("Son hiperparametre arama denemeleri", on_change="rerun")
+                if trials_exp.open:
+                    with trials_exp:
+                        st.dataframe(
+                            st.session_state.tune_trials_df,
+                            hide_index=True,
+                            alt="Hiperparametre arama denemeleri ve doğrulama MSE skorları",
+                        )
+
             with st.form("train_form"):
                 t1, t2 = st.columns(2)
                 with t1:
-                    hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, value=32, step=8, help=TERMS["hidden_dim"])
-                    num_layers = st.number_input("LSTM katman sayısı", min_value=1, max_value=4, value=2, help=TERMS["num_layers"])
-                    dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, value=0.2, step=0.05, help=TERMS["dropout"])
-                    batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, value=32, step=8, help=TERMS["batch_size"])
+                    hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, step=8, key="train_hidden_dim", help=TERMS["hidden_dim"])
+                    num_layers = st.number_input("LSTM katman sayısı", min_value=1, max_value=4, key="train_num_layers", help=TERMS["num_layers"])
+                    dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, step=0.05, key="train_dropout", help=TERMS["dropout"])
+                    batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, step=8, key="train_batch_size", help=TERMS["batch_size"])
                 with t2:
-                    epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, value=50, step=5, help=TERMS["epochs"])
-                    lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, value=1e-3, format="%.5f", help=TERMS["lr"])
-                    patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, value=5, help=TERMS["patience"])
-                    seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, value=42, help=TERMS["seed"])
+                    epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, step=5, key="train_epochs", help=TERMS["epochs"])
+                    lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, format="%.5f", key="train_lr", help=TERMS["lr"])
+                    patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, key="train_patience", help=TERMS["patience"])
+                    seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, key="train_seed", help=TERMS["seed"])
 
                 device_choice = st.segmented_control(
                     "Çalıştırma cihazı",
                     options=["auto", "cpu", "mps", "cuda"],
-                    default="auto",
                     required=True,
+                    key="train_device",
                     help=TERMS["device"],
                 )
                 st.caption(
@@ -280,6 +486,11 @@ model_cfg = load_model_config(model_dir)
 meta = eval_bundle["meta"]
 evaluated_source = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
 
+SIGMA_METHOD_LABELS = {
+    "validation_quantile": "Doğrulama yüzdeliği (sızıntısız)",
+    "test_far_constrained": "Test duyarlılık (FAR kısıtlı analiz)",
+}
+
 with st.container(border=True):
     controls = card_header(
         "4. Değerlendirme ve anomali analizi",
@@ -294,16 +505,80 @@ with st.container(border=True):
         label_visibility="collapsed",
         key="studio_analysis_view",
     )
-    sigma = st.slider(
-        "Anomali eşiği katsayısı (σ)",
-        min_value=0.5,
-        max_value=6.0,
-        value=float(st.session_state.sigma),
-        step=0.1,
-        help=TERMS["threshold_sigma"],
-        key="studio_sigma_slider",
-    )
-    st.session_state.sigma = sigma
+
+    sig_col, btn_col = st.columns([3, 2], vertical_alignment="bottom")
+    with sig_col:
+        sigma = st.slider(
+            "Anomali eşiği katsayısı (σ)",
+            min_value=0.5,
+            max_value=6.0,
+            value=float(st.session_state.sigma),
+            step=0.1,
+            help=TERMS["threshold_sigma"],
+            key="studio_sigma_slider",
+        )
+        st.session_state.sigma = sigma
+    with btn_col:
+        with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
+            with st.popover("Eşik sınırları", icon=":material/tune:"):
+                s_method = st.segmented_control(
+                    "Eşik bulma yöntemi",
+                    options=list(SIGMA_METHOD_LABELS.keys()),
+                    default="validation_quantile",
+                    format_func=lambda k: SIGMA_METHOD_LABELS[k],
+                    required=True,
+                    key="bound_sigma_method",
+                )
+                s_bounds = st.slider(
+                    "Sigma (σ) aralığı",
+                    min_value=0.5,
+                    max_value=6.0,
+                    value=(1.0, 5.0),
+                    step=0.1,
+                    key="bound_sigma_range",
+                )
+                s_target_far = st.slider(
+                    "Hedef yanlış alarm üst sınırı (FAR %)",
+                    min_value=1.0,
+                    max_value=20.0,
+                    value=5.0,
+                    step=0.5,
+                    key="bound_sigma_far",
+                )
+            auto_sigma_clicked = st.button(
+                "Eşiği otomatik bul",
+                icon=":material/auto_fix_high:",
+                help=TERMS["auto_sigma"],
+                key="btn_auto_sigma",
+            )
+
+    if auto_sigma_clicked:
+        try:
+            best_sigma, sigma_summary = find_optimal_sigma(
+                eval_bundle["val_errors"],
+                eval_bundle["test_errors"],
+                eval_bundle["y_test"],
+                method=str(s_method),
+                sigma_min=float(s_bounds[0]),
+                sigma_max=float(s_bounds[1]),
+                sigma_step=0.1,
+                target_far=float(s_target_far) / 100.0,
+            )
+            st.session_state._pending_studio_updates = {
+                "sigma": best_sigma,
+                "studio_sigma_slider": best_sigma,
+            }
+            st.session_state.auto_sigma_notice = sigma_summary
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Otomatik eşik hesaplanamadı: {exc}", title="Eşik otomasyon hatası")
+
+    if st.session_state.get("auto_sigma_notice"):
+        st.info(
+            st.session_state.pop("auto_sigma_notice"),
+            title="Anomali eşiği güncellendi",
+            icon=":material/auto_fix_high:",
+        )
 
 window_df, metrics = build_test_window_table(eval_bundle, sigma=sigma)
 render_kpi_metrics(metrics)
