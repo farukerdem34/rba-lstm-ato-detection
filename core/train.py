@@ -92,6 +92,9 @@ def train_model(
     use_lr_scheduler: bool = True,
     on_epoch_end: Callable[[int, int, float, float, bool], None] | None = None,
 ) -> dict:
+    if epochs < 1:
+        raise ValueError(f"epochs en az 1 olmalıdır (verilen: {epochs}).")
+
     os.makedirs(output_dir, exist_ok=True)
 
     np.random.seed(seed)
@@ -195,7 +198,7 @@ def train_model(
         if scheduler is not None:
             scheduler.step(val_loss)
 
-        is_best = val_loss < best_val_loss
+        is_best = bool(np.isfinite(val_loss) and val_loss < best_val_loss)
         if is_best:
             best_val_loss = float(val_loss)
             best_epoch = epoch
@@ -212,6 +215,11 @@ def train_model(
         if not is_best and patience_counter >= patience:
             stopped_early = True
             break
+
+    if best_val_errors is None:
+        raise RuntimeError(
+            "Doğrulama kaybı tüm epoch'larda geçersiz (NaN/Inf) oldu; model kaydedilmedi."
+        )
 
     np.save(os.path.join(output_dir, "val_errors.npy"), best_val_errors)
     if best_val_last_residuals is not None:
