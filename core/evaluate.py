@@ -268,30 +268,43 @@ def compute_threshold_sweep(
         sigmas = np.linspace(sigma_min, sigma_max, num=max(2, steps))
         thresholds = val_mean + sigmas * val_std
 
-    normal_mask = y_test == 0
-    normal_count = max(1, int(np.sum(normal_mask)))
-    ato_indices = np.where(y_test == 1)[0]
-    has_ato = len(ato_indices) > 0
+    test_arr = np.asarray(test_errors, dtype=np.float64)
+    y_arr = np.asarray(y_test, dtype=np.int8)
+    normal_scores = np.sort(test_arr[y_arr == 0])
+    ato_scores = np.sort(test_arr[y_arr == 1])
+    n_normal = len(normal_scores)
+    n_ato = len(ato_scores)
+    normal_denom = max(1, n_normal)
 
-    rows: list[dict] = []
-    for s_val, thr in zip(sigmas, thresholds):
-        thr_f = float(thr)
-        preds = (test_errors > thr_f).astype(int)
-        false_alarms = int(np.sum((preds == 1) & normal_mask))
-        far = false_alarms / normal_count
-        detected = bool(np.any(preds[ato_indices] == 1)) if has_ato else False
-        f2_score, _, _ = compute_f_beta(y_test, preds, beta=2.0)
-        f05_score, _, _ = compute_f_beta(y_test, preds, beta=0.5)
-        rows.append({
+    fp_arr = n_normal - np.searchsorted(normal_scores, thresholds, side="right")
+    tp_arr = n_ato - np.searchsorted(ato_scores, thresholds, side="right")
+    fn_arr = n_ato - tp_arr
+    far_arr = fp_arr / normal_denom
+    flagged_arr = tp_arr + fp_arr
+
+    def _vec_f_beta(beta: float) -> np.ndarray:
+        b2 = beta * beta
+        num = (1.0 + b2) * tp_arr
+        denom = num + b2 * fn_arr + fp_arr
+        return np.where(denom > 0.0, num / denom, 0.0)
+
+    f2_arr = _vec_f_beta(2.0)
+    f05_arr = _vec_f_beta(0.5)
+
+    return [
+        {
             "sigma": round(float(s_val), 3),
-            "threshold": thr_f,
-            "far_pct": round(far * 100.0, 2),
-            "detected": detected,
-            "flagged_count": int(np.sum(preds == 1)),
-            "f2_score": round(f2_score, 4),
-            "f05_score": round(f05_score, 4),
-        })
-    return rows
+            "threshold": float(thr),
+            "far_pct": round(float(far_v) * 100.0, 2),
+            "detected": bool(tp_v > 0),
+            "flagged_count": int(fl_v),
+            "f2_score": round(float(f2_v), 4),
+            "f05_score": round(float(f05_v), 4),
+        }
+        for s_val, thr, far_v, tp_v, fl_v, f2_v, f05_v in zip(
+            sigmas, thresholds, far_arr, tp_arr, flagged_arr, f2_arr, f05_arr
+        )
+    ]
 
 
 def save_anomaly_plot(
