@@ -1,0 +1,290 @@
+"""Regression tests for audit findings and previously untested core/CLI paths."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+import torch
+
+from cli.main import main as cli_main
+from core.autotune import find_optimal_sigma, suggest_preprocess_params
+from core.decision import (
+    DecisionConfig,
+    build_feature_rows_from_scaled,
+    decide_batch,
+)
+from core.evaluate import compute_threshold_sweep, evaluate_predictions, save_anomaly_plot
+from core.explain import load_scaler
+from core.extract import extract_user_sessions, list_candidate_users
+from core.preprocess import (
+    build_features,
+    compute_split_indices,
+    create_windows,
+    run_preprocessing,
+)
+from core.synthetic import generate_synthetic_user
+from core.train import train_model
+
+
+def test_compute_split_indices_rejects_short_pre_ato_history_and_missing_ato() -> None:
+    # No ATO at all
+    no_ato = pl.DataFrame({"Is Account Takeover": [0] * 60})
+    with pytest.raises(ValueError, match="Is Account Takeover == 1"):
+        compute_split_indices(no_ato, seq_len=10, test_buffer=15)
+
+    # ATO at index 15 cannot fit test_buffer=30 + train/val windows; must never leak ATO into train/val
+    short_pre = pl.DataFrame({"Is Account Takeover": [0] * 15 + [1] + [0] * 34})
+    with pytest.raises(ValueError, match="yetersiz"):
+        compute_split_indices(short_pre, seq_len=10, train_ratio=0.8, test_buffer=30)
+
+    # Valid split guarantees val_end_idx <= ato_idx - test_buffer
+    valid = pl.DataFrame({"Is Account Takeover": [0] * 80 + [1] + [0] * 20})
+    splits = compute_split_indices(valid, seq_len=10, train_ratio=0.8, test_buffer=20)
+    assert splits["val_end_idx"] == 60
+    assert splits["train_end_idx"] == 48
+    assert splits["val_end_idx"] <= splits["ato_idx"] - 20
+
+
+def test_log_time_delta_zero_future_timestamp_leakage(tmp_path: Path) -> None:
+    df, _ = generate_synthetic_user(
+        num_logins=120,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=42,
+    )
+    f1 = build_features(df, fail_window=5, fast_switch_sec=7200)
+    df_mut = df.with_columns(
+        pl.when(pl.int_range(0, pl.len()) >= 60)
+        .then(pl.lit("2025-06-01 00:00:00.000"))
+        .otherwise(pl.col("Login Timestamp"))
+        .alias("Login Timestamp")
+    )
+    f2 = build_features(df_mut, fail_window=5, fast_switch_sec=7200)
+    assert f1["log_time_delta"][0] == 0.0
+    assert (f1["log_time_delta"][:60] == f2["log_time_delta"][:60]).all()
+
+
+def test_create_windows_vectorized_matches_exact_slices() -> None:
+    X_num = np.arange(30, dtype=np.float32).reshape(10, 3)
+    X_cat = np.arange(20, dtype=np.int64).reshape(10, 2)
+    y = np.arange(10, dtype=np.float32)
+
+    t_num, t_cat, t_y = create_windows(X_num, X_cat, y, seq_len=4)
+    assert tuple(t_num.shape) == (7, 4, 3)
+    assert tuple(t_cat.shape) == (7, 4, 2)
+    assert tuple(t_y.shape) == (7,)
+    for i in range(7):
+        assert np.array_equal(t_num[i].numpy(), X_num[i : i + 4])
+        assert np.array_equal(t_cat[i].numpy(), X_cat[i : i + 4])
+    assert np.array_equal(t_y.numpy(), y[3:])
+
+
+def test_scaler_persisted_in_json_without_pickle(tmp_path: Path) -> None:
+    _, pq_path = generate_synthetic_user(
+        num_logins=120,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=11,
+    )
+    proc_dir = str(tmp_path / "proc")
+    meta = run_preprocessing(pq_path, output_dir=proc_dir, seq_len=8, test_buffer=12)
+
+    assert not os.path.exists(os.path.join(proc_dir, "scaler.pkl"))
+    assert len(meta["scaler_mean"]) == len(meta["num_cols"])
+    assert len(meta["scaler_scale"]) == len(meta["num_cols"])
+
+    scaler = load_scaler(proc_dir)
+    assert scaler is not None
+    sample = np.zeros((2, len(meta["num_cols"])), dtype=np.float64)
+    restored = scaler.inverse_transform(sample)
+    assert np.allclose(restored[0], meta["scaler_mean"])
+
+
+def test_train_model_guards_zero_epochs_and_non_finite_loss(tmp_path: Path) -> None:
+    _, pq_path = generate_synthetic_user(
+        num_logins=120,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=5,
+    )
+    proc_dir = str(tmp_path / "proc")
+    model_dir = str(tmp_path / "model")
+    run_preprocessing(pq_path, output_dir=proc_dir, seq_len=8, test_buffer=12)
+
+    with pytest.raises(ValueError, match="epochs"):
+        train_model(proc_dir, model_dir, epochs=0, device_arg="cpu")
+
+    # Inject NaN into validation tensor to verify non-finite loss aborts cleanly
+    val_path = os.path.join(proc_dir, "val.pt")
+    val_data = torch.load(val_path, weights_only=True)
+    val_data["X_num"][0, 0, 0] = float("nan")
+    torch.save(val_data, val_path)
+
+    with pytest.raises(RuntimeError, match="NaN/Inf"):
+        train_model(proc_dir, model_dir, hidden_dim=8, num_layers=1, epochs=2, device_arg="cpu")
+    assert not os.path.exists(os.path.join(model_dir, "val_errors.npy"))
+
+
+def test_decision_config_sigma_ordering_and_from_sigma() -> None:
+    with pytest.raises(ValueError, match="artan sırada"):
+        DecisionConfig(sigma_mfa=2.0, sigma_alert=1.5, sigma_block=4.5)
+
+    with pytest.raises(ValueError, match="artan sırada"):
+        DecisionConfig(sigma_mfa=2.0, sigma_alert=5.0, sigma_block=4.5)
+
+    for s in (0.5, 1.5, 3.0, 5.0, 6.0):
+        cfg = DecisionConfig.from_sigma(s)
+        assert cfg.sigma_mfa < cfg.sigma_alert < cfg.sigma_block
+        assert cfg.sigma_alert == pytest.approx(s)
+
+
+def test_build_feature_rows_from_scaled_skips_rules_without_scaler_and_raises_on_mismatch() -> None:
+    scaled = np.array([[2.0, 2.0]], dtype=np.float64)
+    cols = ["fast_country_switch", "is_new_asn"]
+
+    # Missing scaler returns None so decide_batch skips raw-threshold rules instead of reading Z-scores
+    assert build_feature_rows_from_scaled(scaled, cols, scaler=None) is None
+    decisions = decide_batch(
+        np.array([0.1]),
+        np.array([0.1, 0.2, 0.3]),
+        feature_rows=None,
+        config=DecisionConfig(enable_rule_escalation=True),
+    )
+    assert decisions[0]["tier"] == "ALLOW"
+    assert decisions[0]["escalated"] is False
+
+    # Broken/mismatched scaler surfaces error instead of swallowing it
+    class _BadScaler:
+        def inverse_transform(self, _arr):
+            raise ValueError("feature count mismatch")
+
+    with pytest.raises(ValueError, match="feature count mismatch"):
+        build_feature_rows_from_scaled(scaled, cols, scaler=_BadScaler())
+
+
+def test_evaluate_predictions_multi_ato_and_fast_sweep(tmp_path: Path) -> None:
+    val_errors = np.array([0.1, 0.2, 0.15, 0.18, 0.12])
+    # Two ATO events: index 2 is missed (0.15), index 5 is caught (5.0)
+    test_errors = np.array([0.1, 0.2, 0.15, 0.18, 0.12, 5.0])
+    y_test = np.array([0, 0, 1, 0, 0, 1])
+
+    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=3.0)
+    assert metrics["detected"] is True
+    assert metrics["ato_detected_count"] == 1
+    assert metrics["ato_idx"] == 5
+    assert metrics["rank"] == 1
+    assert metrics["ato_indices"] == [2, 5]
+
+    sweep = compute_threshold_sweep(test_errors, val_errors, y_test, sampling="linear", steps=5)
+    assert len(sweep) == 5
+    assert any(r["detected"] for r in sweep)
+
+    plot_file = save_anomaly_plot(
+        test_errors,
+        metrics,
+        plot_path=str(tmp_path / "multi_ato.png"),
+        show=False,
+    )
+    assert os.path.isfile(plot_file)
+
+
+def test_extract_user_and_cli_empty_candidate_guard(tmp_path: Path) -> None:
+    csv_path = tmp_path / "mini_rba.csv"
+    pl.DataFrame({
+        "Login Timestamp": ["2024-01-01 10:00:00.000", "2024-01-01 11:00:00.000"],
+        "User ID": [101, 101],
+        "Is Account Takeover": [0, 1],
+        "Is Attack IP": [0, 1],
+        "Login Successful": [1, 1],
+    }).write_csv(csv_path)
+
+    candidates = list_candidate_users(str(csv_path), min_logins=2, top_k=5)
+    assert candidates.height == 1
+    assert int(candidates[0, "User ID"]) == 101
+
+    user_df, out_pq = extract_user_sessions(str(csv_path), 101, output_dir=str(tmp_path / "out"))
+    assert user_df.height == 2
+    assert os.path.isfile(out_pq)
+
+    # CLI extract with too-high min_logins exits cleanly instead of IndexError
+    with pytest.raises(SystemExit):
+        cli_main(["extract", "--csv-path", str(csv_path), "--min-logins", "999"])
+
+
+def test_autotune_suggest_preprocess_and_find_optimal_sigma(tmp_path: Path) -> None:
+    _, pq_path = generate_synthetic_user(
+        num_logins=160,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=7,
+    )
+    params, summary = suggest_preprocess_params(pq_path)
+    assert params["test_buffer"] >= params["seq_len"]
+    assert 0.65 <= params["train_ratio"] <= 0.85
+    assert "seq_len=" in summary
+
+    val = np.linspace(0.1, 0.3, 50)
+    test = np.concatenate([np.linspace(0.1, 0.25, 20), [2.5]])
+    y = np.array([0] * 20 + [1])
+
+    s_val, msg_val = find_optimal_sigma(val, test, y, method="validation_quantile")
+    s_test, msg_test = find_optimal_sigma(val, test, y, method="test_far_constrained")
+    assert 1.0 <= s_val <= 5.0 and "sızıntısız" in msg_val
+    assert 1.0 <= s_test <= 5.0 and "Test duyarlılık" in msg_test
+
+
+def test_cli_end_to_end_smoke(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    proc_dir = tmp_path / "processed"
+    model_dir = tmp_path / "model"
+    plot_path = tmp_path / "scores.png"
+
+    cli_main([
+        "synthetic",
+        "--user-id", "777",
+        "--num-logins", "140",
+        "--synthesizer", "heuristic",
+        "--seed", "42",
+        "--output-dir", str(data_dir),
+    ])
+    pq_path = data_dir / "synthetic_user_777.parquet"
+    assert pq_path.is_file()
+
+    cli_main([
+        "preprocess",
+        "--input-parquet", str(pq_path),
+        "--output-dir", str(proc_dir),
+        "--seq-len", "8",
+        "--test-buffer", "12",
+    ])
+    assert (proc_dir / "meta.json").is_file()
+    with open(proc_dir / "meta.json", "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    assert "scaler_mean" in meta
+
+    cli_main([
+        "train",
+        "--data-dir", str(proc_dir),
+        "--output-dir", str(model_dir),
+        "--hidden-dim", "16",
+        "--num-layers", "1",
+        "--epochs", "3",
+        "--device", "cpu",
+    ])
+    assert (model_dir / "best_model.pt").is_file()
+
+    cli_main([
+        "evaluate",
+        "--data-dir", str(proc_dir),
+        "--model-dir", str(model_dir),
+        "--sigma", "1.5",
+        "--scoring-mode", "mahalanobis",
+        "--plot-path", str(plot_path),
+        "--no-show",
+    ])
+    assert plot_path.is_file()
