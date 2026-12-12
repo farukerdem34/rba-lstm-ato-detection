@@ -265,6 +265,29 @@ def test_autotune_suggest_preprocess_and_find_optimal_sigma(tmp_path: Path) -> N
     assert 1.0 <= s_val <= 5.0 and "sızıntısız" in msg_val
     assert 1.0 <= s_test <= 5.0 and "Test duyarlılık" in msg_test
 
+    # Vectorized search matches reference evaluate_predictions across edge cases
+    for test_case, y_case, tfar in [
+        (np.concatenate([np.linspace(0.1, 0.35, 30), [0.42]]), np.array([0] * 30 + [1]), 0.05),
+        (np.concatenate([np.linspace(0.1, 0.40, 30), [0.22]]), np.array([0] * 30 + [1]), 0.05),
+        (np.concatenate([np.linspace(0.1, 0.30, 30), [0.05]]), np.array([0] * 30 + [1]), 0.05),
+        (np.linspace(0.1, 0.45, 30), np.zeros(30, dtype=int), 0.05),
+    ]:
+        vec_sigma, _ = find_optimal_sigma(
+            val, test_case, y_case, method="test_far_constrained", sigma_min=0.5, sigma_max=8.0, target_far=tfar
+        )
+        grid = np.round(np.arange(0.5, 8.0 + 1e-9, 0.1), 2)
+        evals = [evaluate_predictions(test_case, val, y_case, sigma=float(s)) for s in grid]
+        if np.any(y_case == 1):
+            dwf = [m for m in evals if m["detected"] and m["far"] <= tfar]
+            da = [m for m in evals if m["detected"]]
+            ref = max(dwf, key=lambda m: (m["sigma"], -m["far"])) if dwf else (
+                min(da, key=lambda m: (m["far"], -m["sigma"])) if da else min(evals, key=lambda m: m["sigma"])
+            )
+        else:
+            wf = [m for m in evals if m["far"] <= tfar]
+            ref = min(wf, key=lambda m: m["sigma"]) if wf else min(evals, key=lambda m: (m["far"], -m["sigma"]))
+        assert vec_sigma == round(float(ref["sigma"]), 2)
+
 
 def test_cli_end_to_end_smoke(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
