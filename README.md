@@ -25,8 +25,10 @@ Account takeover events are rare, high-impact anomalies buried within normal aut
 Run the end-to-end pipeline from the project root:
 
 ```bash
-# 1. Extract a single user's chronological login history
+# 1. Extract a single user's chronological login history (or generate synthetic data)
 uv run src/extract_user.py --user-id 7470558100220665624 --output-dir data
+# Optional: generate a realistic synthetic user without downloading the raw CSV
+uv run src/generate_synthetic.py --num-logins 400 --scenario impossible_travel --seed 42 --output-dir data
 
 # 2. Engineer causal features and build 3D sequence tensors
 uv run src/preprocess.py \
