@@ -12,6 +12,51 @@ import torch
 from sklearn.preprocessing import StandardScaler
 
 
+_LEGACY_OS_REGEX = r"(?i)(windows\s*(xp|vista|7|nt\s*5\.|nt\s*6\.[01])|android\s*[1-5]\.|ios\s*[1-9]\.)"
+_AUTO_UA_REGEX = (
+    r"(?i)(curl/|python-requests|python-urllib|wget|headless|phantomjs|"
+    r"selenium|playwright|puppeteer|scrapy|go-http-client|httpie|libwww-perl)"
+)
+
+
+def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
+    """Strictly causal (t' < t) circular hour deviation Z-score in [0, 6]."""
+    n = len(hours)
+    z = np.zeros(n, dtype=np.float64)
+    if n <= 1:
+        return z
+
+    angles = 2.0 * np.pi * hours.astype(np.float64) / 24.0
+    sin_h = np.sin(angles)
+    cos_h = np.cos(angles)
+
+    # Prefix sums excluding the current row (t' < t)
+    cum_sin = np.concatenate(([0.0], np.cumsum(sin_h[:-1])))
+    cum_cos = np.concatenate(([0.0], np.cumsum(cos_h[:-1])))
+    counts = np.arange(n, dtype=np.float64)
+
+    valid = counts >= 2.0
+    mean_sin = np.zeros(n, dtype=np.float64)
+    mean_cos = np.zeros(n, dtype=np.float64)
+    mean_sin[valid] = cum_sin[valid] / counts[valid]
+    mean_cos[valid] = cum_cos[valid] / counts[valid]
+
+    mean_angle = np.arctan2(mean_sin[valid], mean_cos[valid]) % (2.0 * np.pi)
+    mean_hour = mean_angle * (24.0 / (2.0 * np.pi))
+
+    # Shortest circular distance in hours (0..12)
+    diff = np.abs(hours[valid] - mean_hour)
+    circ_diff = np.minimum(diff, 24.0 - diff)
+
+    # Circular std in hours via mean resultant length R, floored at 1.0 hour
+    r_len = np.clip(np.hypot(mean_sin[valid], mean_cos[valid]), 1e-6, 1.0)
+    circ_std_rad = np.sqrt(-2.0 * np.log(r_len))
+    circ_std_hours = np.maximum(circ_std_rad * (24.0 / (2.0 * np.pi)), 1.0)
+
+    z[valid] = np.clip(circ_diff / circ_std_hours, 0.0, 6.0)
+    return z
+
+
 def build_features(df: pl.DataFrame, fail_window: int, fast_switch_sec: int) -> pl.DataFrame:
     df = (
         df.with_columns(pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f"))
@@ -75,7 +120,75 @@ def build_features(df: pl.DataFrame, fail_window: int, fast_switch_sec: int) -> 
         .rolling_mean(window_size=fail_window, min_samples=1)
         .alias("recent_fail_rate_5")
     )
-    return df.with_columns(exprs)
+
+    # Security-posture & temporal flags (strictly row-local / causal)
+    exprs.append((pl.col("weekday") >= 6).cast(pl.Int8).alias("is_weekend"))
+    exprs.append(
+        (
+            pl.col("OS Name and Version").fill_null("").str.contains(_LEGACY_OS_REGEX)
+            | pl.col("User Agent String").fill_null("").str.contains(_AUTO_UA_REGEX)
+        )
+        .cast(pl.Int8)
+        .alias("is_legacy_or_auto_ua")
+    )
+
+    df = df.with_columns(exprs)
+
+    # Strictly causal (t' < t) time-window velocity features via closed="left"
+    df = df.with_columns(
+        (1 - pl.col("Login Successful")).cast(pl.Int32).alias("_is_failed_tmp"),
+        pl.lit(1, dtype=pl.Int32).alias("_one_tmp"),
+    )
+    df = df.with_columns([
+        pl.col("_one_tmp")
+        .sum()
+        .rolling(index_column="Login Timestamp", period="1h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("login_count_1h"),
+        pl.col("_one_tmp")
+        .sum()
+        .rolling(index_column="Login Timestamp", period="24h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("login_count_24h"),
+        pl.col("_is_failed_tmp")
+        .sum()
+        .rolling(index_column="Login Timestamp", period="1h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("failed_count_1h"),
+        pl.col("_is_failed_tmp")
+        .sum()
+        .rolling(index_column="Login Timestamp", period="24h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("failed_count_24h"),
+        pl.col("IP Address")
+        .n_unique()
+        .rolling(index_column="Login Timestamp", period="24h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("distinct_ip_24h"),
+        pl.col("Country")
+        .n_unique()
+        .rolling(index_column="Login Timestamp", period="24h", closed="left")
+        .fill_null(0)
+        .cast(pl.Int32)
+        .alias("distinct_country_24h"),
+    ]).drop(["_is_failed_tmp", "_one_tmp"])
+
+    causal_z = _compute_causal_hour_zscore(df["hour"].to_numpy())
+    df = df.with_columns([
+        pl.Series("causal_hour_zscore", causal_z, dtype=pl.Float64),
+        pl.col("login_count_1h").cast(pl.Float64).log1p().alias("log_login_count_1h"),
+        pl.col("login_count_24h").cast(pl.Float64).log1p().alias("log_login_count_24h"),
+        pl.col("failed_count_1h").cast(pl.Float64).log1p().alias("log_failed_count_1h"),
+        pl.col("failed_count_24h").cast(pl.Float64).log1p().alias("log_failed_count_24h"),
+        pl.col("distinct_ip_24h").cast(pl.Float64).log1p().alias("log_distinct_ip_24h"),
+        pl.col("distinct_country_24h").cast(pl.Float64).log1p().alias("log_distinct_country_24h"),
+    ])
+    return df
 
 
 def create_windows(
@@ -142,9 +255,13 @@ def run_preprocessing(
 
     num_cols = [
         "is_private_ip", "Login Successful", "hour_sin", "hour_cos",
-        "weekday_sin", "weekday_cos", "log_time_delta", "country_changed",
+        "weekday_sin", "weekday_cos", "is_weekend", "causal_hour_zscore",
+        "log_time_delta", "country_changed",
         "asn_changed", "device_changed", "prev_login_failed",
-        "fast_country_switch", "recent_fail_rate_5",
+        "fast_country_switch", "recent_fail_rate_5", "is_legacy_or_auto_ua",
+        "log_login_count_1h", "log_login_count_24h",
+        "log_failed_count_1h", "log_failed_count_24h",
+        "log_distinct_ip_24h", "log_distinct_country_24h",
     ] + [c for c in df.columns if c.startswith("is_new_") or c.startswith("hist_freq_")]
 
     cat_cols = ["Country", "ASN", "Device Type", "browser_family", "os_family"]
