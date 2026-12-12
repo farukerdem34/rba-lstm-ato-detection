@@ -11,6 +11,7 @@ from utils.artifacts import (
     load_model_config,
 )
 from utils.charts import render_anomaly_timeline, render_loss_curve
+from utils.glossary import TERMS
 from utils.ui import card_header, render_kpi_metrics, require_artifacts
 
 st.caption(
@@ -31,6 +32,7 @@ with st.container(border=True):
     controls = card_header(
         "Eşik kalibrasyonu",
         "Doğrulama hatalarından türetilen μ + σ·s eşiği anlık olarak yeniden hesaplanır.",
+        help=TERMS["threshold_sigma"],
     )
     sigma = st.slider(
         "Anomali eşiği katsayısı (σ)",
@@ -38,6 +40,7 @@ with st.container(border=True):
         max_value=6.0,
         value=float(st.session_state.sigma),
         step=0.1,
+        help=TERMS["threshold_sigma"],
         key="overview_sigma_slider",
     )
     st.session_state.sigma = sigma
@@ -51,6 +54,7 @@ with st.container(border=True):
         "Test seti anomali skorları",
         "Yakınlaştırmak için fare tekerleğini veya alttaki kaydırıcıyı kullanın.",
         badge=":blue-badge[:material/timeline: ECharts]",
+        help=TERMS["anomaly_timeline"],
     )
     render_anomaly_timeline(
         window_df,
@@ -67,6 +71,7 @@ with left_col:
         card_header(
             "ATO olayı özeti",
             "Test setindeki ilk gerçek hesap ele geçirme penceresi.",
+            help=TERMS["ato"],
         )
         if metrics["ato_idx"] is not None:
             ato_row = window_df.loc[window_df["window_idx"] == metrics["ato_idx"]].iloc[0]
@@ -101,6 +106,7 @@ with right_col:
         card_header(
             "Model ve eğitim özeti",
             f"Kaynak: {source_name} · Pencere uzunluğu: {meta['seq_len']}",
+            help=TERMS["loss_curve"],
         )
         history = model_cfg.get("history")
         if history:

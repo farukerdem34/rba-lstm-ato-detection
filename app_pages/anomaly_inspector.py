@@ -8,6 +8,7 @@ from utils.artifacts import (
     load_evaluation_bundle,
 )
 from utils.charts import render_error_distribution, render_sigma_sensitivity
+from utils.glossary import TERMS
 from utils.ui import card_header, render_kpi_metrics, require_artifacts
 
 st.caption(
@@ -27,6 +28,7 @@ with st.container(border=True):
     card_header(
         "Filtreler ve eşik ayarı",
         "Sigma değeri değiştikçe tüm grafikler ve işaretlenen pencereler anlık güncellenir.",
+        help=TERMS["threshold_sigma"],
     )
     c1, c2 = st.columns([2, 2], vertical_alignment="bottom")
     with c1:
@@ -36,6 +38,7 @@ with st.container(border=True):
             max_value=6.0,
             value=float(st.session_state.sigma),
             step=0.1,
+            help=TERMS["threshold_sigma"],
             key="inspector_sigma_slider",
         )
         st.session_state.sigma = sigma
@@ -45,6 +48,7 @@ with st.container(border=True):
             options=["ATO", "False alarm", "Normal"],
             default=["ATO", "False alarm"],
             selection_mode="multi",
+            help=TERMS["ato"],
             key="inspector_status_pills",
         )
 
@@ -64,6 +68,7 @@ with left_col:
         card_header(
             "Doğrulama vs. Test hata dağılımı",
             "Normal doğrulama pencereleri ile test pencerelerinin MSE histogramı.",
+            help=TERMS["error_distribution"],
         )
         render_error_distribution(
             eval_bundle["val_errors"],
@@ -77,6 +82,7 @@ with right_col:
         card_header(
             "Sigma (σ) eşiği duyarlılık analizi",
             "Yanlış alarm oranı (FAR) ile ATO tespit başarısı arasındaki denge.",
+            help=TERMS["sigma_sensitivity"],
         )
         render_sigma_sensitivity(
             sweep_df,
@@ -88,6 +94,7 @@ with st.container(border=True):
     controls = card_header(
         "Test pencereleri tablosu",
         "Seçili durumlara göre filtrelenmiş test pencereleri ve oturum bağlamı.",
+        help=TERMS["reconstruction_mse"],
     )
     sort_mode = controls.segmented_control(
         "Sıralama",

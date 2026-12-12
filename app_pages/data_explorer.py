@@ -18,6 +18,7 @@ from utils.artifacts import (
     load_user_parquet,
 )
 from utils.charts import render_split_breakdown
+from utils.glossary import TERMS
 from utils.ui import card_header
 
 st.caption(
@@ -131,27 +132,29 @@ unique_asns = int(raw_df["ASN"].n_unique())
 
 with st.grid(4, gap="medium"):
     st.metric("Toplam oturum", f"{total_sessions:,}", border=True, height="stretch")
-    st.metric("ATO olayı", f"{ato_count}", border=True, height="stretch")
+    st.metric("ATO olayı", f"{ato_count}", help=TERMS["ato"], border=True, height="stretch")
     st.metric("Başarılı giriş oranı", f"%{success_rate:.1f}", border=True, height="stretch")
-    st.metric("Benzersiz ülke / ASN", f"{unique_countries} / {unique_asns}", border=True, height="stretch")
+    st.metric("Benzersiz ülke / ASN", f"{unique_countries} / {unique_asns}", help=TERMS["asn"], border=True, height="stretch")
 
 with st.container(border=True):
     card_header(
         "Kronolojik bölünme önizlemesi",
         "Train ve Validation yalnızca normal (ATO == 0) oturumları içerir; ATO öncesi tampon Test setine ayrılır.",
+        help=TERMS["chronological_split"],
     )
     sc1, sc2, sc3 = st.columns(3)
     with sc1:
-        preview_seq = st.number_input("Pencere uzunluğu (seq_len)", min_value=3, max_value=50, value=10)
+        preview_seq = st.number_input("Pencere uzunluğu (seq_len)", min_value=3, max_value=50, value=10, help=TERMS["seq_len"])
     with sc2:
         preview_buffer = st.number_input(
             "Test tamponu (test_buffer ≥ seq_len)",
             min_value=int(preview_seq),
             max_value=200,
             value=max(30, int(preview_seq)),
+            help=TERMS["test_buffer"],
         )
     with sc3:
-        preview_ratio = st.slider("Train oranı", min_value=0.5, max_value=0.9, value=0.8, step=0.05)
+        preview_ratio = st.slider("Train oranı", min_value=0.5, max_value=0.9, value=0.8, step=0.05, help=TERMS["train_ratio"])
 
     try:
         splits = compute_split_indices(
@@ -171,6 +174,7 @@ with st.container(border=True):
     controls = card_header(
         "Oturum ve öznitelik tablosu",
         f"Dosya: `{os.path.basename(selected_parquet)}`",
+        help=TERMS["causal_features"],
     )
     table_mode = controls.segmented_control(
         "Tablo görünümü",

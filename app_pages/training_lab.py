@@ -15,6 +15,7 @@ from utils.artifacts import (
     load_processed_meta,
 )
 from utils.charts import render_loss_curve
+from utils.glossary import TERMS
 from utils.ui import card_header
 
 st.caption(
@@ -31,6 +32,7 @@ with prep_col:
         card_header(
             "1. Ön işleme ve pencereleme",
             "StandardScaler ve kategorik sözlük yalnızca Train setinde fit edilir.",
+            help=TERMS["data_leakage"],
         )
         if not selected_parquet or not os.path.isfile(selected_parquet):
             st.info(
@@ -43,12 +45,12 @@ with prep_col:
             with st.form("preprocess_form"):
                 c1, c2 = st.columns(2)
                 with c1:
-                    seq_len = st.number_input("Pencere uzunluğu (seq_len)", min_value=3, max_value=50, value=10)
-                    train_ratio = st.slider("Train oranı", min_value=0.5, max_value=0.9, value=0.8, step=0.05)
-                    fail_window = st.number_input("Başarısız giriş penceresi", min_value=2, max_value=20, value=5)
+                    seq_len = st.number_input("Pencere uzunluğu (seq_len)", min_value=3, max_value=50, value=10, help=TERMS["seq_len"])
+                    train_ratio = st.slider("Train oranı", min_value=0.5, max_value=0.9, value=0.8, step=0.05, help=TERMS["train_ratio"])
+                    fail_window = st.number_input("Başarısız giriş penceresi", min_value=2, max_value=20, value=5, help=TERMS["fail_window"])
                 with c2:
-                    test_buffer = st.number_input("Test tamponu (test_buffer)", min_value=10, max_value=200, value=30)
-                    fast_switch_sec = st.number_input("Hızlı ülke değişimi (sn)", min_value=300, max_value=86400, value=7200, step=300)
+                    test_buffer = st.number_input("Test tamponu (test_buffer)", min_value=10, max_value=200, value=30, help=TERMS["test_buffer"])
+                    fast_switch_sec = st.number_input("Hızlı ülke değişimi (sn)", min_value=300, max_value=86400, value=7200, step=300, help=TERMS["fast_switch_sec"])
 
                 run_prep = st.form_submit_button(
                     "Ön işlemeyi çalıştır",
@@ -106,6 +108,7 @@ with train_col:
         card_header(
             "2. LSTM-Autoencoder eğitimi",
             "Yalnızca normal oturum pencereleri üzerinde Early Stopping ile eğitilir.",
+            help=TERMS["reconstruction_mse"],
         )
         if not has_processed_artifacts(st.session_state.processed_dir):
             st.info(
@@ -117,21 +120,22 @@ with train_col:
             with st.form("train_form"):
                 t1, t2 = st.columns(2)
                 with t1:
-                    hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, value=32, step=8)
-                    num_layers = st.number_input("LSTM katman sayısı", min_value=1, max_value=4, value=2)
-                    dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, value=0.2, step=0.05)
-                    batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, value=32, step=8)
+                    hidden_dim = st.number_input("Gizli boyut (hidden_dim)", min_value=8, max_value=256, value=32, step=8, help=TERMS["hidden_dim"])
+                    num_layers = st.number_input("LSTM katman sayısı", min_value=1, max_value=4, value=2, help=TERMS["num_layers"])
+                    dropout = st.slider("Dropout", min_value=0.0, max_value=0.5, value=0.2, step=0.05, help=TERMS["dropout"])
+                    batch_size = st.number_input("Batch boyutu", min_value=8, max_value=256, value=32, step=8, help=TERMS["batch_size"])
                 with t2:
-                    epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, value=50, step=5)
-                    lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, value=1e-3, format="%.5f")
-                    patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, value=5)
-                    seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, value=42)
+                    epochs = st.number_input("Maksimum epoch", min_value=5, max_value=200, value=50, step=5, help=TERMS["epochs"])
+                    lr = st.number_input("Öğrenme oranı (lr)", min_value=1e-5, max_value=1e-1, value=1e-3, format="%.5f", help=TERMS["lr"])
+                    patience = st.number_input("Early stopping sabrı", min_value=2, max_value=25, value=5, help=TERMS["patience"])
+                    seed = st.number_input("Rastgelelik tohumu (seed)", min_value=0, max_value=9999, value=42, help=TERMS["seed"])
 
                 device_choice = st.segmented_control(
                     "Çalıştırma cihazı",
                     options=["auto", "cpu", "mps", "cuda"],
                     default="auto",
                     required=True,
+                    help=TERMS["device"],
                 )
 
                 run_train = st.form_submit_button(
@@ -188,6 +192,7 @@ if has_model_artifacts(st.session_state.model_dir):
                 "Eğitim ve doğrulama kayıp eğrisi",
                 f"Cihaz: `{mcfg.get('device', 'cpu')}` · En iyi epoch: {mcfg.get('best_epoch', '—')} · "
                 f"En iyi Val MSE: {mcfg.get('best_val_loss', 0.0):.5f}",
+                help=TERMS["loss_curve"],
             )
             render_loss_curve(
                 history,

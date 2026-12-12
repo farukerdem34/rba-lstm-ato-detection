@@ -14,6 +14,7 @@ from utils.artifacts import (
     has_model_artifacts,
     has_processed_artifacts,
 )
+from utils.glossary import TERMS
 
 
 def init_shared_state() -> None:
@@ -38,12 +39,13 @@ def card_header(
     title: str,
     caption: str | None = None,
     badge: str | None = None,
+    help: str | None = None,
 ):
     """Render a consistent dashboard card header and return a right-aligned control slot."""
     with st.container(horizontal=True, vertical_alignment="center"):
         with st.container(gap=None):
             badge_md = f" {badge}" if badge else ""
-            st.markdown(f"**{title}**{badge_md}")
+            st.markdown(f"**{title}**{badge_md}", help=help)
             if caption:
                 st.caption(caption)
         return st.container(
@@ -87,8 +89,8 @@ def render_workspace_sidebar() -> None:
 
         st.divider()
         st.caption(
-            "Veri sızıntısı önleme: `Is Account Takeover` yalnızca değerlendirmede kullanılır; "
-            "`Is Attack IP` modele dahil edilmez."
+            "Veri sızıntısı önleme aktif",
+            help=TERMS["data_leakage"],
         )
 
 
@@ -127,6 +129,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             status_str,
             status_delta,
             delta_color="normal" if metrics["detected"] else "inverse",
+            help=TERMS["ato_status"],
             border=True,
             height="stretch",
         )
@@ -135,6 +138,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             rank_str,
             f"Eşik: {metrics['threshold']:.4f}",
             delta_color="off",
+            help=TERMS["ato_rank"],
             border=True,
             height="stretch",
         )
@@ -143,6 +147,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             pr_auc_str,
             "Dengesiz sınıf metriği",
             delta_color="off",
+            help=TERMS["pr_auc"],
             border=True,
             height="stretch",
         )
@@ -151,6 +156,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             roc_auc_str,
             "Sıralama ayrımı",
             delta_color="off",
+            help=TERMS["roc_auc"],
             border=True,
             height="stretch",
         )
@@ -159,6 +165,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             far_str,
             f"{metrics['false_alarms']} / {metrics['normal_count']} normal pencere",
             delta_color="off",
+            help=TERMS["far"],
             border=True,
             height="stretch",
         )
