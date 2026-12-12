@@ -34,14 +34,27 @@ def discover_parquet_files(data_dir: str = DEFAULT_DATA_DIR) -> list[str]:
     return sorted(str(p) for p in base.glob("*.parquet"))
 
 
-def has_processed_artifacts(processed_dir: str = DEFAULT_PROCESSED_DIR) -> bool:
+def artifact_dirs_for_parquet(parquet_path: str | None) -> tuple[str | None, str | None]:
+    """Return isolated (processed_dir, model_dir) paths scoped to a specific Parquet file."""
+    if not parquet_path:
+        return None, None
+    stem = Path(parquet_path).stem
+    base = os.path.join("artifacts", stem)
+    return os.path.join(base, "processed"), os.path.join(base, "model")
+
+
+def has_processed_artifacts(processed_dir: str | None = DEFAULT_PROCESSED_DIR) -> bool:
     """Check whether required preprocessed tensor and metadata files exist."""
+    if not processed_dir:
+        return False
     required = ("meta.json", "train.pt", "val.pt", "test.pt")
     return all(os.path.isfile(os.path.join(processed_dir, name)) for name in required)
 
 
-def has_model_artifacts(model_dir: str = DEFAULT_MODEL_DIR) -> bool:
+def has_model_artifacts(model_dir: str | None = DEFAULT_MODEL_DIR) -> bool:
     """Check whether trained model weights, config, and validation errors exist."""
+    if not model_dir:
+        return False
     required = ("best_model.pt", "model_config.json", "val_errors.npy")
     return all(os.path.isfile(os.path.join(model_dir, name)) for name in required)
 

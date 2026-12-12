@@ -20,7 +20,7 @@ from utils.artifacts import (
 )
 from utils.charts import render_split_breakdown
 from utils.glossary import TERMS
-from utils.ui import card_header
+from utils.ui import card_header, render_parquet_selector
 
 st.caption(
     "RBA veri setinden tekil kullanıcı çıkarın, kronolojik oturum geçmişini ve "
@@ -232,10 +232,16 @@ with st.container(border=True):
             icon=":material/check_circle:",
         )
 
-selected_parquet = st.session_state.selected_parquet
+with st.container(border=True):
+    card_header(
+        "Mevcut kullanıcı verisini incele (`data/`)",
+        "Çıkarılmış veya sentetik olarak üretilmiş bir `.parquet` dosyasını seçip oturumlarını inceleyin.",
+    )
+    selected_parquet = render_parquet_selector(key="explorer_parquet_select")
+
 if not selected_parquet or not os.path.isfile(selected_parquet):
     st.info(
-        "İncelemek için sol menüden mevcut bir kullanıcı seçin, yukarıdan bir kullanıcı çıkarın "
+        "İncelemek için yukarıdan mevcut bir `.parquet` dosyası seçin, RBA CSV'den bir kullanıcı çıkarın "
         "(boş bırakarak öneri alabilir veya `rastgele` yazabilirsiniz) ya da **Sentetik veri üret** sekmesini kullanın.",
         title="Henüz seçili kullanıcı verisi yok",
         icon=":material/info:",

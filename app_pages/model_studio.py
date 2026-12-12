@@ -8,6 +8,7 @@ import streamlit as st
 from src.preprocess import run_preprocessing
 from src.train import available_devices, train_model
 from utils.artifacts import (
+    artifact_dirs_for_parquet,
     build_test_window_table,
     clear_artifact_caches,
     compute_sigma_sweep,
@@ -25,7 +26,7 @@ from utils.charts import (
     render_sigma_sensitivity,
 )
 from utils.glossary import TERMS
-from utils.ui import card_header, render_kpi_metrics
+from utils.ui import card_header, render_kpi_metrics, render_parquet_selector
 
 st.caption(
     "`data/` klasöründen bir kullanıcı Parquet dosyası seçin, sızıntısız ön işleme ve "
@@ -48,23 +49,21 @@ with st.container(border=True):
             title="Parquet dosyası bulunamadı",
             icon=":material/info:",
         )
-    else:
-        labels = {p: os.path.basename(p) for p in parquets}
-        current = st.session_state.selected_parquet
-        idx = parquets.index(current) if current in parquets else None
-        chosen = st.selectbox(
-            "Kullanıcı Parquet dosyası",
-            options=parquets,
-            index=idx,
-            placeholder="data/ klasöründen bir Parquet dosyası seçin...",
-            format_func=lambda p: labels[p],
-            key="studio_parquet_select",
-        )
-        if chosen != st.session_state.selected_parquet:
-            st.session_state.selected_parquet = chosen
-            st.rerun()
+        st.stop()
 
-selected_parquet = st.session_state.selected_parquet
+    selected_parquet = render_parquet_selector(key="studio_parquet_select")
+
+if not selected_parquet or not os.path.isfile(selected_parquet):
+    st.info(
+        "Ön işleme, model eğitimi ve anomali analizini başlatmak için yukarıdan `data/` "
+        "klasöründeki bir `.parquet` dosyasını seçin.",
+        title="Kullanıcı Parquet dosyası seçilmedi",
+        icon=":material/info:",
+    )
+    st.stop()
+
+processed_dir, model_dir = artifact_dirs_for_parquet(selected_parquet)
+assert processed_dir is not None and model_dir is not None
 
 # --- 2. Preprocessing & Training ---
 prep_col, train_col = st.columns(2)
@@ -76,96 +75,89 @@ with prep_col:
             "StandardScaler ve kategorik sözlük yalnızca Train setinde fit edilir.",
             help=TERMS["data_leakage"],
         )
-        if not selected_parquet or not os.path.isfile(selected_parquet):
-            st.info(
-                "Ön işleme çalıştırmak için yukarıdan bir `.parquet` dosyası seçin.",
-                title="Kullanıcı seçimi bekleniyor",
-                icon=":material/info:",
-            )
-        else:
-            st.caption(f"Seçili girdi: `{selected_parquet}`")
-            with st.form("preprocess_form"):
-                c1, c2 = st.columns(2)
-                with c1:
-                    seq_len = st.number_input(
-                        "Pencere uzunluğu (seq_len)",
-                        min_value=3,
-                        max_value=50,
-                        value=10,
-                        help=TERMS["seq_len"],
-                    )
-                    train_ratio = st.slider(
-                        "Train oranı",
-                        min_value=0.5,
-                        max_value=0.9,
-                        value=0.8,
-                        step=0.05,
-                        help=TERMS["train_ratio"],
-                    )
-                    fail_window = st.number_input(
-                        "Başarısız giriş penceresi",
-                        min_value=2,
-                        max_value=20,
-                        value=5,
-                        help=TERMS["fail_window"],
-                    )
-                with c2:
-                    test_buffer = st.number_input(
-                        "Test tamponu (test_buffer)",
-                        min_value=10,
-                        max_value=200,
-                        value=30,
-                        help=TERMS["test_buffer"],
-                    )
-                    fast_switch_sec = st.number_input(
-                        "Hızlı ülke değişimi (sn)",
-                        min_value=300,
-                        max_value=86400,
-                        value=7200,
-                        step=300,
-                        help=TERMS["fast_switch_sec"],
-                    )
-
-                run_prep = st.form_submit_button(
-                    "Ön işlemeyi çalıştır",
-                    type="primary",
-                    icon=":material/tune:",
-                    width="stretch",
+        st.caption(f"Seçili girdi: `{selected_parquet}`")
+        with st.form("preprocess_form"):
+            c1, c2 = st.columns(2)
+            with c1:
+                seq_len = st.number_input(
+                    "Pencere uzunluğu (seq_len)",
+                    min_value=3,
+                    max_value=50,
+                    value=10,
+                    help=TERMS["seq_len"],
+                )
+                train_ratio = st.slider(
+                    "Train oranı",
+                    min_value=0.5,
+                    max_value=0.9,
+                    value=0.8,
+                    step=0.05,
+                    help=TERMS["train_ratio"],
+                )
+                fail_window = st.number_input(
+                    "Başarısız giriş penceresi",
+                    min_value=2,
+                    max_value=20,
+                    value=5,
+                    help=TERMS["fail_window"],
+                )
+            with c2:
+                test_buffer = st.number_input(
+                    "Test tamponu (test_buffer)",
+                    min_value=10,
+                    max_value=200,
+                    value=30,
+                    help=TERMS["test_buffer"],
+                )
+                fast_switch_sec = st.number_input(
+                    "Hızlı ülke değişimi (sn)",
+                    min_value=300,
+                    max_value=86400,
+                    value=7200,
+                    step=300,
+                    help=TERMS["fast_switch_sec"],
                 )
 
-            if run_prep:
-                if test_buffer < seq_len:
-                    st.error(
-                        f"`test_buffer` ({test_buffer}) en az `seq_len` ({seq_len}) kadar olmalıdır.",
-                        title="Geçersiz tampon boyutu",
-                    )
-                else:
-                    try:
-                        with st.spinner("Özellik mühendisliği ve 3B tensörler oluşturuluyor..."):
-                            meta = run_preprocessing(
-                                input_parquet=selected_parquet,
-                                output_dir=st.session_state.processed_dir,
-                                seq_len=int(seq_len),
-                                train_ratio=float(train_ratio),
-                                test_buffer=int(test_buffer),
-                                fail_window=int(fail_window),
-                                fast_switch_sec=int(fast_switch_sec),
-                            )
-                        clear_artifact_caches()
-                        wc = meta["window_counts"]
-                        st.success(
-                            f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.",
-                            title="Ön işleme tamamlandı",
-                            icon=":material/check_circle:",
-                        )
-                    except Exception as exc:
-                        st.error(f"Ön işleme başarısız oldu: {exc}", title="Ön işleme hatası")
+            run_prep = st.form_submit_button(
+                "Ön işlemeyi çalıştır",
+                type="primary",
+                icon=":material/tune:",
+                width="stretch",
+            )
 
-        if has_processed_artifacts(st.session_state.processed_dir):
-            meta = load_processed_meta(st.session_state.processed_dir)
+        if run_prep:
+            if test_buffer < seq_len:
+                st.error(
+                    f"`test_buffer` ({test_buffer}) en az `seq_len` ({seq_len}) kadar olmalıdır.",
+                    title="Geçersiz tampon boyutu",
+                )
+            else:
+                try:
+                    with st.spinner("Özellik mühendisliği ve 3B tensörler oluşturuluyor..."):
+                        meta = run_preprocessing(
+                            input_parquet=selected_parquet,
+                            output_dir=processed_dir,
+                            seq_len=int(seq_len),
+                            train_ratio=float(train_ratio),
+                            test_buffer=int(test_buffer),
+                            fail_window=int(fail_window),
+                            fast_switch_sec=int(fast_switch_sec),
+                        )
+                    clear_artifact_caches()
+                    wc = meta["window_counts"]
+                    st.success(
+                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.",
+                        title="Ön işleme tamamlandı",
+                        icon=":material/check_circle:",
+                    )
+                except Exception as exc:
+                    st.error(f"Ön işleme başarısız oldu: {exc}", title="Ön işleme hatası")
+
+        if has_processed_artifacts(processed_dir):
+            meta = load_processed_meta(processed_dir)
             wc = meta.get("window_counts", {})
             src_name = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
-            st.markdown("**Mevcut işlenmiş tensörler**")
+            st.markdown("**Bu kullanıcı için işlenmiş tensörler**")
             st.table(
                 pd.DataFrame(
                     [
@@ -176,7 +168,7 @@ with prep_col:
                     ],
                     columns=["Özellik", "Değer"],
                 ),
-                alt="Mevcut işlenmiş tensörlerin boyut ve öznitelik özeti",
+                alt="Seçili kullanıcıya ait işlenmiş tensörlerin boyut ve öznitelik özeti",
             )
 
 with train_col:
@@ -186,9 +178,9 @@ with train_col:
             "Yalnızca normal oturum pencereleri üzerinde Early Stopping ile eğitilir.",
             help=TERMS["reconstruction_mse"],
         )
-        if not has_processed_artifacts(st.session_state.processed_dir):
+        if not has_processed_artifacts(processed_dir):
             st.info(
-                "Eğitim başlatmak için önce sol panelden ön işleme adımını tamamlayın.",
+                "Eğitim başlatmak için önce sol panelden **Ön işlemeyi çalıştır** adımını tamamlayın.",
                 title="İşlenmiş tensörler bekleniyor",
                 icon=":material/info:",
             )
@@ -238,8 +230,8 @@ with train_col:
 
                 try:
                     config = train_model(
-                        data_dir=st.session_state.processed_dir,
-                        output_dir=st.session_state.model_dir,
+                        data_dir=processed_dir,
+                        output_dir=model_dir,
                         hidden_dim=int(hidden_dim),
                         num_layers=int(num_layers),
                         dropout=float(dropout),
@@ -274,20 +266,17 @@ with train_col:
 # --- 3. Evaluation, Overview & Anomaly Inspection ---
 st.divider()
 
-if not (has_processed_artifacts(st.session_state.processed_dir) and has_model_artifacts(st.session_state.model_dir)):
+if not (has_processed_artifacts(processed_dir) and has_model_artifacts(model_dir)):
     st.info(
-        "Sonuçları ve anomali analizini görmek için yukarıdan bir `.parquet` dosyası seçip "
-        "**Ön işlemeyi çalıştır** ve **Modeli eğit** adımlarını tamamlayın.",
-        title="Değerlendirme sonuçları henüz hazır değil",
+        f"`{os.path.basename(selected_parquet)}` için henüz eğitilmiş model yok. "
+        "Sonuçları ve anomali grafiklerini görmek için yukarıdan **Ön işlemeyi çalıştır** ve **Modeli eğit** adımlarını tamamlayın.",
+        title="Bu kullanıcı için model henüz eğitilmedi",
         icon=":material/info:",
     )
     st.stop()
 
-eval_bundle = load_evaluation_bundle(
-    st.session_state.processed_dir,
-    st.session_state.model_dir,
-)
-model_cfg = load_model_config(st.session_state.model_dir)
+eval_bundle = load_evaluation_bundle(processed_dir, model_dir)
+model_cfg = load_model_config(model_dir)
 meta = eval_bundle["meta"]
 evaluated_source = os.path.basename(meta.get("input_parquet", "Bilinmiyor"))
 

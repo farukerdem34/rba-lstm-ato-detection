@@ -8,8 +8,7 @@ import streamlit as st
 
 from utils.artifacts import (
     DEFAULT_DATA_DIR,
-    DEFAULT_MODEL_DIR,
-    DEFAULT_PROCESSED_DIR,
+    artifact_dirs_for_parquet,
     discover_parquet_files,
     has_model_artifacts,
     has_processed_artifacts,
@@ -18,11 +17,9 @@ from utils.glossary import TERMS
 
 
 def init_shared_state() -> None:
-    """Initialize global session state keys once per session."""
+    """Initialize global session state keys once per session (never auto-selects a user)."""
     defaults = {
         "data_dir": DEFAULT_DATA_DIR,
-        "processed_dir": DEFAULT_PROCESSED_DIR,
-        "model_dir": DEFAULT_MODEL_DIR,
         "selected_parquet": None,
         "sigma": 3.0,
     }
@@ -55,37 +52,59 @@ def card_header(
         )
 
 
+def render_parquet_selector(
+    key: str,
+    label: str = "Kullanıcı Parquet dosyası",
+) -> str | None:
+    """Render a single-source-of-truth Parquet selector bound to session_state.selected_parquet."""
+    parquets = discover_parquet_files(st.session_state.data_dir)
+    if not parquets:
+        st.session_state.selected_parquet = None
+        return None
+
+    labels = {p: os.path.basename(p) for p in parquets}
+    current = st.session_state.selected_parquet
+    idx = parquets.index(current) if current in parquets else None
+
+    chosen = st.selectbox(
+        label,
+        options=parquets,
+        index=idx,
+        placeholder="data/ klasöründen bir Parquet dosyası seçin...",
+        format_func=lambda p: labels[p],
+        key=key,
+    )
+    st.session_state.selected_parquet = chosen
+    return chosen
+
+
 def render_workspace_sidebar() -> None:
-    """Render shared workspace controls and artifact readiness status in the sidebar."""
+    """Render read-only workspace status scoped to the currently selected Parquet file."""
     with st.sidebar:
         st.subheader("Çalışma alanı", anchor=False)
 
+        selected = st.session_state.selected_parquet
         parquets = discover_parquet_files(st.session_state.data_dir)
-        if parquets:
-            labels = {p: os.path.basename(p) for p in parquets}
-            current = st.session_state.selected_parquet
-            idx = parquets.index(current) if current in parquets else None
-            chosen = st.selectbox(
-                "Aktif kullanıcı verisi",
-                options=parquets,
-                index=idx,
-                placeholder="Bir kullanıcı verisi seçin...",
-                format_func=lambda p: labels[p],
-                key="sidebar_parquet_select",
-            )
-            st.session_state.selected_parquet = chosen
+
+        if selected and os.path.isfile(selected):
+            st.markdown(f"**Aktif veri:** `{os.path.basename(selected)}`")
         else:
-            st.caption("Henüz çıkarılmış kullanıcı Parquet dosyası yok.")
+            st.caption(
+                f"Aktif veri seçilmedi (`data/` içinde {len(parquets)} dosya mevcut)."
+                if parquets
+                else "Henüz `data/` içinde `.parquet` dosyası yok."
+            )
 
         st.divider()
-        st.markdown("**Boru hattı durumu**")
+        st.markdown("**Seçili kullanıcı boru hattı**")
 
-        data_ok = bool(parquets)
-        proc_ok = has_processed_artifacts(st.session_state.processed_dir)
-        model_ok = has_model_artifacts(st.session_state.model_dir)
+        processed_dir, model_dir = artifact_dirs_for_parquet(selected)
+        data_ok = bool(selected and os.path.isfile(selected))
+        proc_ok = has_processed_artifacts(processed_dir)
+        model_ok = has_model_artifacts(model_dir)
 
-        _status_row("1. Kullanıcı verisi", data_ok, f"{len(parquets)} dosya" if data_ok else "Eksik")
-        _status_row("2. Ön işleme tensörleri", proc_ok, "Hazır" if proc_ok else "Eksik")
+        _status_row("1. Parquet seçimi", data_ok, "Seçildi" if data_ok else "Bekliyor")
+        _status_row("2. Ön işleme", proc_ok, "Hazır" if proc_ok else "Eksik")
         _status_row("3. LSTM modeli", model_ok, "Hazır" if model_ok else "Eksik")
 
         st.divider()
@@ -170,24 +189,3 @@ def render_kpi_metrics(metrics: dict) -> None:
             border=True,
             height="stretch",
         )
-
-
-def require_artifacts(*, need_processed: bool = False, need_model: bool = False) -> bool:
-    """Display an actionable empty-state notice if required artifacts are missing."""
-    missing: list[str] = []
-    if need_processed and not has_processed_artifacts(st.session_state.processed_dir):
-        missing.append("ön işleme tensörleri (`artifacts/processed/`)")
-    if need_model and not has_model_artifacts(st.session_state.model_dir):
-        missing.append("eğitilmiş LSTM modeli (`artifacts/model/`)")
-
-    if not missing:
-        return True
-
-    st.info(
-        "Bu görünüm için "
-        + " ve ".join(missing)
-        + " gerekiyor. **Veri keşfi** sayfasından bir kullanıcı çıkarın, ardından **Eğitim laboratuvarı** sayfasında ön işleme ve model eğitimini çalıştırın.",
-        title="Model çıktıları henüz hazır değil",
-        icon=":material/info:",
-    )
-    return False
