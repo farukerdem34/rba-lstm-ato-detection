@@ -7,13 +7,13 @@ import streamlit as st
 
 from src.extract_user import (
     extract_user_sessions,
-    list_candidate_users,
     resolve_csv_path,
 )
 from src.preprocess import compute_split_indices
 from utils.artifacts import (
     clear_artifact_caches,
     detect_local_csv,
+    load_candidate_users,
     load_engineered_features,
     load_user_parquet,
 )
@@ -39,7 +39,11 @@ with st.container(border=True):
             user_id_str = st.text_input(
                 "Hedef User ID",
                 value="7470558100220665624",
-                help="Çıkarılacak kullanıcının RBA veri setindeki sayısal kimliği.",
+                placeholder="Boş bırakın (öneri) veya 'random' / 'rastgele'",
+                help=(
+                    "Sayısal bir User ID girin. Boş bırakırsanız en aktif ATO içeren 10 kullanıcı önerilir. "
+                    "'random' veya 'rastgele' yazarsanız uygun kullanıcılar arasından rastgele biri çıkarılır."
+                ),
             )
         with col2:
             csv_override = st.text_input(
@@ -56,35 +60,75 @@ with st.container(border=True):
             )
 
     if extract_submitted:
+        raw_input = user_id_str.strip()
         try:
-            target_uid = int(user_id_str.strip())
-            with st.spinner("RBA CSV taranıyor ve kullanıcı oturumları kaydediliyor..."):
-                csv_path = resolve_csv_path(csv_override.strip() or None)
-                user_df, out_path = extract_user_sessions(
-                    csv_path,
-                    target_uid,
-                    output_dir=st.session_state.data_dir,
+            csv_path = resolve_csv_path(csv_override.strip() or None)
+            if not raw_input:
+                suggested_df = load_candidate_users(csv_path, min_logins=100, top_k=10)
+                st.session_state.candidate_users_df = suggested_df
+                st.info(
+                    "Hedef User ID boş bırakıldığı için en az 100 oturuma ve ATO olayına sahip "
+                    "en aktif 10 kullanıcı aşağıda önerildi. Bir User ID seçip çıkarabilirsiniz.",
+                    title="Önerilen kullanıcı ID'leri",
+                    icon=":material/person_search:",
                 )
-            clear_artifact_caches()
-            st.session_state.selected_parquet = out_path
-            st.success(
-                f"Kullanıcı `{target_uid}` için **{user_df.height:,}** oturum `{out_path}` konumuna kaydedildi.",
-                title="Çıkarım tamamlandı",
-                icon=":material/check_circle:",
-            )
-            st.rerun()
+            else:
+                if raw_input.lower() in {"random", "rastgele"}:
+                    candidates_df = load_candidate_users(csv_path, min_logins=100, top_k=None)
+                    if candidates_df.empty:
+                        raise ValueError("En az 100 oturuma ve ATO olayına sahip uygun kullanıcı bulunamadı.")
+                    target_uid = int(candidates_df["User ID"].sample(n=1).iloc[0])
+                    mode_note = " (rastgele seçildi)"
+                else:
+                    try:
+                        target_uid = int(raw_input)
+                    except ValueError as parse_err:
+                        raise ValueError(
+                            f"Geçersiz User ID: '{raw_input}'. Sayısal bir User ID girin, "
+                            "öneri için boş bırakın veya 'random' / 'rastgele' yazın."
+                        ) from parse_err
+                    mode_note = ""
+
+                with st.spinner(f"Kullanıcı {target_uid} oturumları çıkarılıyor..."):
+                    user_df, out_path = extract_user_sessions(
+                        csv_path,
+                        target_uid,
+                        output_dir=st.session_state.data_dir,
+                    )
+                clear_artifact_caches()
+                st.session_state.selected_parquet = out_path
+                st.session_state.last_extract_notice = (
+                    f"Kullanıcı `{target_uid}`{mode_note} için **{user_df.height:,}** oturum "
+                    f"`{out_path}` konumuna kaydedildi."
+                )
+                st.rerun()
         except Exception as exc:
             st.error(f"Kullanıcı çıkarımı başarısız oldu: {exc}", title="Çıkarım hatası")
 
+    if st.session_state.get("last_extract_notice"):
+        st.success(
+            st.session_state.pop("last_extract_notice"),
+            title="Çıkarım tamamlandı",
+            icon=":material/check_circle:",
+        )
+
+    if "candidate_users_df" in st.session_state:
+        st.markdown("**Önerilen aday kullanıcılar**", help=TERMS["ato"])
+        st.dataframe(
+            st.session_state.candidate_users_df,
+            hide_index=True,
+            alt="ATO içeren en aktif aday kullanıcı listesi",
+        )
+
     scan_exp = st.expander(
-        "Aday kullanıcıları tara (ATO içeren en aktif kullanıcılar)",
+        "Özel filtreyle aday kullanıcıları tara",
         icon=":material/person_search:",
         on_change="rerun",
     )
     if scan_exp.open:
         with scan_exp:
             st.caption(
-                "Uyarı: Ham RBA CSV (~9 GB) taraması disk hızına bağlı olarak 10–30 saniye sürebilir."
+                "Uyarı: Ham RBA CSV (~9 GB) taraması ilk çalıştırmada disk hızına bağlı olarak 10–30 saniye sürebilir."
             )
             c1, c2, c3 = st.columns([1, 1, 1], vertical_alignment="bottom")
             with c1:
@@ -96,20 +140,13 @@ with st.container(border=True):
 
             if scan_clicked:
                 try:
-                    with st.spinner("Aday kullanıcılar taranıyor..."):
-                        csv_path = resolve_csv_path(csv_override.strip() or None)
-                        st.session_state.candidate_users_df = list_candidate_users(
-                            csv_path, min_logins=int(min_logins), top_k=int(top_k)
-                        ).to_pandas()
+                    csv_path = resolve_csv_path(csv_override.strip() or None)
+                    st.session_state.candidate_users_df = load_candidate_users(
+                        csv_path, min_logins=int(min_logins), top_k=int(top_k)
+                    )
+                    st.rerun()
                 except Exception as exc:
                     st.error(f"Tarama başarısız oldu: {exc}", title="Tarama hatası")
-
-            if "candidate_users_df" in st.session_state:
-                st.dataframe(
-                    st.session_state.candidate_users_df,
-                    hide_index=True,
-                    alt="ATO içeren en aktif aday kullanıcı listesi",
-                )
 
 selected_parquet = st.session_state.selected_parquet
 if not selected_parquet or not os.path.isfile(selected_parquet):

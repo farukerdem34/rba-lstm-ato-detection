@@ -33,10 +33,10 @@ def resolve_csv_path(
 def list_candidate_users(
     csv_path: str,
     min_logins: int = 100,
-    top_k: int = 10,
+    top_k: int | None = 10,
 ) -> pl.DataFrame:
     lf = pl.scan_csv(csv_path, infer_schema_length=10000)
-    return (
+    query = (
         lf.group_by("User ID")
         .agg([
             pl.len().alias("total_logins"),
@@ -46,9 +46,10 @@ def list_candidate_users(
         ])
         .filter((pl.col("total_logins") >= min_logins) & (pl.col("ato_count") > 0))
         .sort("total_logins", descending=True)
-        .limit(top_k)
-        .collect()
     )
+    if top_k is not None:
+        query = query.limit(top_k)
+    return query.collect()
 
 
 def extract_user_sessions(

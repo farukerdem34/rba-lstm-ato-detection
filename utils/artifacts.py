@@ -12,6 +12,7 @@ import polars as pl
 import streamlit as st
 
 from src.evaluate import compute_test_errors, evaluate_predictions
+from src.extract_user import list_candidate_users
 from src.preprocess import build_features, compute_split_indices
 
 DEFAULT_DATA_DIR = "data"
@@ -43,6 +44,16 @@ def has_model_artifacts(model_dir: str = DEFAULT_MODEL_DIR) -> bool:
     """Check whether trained model weights, config, and validation errors exist."""
     required = ("best_model.pt", "model_config.json", "val_errors.npy")
     return all(os.path.isfile(os.path.join(model_dir, name)) for name in required)
+
+
+@st.cache_data(show_spinner="Aday kullanıcılar taranıyor...")
+def load_candidate_users(
+    csv_path: str,
+    min_logins: int = 100,
+    top_k: int | None = 10,
+) -> pd.DataFrame:
+    """Scan RBA CSV for ATO-containing candidate users and cache the result."""
+    return list_candidate_users(csv_path, min_logins=min_logins, top_k=top_k).to_pandas()
 
 
 @st.cache_data(show_spinner="Kullanıcı oturumları yükleniyor...")
@@ -193,5 +204,12 @@ def compute_sigma_sweep(
 
 
 def clear_artifact_caches() -> None:
-    """Clear Streamlit data caches after generating new artifacts."""
-    st.cache_data.clear()
+    """Clear artifact caches after generating new parquets, tensors, or models."""
+    for fn in (
+        load_user_parquet,
+        load_engineered_features,
+        load_processed_meta,
+        load_model_config,
+        load_evaluation_bundle,
+    ):
+        fn.clear()
