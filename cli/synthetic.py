@@ -11,7 +11,12 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.synthetic import SCENARIO_CHOICES, generate_synthetic_user
+from core.synthetic import (
+    SCENARIO_CHOICES,
+    SYNTHESIZER_CHOICES,
+    generate_synthetic_user,
+    load_sdv_report,
+)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -24,6 +29,30 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default="impossible_travel",
         choices=SCENARIO_CHOICES,
         help="ATO saldırı senaryosu",
+    )
+    parser.add_argument(
+        "--synthesizer",
+        type=str,
+        default="gaussian_copula",
+        choices=SYNTHESIZER_CHOICES,
+        help="SDV üretici modeli (varsayılan: gaussian_copula)",
+    )
+    parser.add_argument(
+        "--reference-parquet",
+        type=str,
+        default=None,
+        help="Normal davranış dağılımını öğrenmek için gerçek kullanıcı Parquet dosyası (isteğe bağlı)",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=50,
+        help="CTGAN / TVAE / PAR üreticileri için eğitim epoch sayısı",
+    )
+    parser.add_argument(
+        "--no-evaluate",
+        action="store_true",
+        help="SDV QualityReport ve DiagnosticReport değerlendirmesini atla",
     )
     parser.add_argument("--noise-level", type=float, default=0.05, help="Normal davranış içi hafif değişkenlik oranı (0.0 - 0.25)")
     parser.add_argument("--seed", type=int, default=42, help="Rastgelelik tohumu")
@@ -39,10 +68,23 @@ def run(args: argparse.Namespace) -> None:
         noise_level=args.noise_level,
         seed=args.seed,
         output_dir=args.output_dir,
+        synthesizer=args.synthesizer,
+        reference_parquet=args.reference_parquet,
+        epochs=args.epochs,
+        evaluate=not args.no_evaluate,
     )
     print(
-        f"Sentetik kullanıcı verisi üretildi ({df.height} satır, senaryo={args.scenario}) -> {output_path}"
+        f"Sentetik kullanıcı verisi üretildi ({df.height} satır, model={args.synthesizer}, "
+        f"senaryo={args.scenario}) -> {output_path}"
     )
+    report = load_sdv_report(output_path)
+    if report and "overall_quality_pct" in report:
+        print(
+            f"SDV Kalite Raporu        : Genel=%{report['overall_quality_pct']:.1f} | "
+            f"Sütun Şekilleri=%{report['column_shapes_pct']:.1f} | "
+            f"Çift Trendleri=%{report['column_pair_trends_pct']:.1f} | "
+            f"Tanısal Geçerlilik=%{report['diagnostic_pct']:.1f}"
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
