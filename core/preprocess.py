@@ -195,10 +195,17 @@ def create_windows(
     X_cat: np.ndarray,
     y: np.ndarray,
     seq_len: int,
+    *,
+    allow_pad: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n = len(X_num)
     if n < seq_len:
-        raise ValueError(f"Veri uzunluğu ({n}) pencere boyutundan ({seq_len}) küçük.")
+        if not allow_pad or n == 0:
+            raise ValueError(f"Veri uzunluğu ({n}) pencere boyutundan ({seq_len}) küçük.")
+        pad = seq_len - n
+        X_num = np.concatenate([np.repeat(X_num[:1], pad, axis=0), X_num], axis=0)
+        X_cat = np.concatenate([np.repeat(X_cat[:1], pad, axis=0), X_cat], axis=0)
+        y = np.concatenate([np.repeat(y[:1], pad, axis=0), y], axis=0)
     X_num_win = (
         np.lib.stride_tricks.sliding_window_view(X_num, seq_len, axis=0)
         .swapaxes(1, 2)
@@ -218,8 +225,13 @@ def compute_split_indices(
     seq_len: int = 10,
     train_ratio: float = 0.8,
     test_buffer: int = 30,
-) -> dict[str, int | None]:
+    *,
+    strict: bool = False,
+) -> dict[str, int | bool | None]:
     total_rows = len(df)
+    if total_rows == 0:
+        raise ValueError("Veri seti boş; en az 1 oturum gerekir.")
+
     ato_rows = df.with_row_index().filter(pl.col("Is Account Takeover") == 1)["index"].to_list()
     ato_idx = int(ato_rows[0]) if ato_rows else None
 
@@ -227,29 +239,60 @@ def compute_split_indices(
     effective_buffer = max(test_buffer, seq_len)
     anchor_idx = ato_idx if ato_idx is not None else total_rows
     val_end_idx = anchor_idx - effective_buffer
-    if val_end_idx < seq_len * 2:
-        if ato_idx is not None:
+    train_end_idx = int(val_end_idx * train_ratio) if val_end_idx > 0 else 0
+
+    if (
+        val_end_idx >= seq_len * 2
+        and train_end_idx >= seq_len
+        and (val_end_idx - train_end_idx) >= seq_len
+    ):
+        return {
+            "ato_idx": ato_idx,
+            "train_end_idx": train_end_idx,
+            "val_end_idx": val_end_idx,
+            "total_rows": total_rows,
+            "adapted": False,
+        }
+
+    if strict:
+        if val_end_idx < seq_len * 2:
+            if ato_idx is not None:
+                raise ValueError(
+                    f"ATO öncesi normal oturum sayısı ({ato_idx}) yetersiz: "
+                    f"en az {effective_buffer + seq_len * 2} normal oturum gerekir "
+                    f"(test_buffer={effective_buffer}, seq_len={seq_len})."
+                )
             raise ValueError(
-                f"ATO öncesi normal oturum sayısı ({ato_idx}) yetersiz: "
-                f"en az {effective_buffer + seq_len * 2} normal oturum gerekir "
+                f"Toplam oturum sayısı ({total_rows}) yetersiz: "
+                f"en az {effective_buffer + seq_len * 2} oturum gerekir "
                 f"(test_buffer={effective_buffer}, seq_len={seq_len})."
             )
-        raise ValueError(
-            f"Toplam oturum sayısı ({total_rows}) yetersiz: "
-            f"en az {effective_buffer + seq_len * 2} oturum gerekir "
-            f"(test_buffer={effective_buffer}, seq_len={seq_len})."
-        )
-    train_end_idx = int(val_end_idx * train_ratio)
-    if train_end_idx < seq_len or (val_end_idx - train_end_idx) < seq_len:
         raise ValueError(
             f"Train ({train_end_idx}) veya Validation ({val_end_idx - train_end_idx}) "
             f"bölümü seq_len ({seq_len}) değerinden küçük."
         )
+
+    # Adaptive chronological fallback for short-history users (including 1-2 logins)
+    if anchor_idx >= 3:
+        eff_buf = min(effective_buffer, max(1, anchor_idx // 4))
+        val_end_idx = anchor_idx - eff_buf
+        train_end_idx = max(1, min(val_end_idx - 1, int(round(val_end_idx * train_ratio))))
+    elif anchor_idx == 2:
+        if ato_idx is not None:
+            train_end_idx, val_end_idx = 1, 2
+        else:
+            train_end_idx, val_end_idx = 1, 1
+    elif anchor_idx == 1:
+        train_end_idx, val_end_idx = 1, 1
+    else:
+        train_end_idx, val_end_idx = 0, 0
+
     return {
         "ato_idx": ato_idx,
         "train_end_idx": train_end_idx,
         "val_end_idx": val_end_idx,
         "total_rows": total_rows,
+        "adapted": True,
     }
 
 
@@ -271,12 +314,23 @@ def run_preprocessing(
     df = build_features(df, fail_window, fast_switch_sec)
 
     splits = compute_split_indices(df, seq_len=seq_len, train_ratio=train_ratio, test_buffer=test_buffer)
-    train_end_idx = splits["train_end_idx"]
-    val_end_idx = splits["val_end_idx"]
+    train_end_idx = int(splits["train_end_idx"])
+    val_end_idx = int(splits["val_end_idx"])
+    adapted = bool(splits.get("adapted", False))
 
     train_df = df.slice(0, train_end_idx)
-    val_df = df.slice(train_end_idx, val_end_idx - train_end_idx)
+    val_df = df.slice(train_end_idx, max(0, val_end_idx - train_end_idx))
     test_df = df.slice(val_end_idx, len(df) - val_end_idx)
+
+    if adapted:
+        normal_df = df.filter(pl.col("Is Account Takeover") == 0)
+        fallback_normal = normal_df.slice(0, 1) if normal_df.height > 0 else df.slice(0, 1)
+        if train_df.is_empty():
+            train_df = fallback_normal
+        if val_df.is_empty():
+            val_df = train_df
+        if test_df.is_empty():
+            test_df = df.slice(len(df) - 1, 1)
 
     num_cols = [
         "is_private_ip", "Login Successful", "hour_sin", "hour_cos",
@@ -299,18 +353,22 @@ def run_preprocessing(
         for i, val in enumerate(train_df[col].unique().to_list(), start=1):
             vocab[col][str(val)] = i
 
-    def transform_split(split_df: pl.DataFrame) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def transform_split(
+        split_df: pl.DataFrame,
+        *,
+        allow_pad: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         X_num = scaler.transform(split_df[num_cols].to_numpy())
         X_cat = np.zeros((len(split_df), len(cat_cols)), dtype=np.int64)
         for i, col in enumerate(cat_cols):
             vals = split_df[col].cast(pl.String).to_list()
             X_cat[:, i] = [vocab[col].get(v, 0) for v in vals]
         y = split_df["Is Account Takeover"].to_numpy()
-        return create_windows(X_num, X_cat, y, seq_len)
+        return create_windows(X_num, X_cat, y, seq_len, allow_pad=allow_pad)
 
-    train_tensors = transform_split(train_df)
-    val_tensors = transform_split(val_df)
-    test_tensors = transform_split(test_df)
+    train_tensors = transform_split(train_df, allow_pad=adapted)
+    val_tensors = transform_split(val_df, allow_pad=adapted)
+    test_tensors = transform_split(test_df, allow_pad=adapted)
 
     torch.save({"X_num": train_tensors[0], "X_cat": train_tensors[1], "y": train_tensors[2]}, os.path.join(output_dir, "train.pt"))
     torch.save({"X_num": val_tensors[0], "X_cat": val_tensors[1], "y": val_tensors[2]}, os.path.join(output_dir, "val.pt"))
