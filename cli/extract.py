@@ -29,6 +29,10 @@ def run(args: argparse.Namespace) -> None:
 
     if args.user_id is None:
         top_users = list_candidate_users(csv_path, min_logins=args.min_logins, top_k=args.top_k)
+        if top_users.is_empty():
+            raise SystemExit(
+                f"En az {args.min_logins} oturuma ve ATO olayına sahip aday kullanıcı bulunamadı."
+            )
         print("Aday Kullanıcılar:")
         print(top_users)
         target_user_id = int(top_users[0, 0])

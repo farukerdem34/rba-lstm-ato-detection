@@ -149,11 +149,22 @@ def evaluate_predictions(
 
     ato_indices = np.where(y_test == 1)[0]
     has_ato = len(ato_indices) > 0
-    ato_idx = int(ato_indices[0]) if has_ato else None
-    ato_score = float(test_errors[ato_idx]) if ato_idx is not None else None
-    ato_percentile = float(percentiles[ato_idx]) if ato_idx is not None else None
-    rank = int(np.sum(test_errors > ato_score) + 1) if ato_score is not None else None
-    detected = bool(ato_score > threshold) if ato_score is not None else False
+    if has_ato:
+        ato_scores = test_errors[ato_indices]
+        best_pos = int(np.argmax(ato_scores))
+        ato_idx = int(ato_indices[best_pos])
+        ato_score = float(ato_scores[best_pos])
+        ato_percentile = float(percentiles[ato_idx])
+        rank = int(np.sum(test_errors > ato_score) + 1)
+        ato_detected_count = int(np.sum(preds[ato_indices] == 1))
+        detected = ato_detected_count > 0
+    else:
+        ato_idx = None
+        ato_score = None
+        ato_percentile = None
+        rank = None
+        ato_detected_count = 0
+        detected = False
 
     has_both_classes = len(np.unique(y_test)) > 1
     roc_auc = float(roc_auc_score(y_test, test_errors)) if has_both_classes else None
@@ -179,6 +190,7 @@ def evaluate_predictions(
         "ato_idx": ato_idx,
         "ato_score": ato_score,
         "ato_percentile": ato_percentile,
+        "ato_detected_count": ato_detected_count,
         "rank": rank,
         "detected": detected,
         "roc_auc": roc_auc,
@@ -216,17 +228,28 @@ def compute_threshold_sweep(
         sigmas = np.linspace(sigma_min, sigma_max, num=max(2, steps))
         thresholds = val_mean + sigmas * val_std
 
+    normal_mask = y_test == 0
+    normal_count = max(1, int(np.sum(normal_mask)))
+    ato_indices = np.where(y_test == 1)[0]
+    has_ato = len(ato_indices) > 0
+
     rows: list[dict] = []
     for s_val, thr in zip(sigmas, thresholds):
-        m = evaluate_predictions(test_errors, val_errors, y_test, sigma=float(s_val))
+        thr_f = float(thr)
+        preds = (test_errors > thr_f).astype(int)
+        false_alarms = int(np.sum((preds == 1) & normal_mask))
+        far = false_alarms / normal_count
+        detected = bool(np.any(preds[ato_indices] == 1)) if has_ato else False
+        f2_score, _, _ = compute_f_beta(y_test, preds, beta=2.0)
+        f05_score, _, _ = compute_f_beta(y_test, preds, beta=0.5)
         rows.append({
             "sigma": round(float(s_val), 3),
-            "threshold": float(thr),
-            "far_pct": round(m["far"] * 100.0, 2),
-            "detected": m["detected"],
-            "flagged_count": m["flagged_count"],
-            "f2_score": round(m["f2_score"], 4),
-            "f05_score": round(m["f05_score"], 4),
+            "threshold": thr_f,
+            "far_pct": round(far * 100.0, 2),
+            "detected": detected,
+            "flagged_count": int(np.sum(preds == 1)),
+            "f2_score": round(f2_score, 4),
+            "f05_score": round(f05_score, 4),
         })
     return rows
 
@@ -251,10 +274,13 @@ def save_anomaly_plot(
         linestyle="--",
         label=f"Anomaly Threshold ({metrics['sigma']}σ)",
     )
-    if metrics["ato_idx"] is not None:
+    ato_indices = metrics.get("ato_indices") or (
+        [metrics["ato_idx"]] if metrics.get("ato_idx") is not None else []
+    )
+    if ato_indices:
         plt.scatter(
-            metrics["ato_idx"],
-            metrics["ato_score"],
+            ato_indices,
+            [test_errors[i] for i in ato_indices],
             color="red",
             s=100,
             label="ATO Event",
