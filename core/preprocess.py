@@ -218,19 +218,25 @@ def compute_split_indices(
     seq_len: int = 10,
     train_ratio: float = 0.8,
     test_buffer: int = 30,
-) -> dict[str, int]:
+) -> dict[str, int | None]:
+    total_rows = len(df)
     ato_rows = df.with_row_index().filter(pl.col("Is Account Takeover") == 1)["index"].to_list()
-    if not ato_rows:
-        raise ValueError("Veri setinde Is Account Takeover == 1 kaydı bulunamadı.")
-    ato_idx = int(ato_rows[0])
+    ato_idx = int(ato_rows[0]) if ato_rows else None
 
-    # Reserve a normal pre-ATO buffer so Test windows preserve context before ATO
+    # Reserve a normal pre-ATO buffer (or chronological tail when no ATO exists) for Test windows
     effective_buffer = max(test_buffer, seq_len)
-    val_end_idx = ato_idx - effective_buffer
+    anchor_idx = ato_idx if ato_idx is not None else total_rows
+    val_end_idx = anchor_idx - effective_buffer
     if val_end_idx < seq_len * 2:
+        if ato_idx is not None:
+            raise ValueError(
+                f"ATO öncesi normal oturum sayısı ({ato_idx}) yetersiz: "
+                f"en az {effective_buffer + seq_len * 2} normal oturum gerekir "
+                f"(test_buffer={effective_buffer}, seq_len={seq_len})."
+            )
         raise ValueError(
-            f"ATO öncesi normal oturum sayısı ({ato_idx}) yetersiz: "
-            f"en az {effective_buffer + seq_len * 2} normal oturum gerekir "
+            f"Toplam oturum sayısı ({total_rows}) yetersiz: "
+            f"en az {effective_buffer + seq_len * 2} oturum gerekir "
             f"(test_buffer={effective_buffer}, seq_len={seq_len})."
         )
     train_end_idx = int(val_end_idx * train_ratio)
@@ -243,7 +249,7 @@ def compute_split_indices(
         "ato_idx": ato_idx,
         "train_end_idx": train_end_idx,
         "val_end_idx": val_end_idx,
-        "total_rows": len(df),
+        "total_rows": total_rows,
     }
 
 
