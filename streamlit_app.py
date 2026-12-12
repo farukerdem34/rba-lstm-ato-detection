@@ -11,12 +11,12 @@ init_shared_state()
 page = st.navigation(
     [
         st.Page(
-            "app_pages/overview.py",
-            title="Genel bakış",
+            "app_pages/model_studio.py",
+            title="Model ve analiz",
             icon=":material/shield:",
             help=(
-                "Eğitilmiş LSTM-Autoencoder modelinin ATO tespit performansı, "
-                "dengesiz sınıf metrikleri ve etkileşimli anomali zaman çizelgesi."
+                "data/ klasöründen Parquet seçin, ön işleme ve LSTM-Autoencoder eğitimini "
+                "çalıştırın, ATO tespit metriklerini ve anomali incelemesini tek ekranda yönetin."
             ),
         ),
         st.Page(
@@ -24,26 +24,8 @@ page = st.navigation(
             title="Veri keşfi",
             icon=":material/database:",
             help=(
-                "RBA veri setinden tekil kullanıcı çıkarımı, kronolojik oturum "
-                "incelemesi ve sızıntısız nedensel öznitelik önizlemesi."
-            ),
-        ),
-        st.Page(
-            "app_pages/training_lab.py",
-            title="Eğitim laboratuvarı",
-            icon=":material/model_training:",
-            help=(
-                "Kayan pencere ön işleme parametrelerini ayarlayın ve canlı "
-                "kayıp takibiyle LSTM-Autoencoder modelini eğitin."
-            ),
-        ),
-        st.Page(
-            "app_pages/anomaly_inspector.py",
-            title="Anomali inceleme",
-            icon=":material/troubleshoot:",
-            help=(
-                "Sigma eşiği duyarlılık analizi, doğrulama ve test hata dağılımı "
-                "karşılaştırması ve işaretlenen pencerelerin ayrıntılı incelemesi."
+                "RBA veri setinden tekil kullanıcı çıkarımı, sentetik kullanıcı üretimi, "
+                "kronolojik oturum incelemesi ve sızıntısız nedensel öznitelik önizlemesi."
             ),
         ),
     ],
