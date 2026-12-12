@@ -1,0 +1,46 @@
+"""Unified command-line dispatcher for the RBA-LSTM pipeline."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+
+if __name__ == "__main__" and __package__ is None:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cli import evaluate, extract, preprocess, synthetic, train
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rba-lstm",
+        description="RBA-LSTM behavioral Account Takeover detection CLI",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    commands = [
+        ("extract", "RBA CSV'den tekil kullanıcı çıkarımı", extract),
+        ("synthetic", "Gerçekçi sentetik kullanıcı verisi üretimi", synthetic),
+        ("preprocess", "Nedensel öznitelik mühendisliği ve 3B pencereleme", preprocess),
+        ("train", "Normal oturumlarla LSTM-Autoencoder eğitimi", train),
+        ("evaluate", "Test seti anomali değerlendirmesi ve grafik üretimi", evaluate),
+    ]
+    for name, help_text, module in commands:
+        sub = subparsers.add_parser(name, help=help_text, description=help_text)
+        module.add_arguments(sub)
+        sub.set_defaults(handler=module.run)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()

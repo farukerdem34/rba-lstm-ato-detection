@@ -1,0 +1,64 @@
+"""CLI command for training the LSTM-Autoencoder on normal login windows."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+
+if __name__ == "__main__" and __package__ is None:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.train import resolve_device, train_model
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--data-dir", type=str, default="artifacts/processed", help="İşlenmiş tensör klasörü")
+    parser.add_argument("--output-dir", type=str, default="artifacts/model", help="Model çıktılarının kaydedileceği klasör")
+    parser.add_argument("--hidden-dim", type=int, default=32, help="LSTM gizli katman boyutu")
+    parser.add_argument("--num-layers", type=int, default=2, help="LSTM katman sayısı")
+    parser.add_argument("--dropout", type=float, default=0.2, help="Dropout oranı")
+    parser.add_argument("--batch-size", type=int, default=32, help="Batch boyutu")
+    parser.add_argument("--epochs", type=int, default=50, help="Maksimum epoch sayısı")
+    parser.add_argument("--lr", type=float, default=1e-3, help="Öğrenme oranı")
+    parser.add_argument("--patience", type=int, default=5, help="Early stopping sabır sayısı")
+    parser.add_argument("--seed", type=int, default=42, help="Rastgelelik tohumu")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Çalıştırma cihazı")
+
+
+def run(args: argparse.Namespace) -> None:
+    device = resolve_device(args.device)
+    print(f"Eğitim cihazı: {device}")
+
+    def log_epoch(epoch: int, total: int, train_loss: float, val_loss: float, _is_best: bool) -> None:
+        print(f"Epoch {epoch:02d}/{total} | Train MSE: {train_loss:.5f} | Val MSE: {val_loss:.5f}")
+
+    config = train_model(
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        hidden_dim=args.hidden_dim,
+        num_layers=args.num_layers,
+        dropout=args.dropout,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        lr=args.lr,
+        patience=args.patience,
+        seed=args.seed,
+        device_arg=args.device,
+        on_epoch_end=log_epoch,
+    )
+    if config["stopped_early"]:
+        print(f"Early stopping tetiklendi (Epoch {config['epochs_run']}).")
+    print(f"En iyi model ve doğrulama hataları kaydedildi -> {args.output_dir}")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="LSTM-Autoencoder eğitimi")
+    add_arguments(parser)
+    run(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()
