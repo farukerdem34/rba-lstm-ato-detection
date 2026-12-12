@@ -15,13 +15,13 @@ from core.extract import extract_user_sessions, list_candidate_users, resolve_cs
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--dataset", type=str, default="dasgroup/rba-dataset", help="Kaggle veri seti adı")
-    parser.add_argument("--csv-name", type=str, default="rba-dataset.csv", help="CSV dosya adı")
-    parser.add_argument("--csv-path", type=str, default=None, help="Yerel RBA CSV dosya yolu (verilirse Kaggle indirmesi atlanır)")
-    parser.add_argument("--min-logins", type=int, default=100, help="Minimum oturum sayısı")
-    parser.add_argument("--top-k", type=int, default=10, help="Listelenecek en aktif kullanıcı sayısı")
-    parser.add_argument("--user-id", type=int, default=None, help="Belirli bir User ID (boşsa en aktif ilk kullanıcı seçilir)")
-    parser.add_argument("--output-dir", type=str, default="data", help="Parquet çıktısının kaydedileceği klasör")
+    parser.add_argument("--dataset", type=str, default="dasgroup/rba-dataset", help="Kaggle dataset identifier")
+    parser.add_argument("--csv-name", type=str, default="rba-dataset.csv", help="CSV file name inside the dataset")
+    parser.add_argument("--csv-path", type=str, default=None, help="Local RBA CSV path (skips Kaggle download if provided)")
+    parser.add_argument("--min-logins", type=int, default=100, help="Minimum number of sessions per candidate user")
+    parser.add_argument("--top-k", type=int, default=10, help="Number of top active candidate users to list")
+    parser.add_argument("--user-id", type=int, default=None, help="Target User ID (defaults to top active candidate if omitted)")
+    parser.add_argument("--output-dir", type=str, default="data", help="Output directory for the extracted Parquet file")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -31,20 +31,20 @@ def run(args: argparse.Namespace) -> None:
         top_users = list_candidate_users(csv_path, min_logins=args.min_logins, top_k=args.top_k)
         if top_users.is_empty():
             raise SystemExit(
-                f"En az {args.min_logins} oturuma ve ATO olayına sahip aday kullanıcı bulunamadı."
+                f"No candidate users found with at least {args.min_logins} sessions and an ATO event."
             )
-        print("Aday Kullanıcılar:")
+        print("Candidate Users:")
         print(top_users)
         target_user_id = int(top_users[0, 0])
     else:
         target_user_id = args.user_id
 
     user_df, output_path = extract_user_sessions(csv_path, target_user_id, output_dir=args.output_dir)
-    print(f"\nKullanıcı {target_user_id} ({user_df.height} satır) kaydedildi -> {output_path}")
+    print(f"\nSaved user {target_user_id} ({user_df.height} rows) -> {output_path}")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="RBA veri setinden tekil kullanıcı çıkarımı")
+    parser = argparse.ArgumentParser(description="Extract a single user's sessions from the RBA dataset")
     add_arguments(parser)
     run(parser.parse_args(argv))
 

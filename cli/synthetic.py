@@ -20,43 +20,43 @@ from core.synthetic import (
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--user-id", type=int, default=None, help="Sentetik User ID (boşsa seed'den üretilir)")
-    parser.add_argument("--num-logins", type=int, default=400, help="Üretilecek toplam oturum sayısı (en az 100)")
-    parser.add_argument("--ato-position", type=float, default=0.75, help="ATO olayının zaman çizelgesindeki konumu (0.4 - 0.9)")
+    parser.add_argument("--user-id", type=int, default=None, help="Synthetic User ID (derived from seed if omitted)")
+    parser.add_argument("--num-logins", type=int, default=400, help="Total number of sessions to generate (minimum 100)")
+    parser.add_argument("--ato-position", type=float, default=0.75, help="ATO event position along the timeline (0.4 - 0.9)")
     parser.add_argument(
         "--scenario",
         type=str,
         default="impossible_travel",
         choices=SCENARIO_CHOICES,
-        help="ATO saldırı senaryosu",
+        help="ATO attack scenario",
     )
     parser.add_argument(
         "--synthesizer",
         type=str,
         default="gaussian_copula",
         choices=SYNTHESIZER_CHOICES,
-        help="SDV üretici modeli (varsayılan: gaussian_copula)",
+        help="SDV synthesizer model (default: gaussian_copula)",
     )
     parser.add_argument(
         "--reference-parquet",
         type=str,
         default=None,
-        help="Normal davranış dağılımını öğrenmek için gerçek kullanıcı Parquet dosyası (isteğe bağlı)",
+        help="Optional real user Parquet file to learn normal behavior distribution from",
     )
     parser.add_argument(
         "--epochs",
         type=int,
         default=50,
-        help="CTGAN / TVAE / PAR üreticileri için eğitim epoch sayısı",
+        help="Training epochs for CTGAN / TVAE / PAR synthesizers",
     )
     parser.add_argument(
         "--no-evaluate",
         action="store_true",
-        help="SDV QualityReport ve DiagnosticReport değerlendirmesini atla",
+        help="Skip SDV QualityReport and DiagnosticReport evaluation",
     )
-    parser.add_argument("--noise-level", type=float, default=0.05, help="Normal davranış içi hafif değişkenlik oranı (0.0 - 0.25)")
-    parser.add_argument("--seed", type=int, default=42, help="Rastgelelik tohumu")
-    parser.add_argument("--output-dir", type=str, default="data", help="Parquet çıktısının kaydedileceği klasör")
+    parser.add_argument("--noise-level", type=float, default=0.05, help="Natural variability ratio in normal behavior (0.0 - 0.25)")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--output-dir", type=str, default="data", help="Output directory for the generated Parquet file")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -74,21 +74,21 @@ def run(args: argparse.Namespace) -> None:
         evaluate=not args.no_evaluate,
     )
     print(
-        f"Sentetik kullanıcı verisi üretildi ({df.height} satır, model={args.synthesizer}, "
-        f"senaryo={args.scenario}) -> {output_path}"
+        f"Generated synthetic user dataset ({df.height} rows, model={args.synthesizer}, "
+        f"scenario={args.scenario}) -> {output_path}"
     )
     report = load_sdv_report(output_path)
     if report and "overall_quality_pct" in report:
         print(
-            f"SDV Kalite Raporu        : Genel=%{report['overall_quality_pct']:.1f} | "
-            f"Sütun Şekilleri=%{report['column_shapes_pct']:.1f} | "
-            f"Çift Trendleri=%{report['column_pair_trends_pct']:.1f} | "
-            f"Tanısal Geçerlilik=%{report['diagnostic_pct']:.1f}"
+            f"SDV Quality Report       : Overall={report['overall_quality_pct']:.1f}% | "
+            f"Column Shapes={report['column_shapes_pct']:.1f}% | "
+            f"Pair Trends={report['column_pair_trends_pct']:.1f}% | "
+            f"Diagnostic Validity={report['diagnostic_pct']:.1f}%"
         )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="RBA-LSTM için gerçekçi sentetik kullanıcı verisi üretimi")
+    parser = argparse.ArgumentParser(description="Generate a realistic synthetic single-user dataset for RBA-LSTM")
     add_arguments(parser)
     run(parser.parse_args(argv))
 

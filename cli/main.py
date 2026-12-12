@@ -22,11 +22,11 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     commands = [
-        ("extract", "RBA CSV'den tekil kullanıcı çıkarımı", extract),
-        ("synthetic", "Gerçekçi sentetik kullanıcı verisi üretimi", synthetic),
-        ("preprocess", "Nedensel öznitelik mühendisliği ve 3B pencereleme", preprocess),
-        ("train", "Normal oturumlarla LSTM-Autoencoder eğitimi", train),
-        ("evaluate", "Test seti anomali değerlendirmesi ve grafik üretimi", evaluate),
+        ("extract", "Extract single-user sessions from the RBA CSV", extract),
+        ("synthetic", "Generate a realistic synthetic single-user dataset", synthetic),
+        ("preprocess", "Run causal feature engineering and 3D windowing", preprocess),
+        ("train", "Train the LSTM-Autoencoder on normal login windows", train),
+        ("evaluate", "Evaluate test-set anomalies and save score plots", evaluate),
     ]
     for name, help_text, module in commands:
         sub = subparsers.add_parser(name, help=help_text, description=help_text)
