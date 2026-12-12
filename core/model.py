@@ -1,0 +1,64 @@
+"""PyTorch dataset and LSTM-Autoencoder model definitions."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset
+
+
+class RBADataset(Dataset):
+    def __init__(self, X_num: torch.Tensor, X_cat: torch.Tensor):
+        self.X_num = X_num
+        self.X_cat = X_cat
+
+    def __len__(self) -> int:
+        return len(self.X_num)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.X_num[idx], self.X_cat[idx]
+
+
+class LSTMAutoencoder(nn.Module):
+    def __init__(
+        self,
+        num_dim: int,
+        cat_dims: list[int],
+        hidden_dim: int = 32,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+    ):
+        super().__init__()
+        self.embeddings = nn.ModuleList([
+            nn.Embedding(num_embeddings=sz, embedding_dim=min(16, (sz + 1) // 2))
+            for sz in cat_dims
+        ])
+        emb_total_dim = sum(e.embedding_dim for e in self.embeddings)
+        self.input_dim = num_dim + emb_total_dim
+
+        lstm_dropout = dropout if num_layers > 1 else 0.0
+        self.encoder = nn.LSTM(
+            self.input_dim,
+            hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=lstm_dropout,
+        )
+        self.decoder = nn.LSTM(
+            hidden_dim,
+            hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=lstm_dropout,
+        )
+        self.reconstruct_num = nn.Linear(hidden_dim, num_dim)
+
+    def forward(self, x_num: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
+        emb_out = [emb(x_cat[:, :, i]) for i, emb in enumerate(self.embeddings)]
+        x_emb = torch.cat(emb_out, dim=-1)
+        x = torch.cat([x_num, x_emb], dim=-1)
+
+        _, (hn, _) = self.encoder(x)
+        latent = hn[-1].unsqueeze(1).repeat(1, x.size(1), 1)
+        dec_out, _ = self.decoder(latent)
+        return self.reconstruct_num(dec_out)
