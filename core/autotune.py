@@ -8,7 +8,6 @@ import tempfile
 import numpy as np
 import polars as pl
 
-from core.evaluate import evaluate_predictions
 from core.preprocess import build_features, compute_split_indices
 from core.train import train_model
 
@@ -230,11 +229,15 @@ def find_optimal_sigma(
     """
     if sigma_min > sigma_max:
         raise ValueError("Sigma alt sınırı üst sınırdan büyük olamaz.")
+    if sigma_step <= 0:
+        raise ValueError("sigma_step sıfırdan büyük olmalıdır.")
+
+    val_arr = np.asarray(val_errors, dtype=np.float64)
+    val_mean = float(np.mean(val_arr))
+    val_std = float(np.std(val_arr))
 
     if method == "validation_quantile":
-        val_mean = float(np.mean(val_errors))
-        val_std = float(np.std(val_errors))
-        q = float(np.quantile(val_errors, np.clip(1.0 - target_far, 0.5, 0.999)))
+        q = float(np.quantile(val_arr, np.clip(1.0 - target_far, 0.5, 0.999)))
         raw_sigma = (q - val_mean) / val_std if val_std > 1e-12 else sigma_min
         best_sigma = float(np.clip(round(raw_sigma / sigma_step) * sigma_step, sigma_min, sigma_max))
         best_sigma = round(best_sigma, 2)
@@ -246,34 +249,44 @@ def find_optimal_sigma(
 
     if method == "test_far_constrained":
         grid = np.round(np.arange(sigma_min, sigma_max + 1e-9, sigma_step), 2)
-        evaluated = [
-            evaluate_predictions(test_errors, val_errors, y_test, sigma=float(s))
-            for s in grid
-        ]
-        has_ato = bool(np.any(y_test == 1))
+        thresholds = val_mean + grid * val_std
+
+        test_arr = np.asarray(test_errors, dtype=np.float64)
+        y_arr = np.asarray(y_test, dtype=np.int8)
+        normal_scores = np.sort(test_arr[y_arr == 0])
+        n_normal = len(normal_scores)
+        false_alarms = n_normal - np.searchsorted(normal_scores, thresholds, side="right")
+        fars = false_alarms / max(1, n_normal)
+
+        ato_mask = y_arr == 1
+        has_ato = bool(np.any(ato_mask))
         if not has_ato:
-            within_far = [m for m in evaluated if m["far"] <= target_far]
-            if within_far:
-                chosen = min(within_far, key=lambda m: m["sigma"])
+            within_idx = np.flatnonzero(fars <= target_far)
+            if len(within_idx) > 0:
+                chosen_idx = int(within_idx[0])
                 note = f"Test setinde ATO etiketi yok; hedef FAR (≤ %{target_far * 100:.1f}) sağlayan en hassas eşik seçildi"
             else:
-                chosen = min(evaluated, key=lambda m: (m["far"], -m["sigma"]))
-                note = f"Test setinde ATO etiketi yok; en düşük FAR (%{chosen['far'] * 100:.2f}) noktası seçildi"
+                min_far = float(np.min(fars))
+                chosen_idx = int(np.flatnonzero(fars == min_far)[-1])
+                note = f"Test setinde ATO etiketi yok; en düşük FAR (%{fars[chosen_idx] * 100:.2f}) noktası seçildi"
         else:
-            detected_within_far = [m for m in evaluated if m["detected"] and m["far"] <= target_far]
-            detected_any = [m for m in evaluated if m["detected"]]
+            max_ato_score = float(np.max(test_arr[ato_mask]))
+            detected = max_ato_score > thresholds
+            det_within_idx = np.flatnonzero(detected & (fars <= target_far))
+            det_idx = np.flatnonzero(detected)
 
-            if detected_within_far:
-                chosen = max(detected_within_far, key=lambda m: (m["sigma"], -m["far"]))
+            if len(det_within_idx) > 0:
+                chosen_idx = int(det_within_idx[-1])
                 note = f"ATO yakalanırken hedef FAR (≤ %{target_far * 100:.1f}) sağlandı"
-            elif detected_any:
-                chosen = min(detected_any, key=lambda m: (m["far"], -m["sigma"]))
-                note = f"ATO yakalanan en düşük FAR (%{chosen['far'] * 100:.2f}) noktası seçildi"
+            elif len(det_idx) > 0:
+                min_far = float(np.min(fars[det_idx]))
+                chosen_idx = int(det_idx[fars[det_idx] == min_far][-1])
+                note = f"ATO yakalanan en düşük FAR (%{fars[chosen_idx] * 100:.2f}) noktası seçildi"
             else:
-                chosen = min(evaluated, key=lambda m: m["sigma"])
+                chosen_idx = 0
                 note = "Bu aralıkta ATO eşiği aşamadı; en hassas sınır seçildi"
 
-        best_sigma = round(float(chosen["sigma"]), 2)
+        best_sigma = round(float(grid[chosen_idx]), 2)
         summary = f"Test duyarlılık taramasına göre **σ = {best_sigma:.1f}** seçildi ({note})."
         return best_sigma, summary
 
