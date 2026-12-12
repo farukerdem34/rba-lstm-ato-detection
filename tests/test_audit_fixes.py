@@ -27,7 +27,12 @@ from core.evaluate import (
     save_anomaly_plot,
 )
 from core.explain import load_scaler
-from core.extract import extract_user_sessions, list_candidate_users
+from core.extract import (
+    extract_user_sessions,
+    list_all_user_ids,
+    list_candidate_users,
+    select_random_user_id,
+)
 from core.preprocess import (
     build_features,
     compute_split_indices,
@@ -345,3 +350,38 @@ def test_model_compatibility_error_and_stale_artifact_cleanup(tmp_path: Path) ->
     assert not (model_dir / "val_errors.npy").exists()
     assert not (model_dir / "val_error_stats.npz").exists()
     assert clear_model_artifacts(str(model_dir)) is False
+
+
+def test_list_all_user_ids_and_random_selection_includes_non_candidates(tmp_path: Path) -> None:
+    csv_path = tmp_path / "all_users_rba.csv"
+    pl.DataFrame({
+        "Login Timestamp": [
+            "2024-01-01 10:00:00.000",
+            "2024-01-01 11:00:00.000",
+            "2024-01-01 12:00:00.000",
+            "2024-01-01 13:00:00.000",
+        ],
+        "User ID": [101, 101, 202, -303],
+        "Is Account Takeover": [0, 1, 0, 0],
+        "Is Attack IP": [0, 1, 0, 0],
+        "Login Successful": [1, 1, 1, 0],
+    }).write_csv(csv_path)
+
+    # Candidate filter only returns user 101 (min_logins=2 and ato_count > 0)
+    candidates = list_candidate_users(str(csv_path), min_logins=2, top_k=None)
+    assert candidates["User ID"].to_list() == [101]
+
+    # list_all_user_ids includes every unique user regardless of login count or ATO
+    all_ids = set(list_all_user_ids(str(csv_path)).to_list())
+    assert all_ids == {101, 202, -303}
+
+    # select_random_user_id is reproducible with seed and can sample non-candidate users
+    assert select_random_user_id(str(csv_path), seed=42) == select_random_user_id(str(csv_path), seed=42)
+    sampled = {select_random_user_id(str(csv_path), seed=s) for s in range(30)}
+    assert sampled == all_ids
+
+    # Empty CSV raises a clear ValueError
+    empty_csv = tmp_path / "empty.csv"
+    pl.DataFrame(schema={"User ID": pl.Int64}).write_csv(empty_csv)
+    with pytest.raises(ValueError, match="User ID"):
+        select_random_user_id(str(empty_csv))
