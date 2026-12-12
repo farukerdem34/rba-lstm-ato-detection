@@ -7,7 +7,7 @@ import polars as pl
 def parse_args():
     parser = argparse.ArgumentParser(description="RBA veri setinden tekil kullanıcı çıkarımı")
     parser.add_argument("--dataset", type=str, default="dasgroup/rba-dataset", help="Kaggle veri seti adı")
-    parser.add_argument("--csv-name", type=str, default="rba-dataset.csv", help="CSV dosya adı")
+    parser.add_argument("--csv-name", type=str, default="rba-data/rba-dataset.csv", help="CSV dosya adı")
     parser.add_argument("--csv-path", type=str, default=None, help="Yerel RBA CSV dosya yolu (verilirse Kaggle indirmesi atlanır)")
     parser.add_argument("--min-logins", type=int, default=100, help="Minimum oturum sayısı")
     parser.add_argument("--top-k", type=int, default=10, help="Listelenecek en aktif kullanıcı sayısı")
