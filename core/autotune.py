@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import tempfile
 
 import numpy as np
@@ -10,6 +11,57 @@ import polars as pl
 
 from core.preprocess import build_features, compute_split_indices
 from core.train import train_model
+
+
+def _estimate_acf_lag(df: pl.DataFrame, min_lag: int, max_lag: int) -> int | None:
+    """Return the largest lag in [min_lag, max_lag] with significant mean |ACF|."""
+    n = len(df)
+    upper = min(max_lag, n // 3)
+    if upper < min_lag or n < 12:
+        return None
+
+    cols = [c for c in ("log_time_delta", "hour_sin", "hour_cos", "log_login_count_24h") if c in df.columns]
+    series_list: list[np.ndarray] = []
+    for col in cols:
+        arr = df[col].fill_null(0.0).to_numpy().astype(np.float64)
+        std = float(np.std(arr))
+        if std > 1e-8:
+            series_list.append((arr - float(np.mean(arr))) / std)
+    if not series_list:
+        return None
+
+    threshold = 1.96 / math.sqrt(n)
+    sig_lag: int | None = None
+    for lag in range(min_lag, upper + 1):
+        acfs = [abs(float(np.dot(s[:-lag], s[lag:]) / n)) for s in series_list]
+        if float(np.mean(acfs)) >= threshold:
+            sig_lag = lag
+    return sig_lag
+
+
+def _estimate_burst_length(deltas: np.ndarray, gap_sec: float = 21600.0) -> int | None:
+    """Estimate 75th-percentile login burst length (sessions separated by > gap_sec)."""
+    if len(deltas) < 6:
+        return None
+    breaks = np.flatnonzero(deltas > gap_sec)
+    edges = np.concatenate(([0], breaks + 1, [len(deltas) + 1]))
+    lengths = np.diff(edges)
+    if len(lengths) < 2:
+        return None
+    return int(round(float(np.quantile(lengths, 0.75))))
+
+
+def _p90_failure_streak(login_success: np.ndarray) -> float:
+    """Return 90th-percentile length of consecutive failed-login streaks."""
+    failed = (login_success == 0).astype(np.int8)
+    if not np.any(failed):
+        return 0.0
+    padded = np.concatenate(([0], failed, [0]))
+    diff = np.diff(padded)
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    streaks = ends - starts
+    return float(np.quantile(streaks, 0.90)) if len(streaks) > 0 else 0.0
 
 
 def suggest_preprocess_params(
@@ -27,7 +79,7 @@ def suggest_preprocess_params(
     fast_switch_max: int = 14400,
     min_val_windows: int = 15,
 ) -> tuple[dict, str]:
-    """Recommend leakage-free preprocessing parameters within user-specified bounds."""
+    """Recommend leakage-free preprocessing parameters using train-prefix cadence, ACF, and split budgets."""
     if seq_len_min > seq_len_max:
         raise ValueError("seq_len alt sınırı üst sınırdan büyük olamaz.")
     if buffer_min > buffer_max:
@@ -45,40 +97,69 @@ def suggest_preprocess_params(
     ato_idx = int(ato_rows[0]) if ato_rows else None
     anchor_idx = ato_idx if ato_idx is not None else len(feat_df)
 
-    # Choose seq_len proportional to available normal history, clamped to user bounds
-    target_seq = int(round(anchor_idx * 0.04))
-    seq_len = int(np.clip(target_seq, seq_len_min, seq_len_max))
+    # Strictly causal train-only probe prefix for cadence/ACF estimation (never touches Val or Test)
+    probe_len = max(1, int(anchor_idx * train_ratio_min))
+    probe_df = feat_df.slice(0, probe_len)
+    probe_deltas = probe_df["time_since_last_login_sec"].drop_nulls().to_numpy()
 
-    # Ensure test_buffer >= seq_len and leaves room for train + validation windows
+    # 1. Choose seq_len from temporal autocorrelation + session burst cadence, capped by data budget
+    acf_lag = _estimate_acf_lag(probe_df, seq_len_min, seq_len_max)
+    burst_len = _estimate_burst_length(probe_deltas)
+    signals = [v for v in (acf_lag, burst_len) if v is not None]
+    behavioral_seq = max(signals) if signals else int(round(anchor_idx * 0.04))
+    budget_seq_cap = max(seq_len_min, (anchor_idx - min_val_windows) // 6)
+    seq_len = int(np.clip(min(behavioral_seq, budget_seq_cap), seq_len_min, seq_len_max))
+
+    # 2. Choose test_buffer for reliable FAR resolution (~15-40 normal test windows) without starving Train/Val
+    target_normal_test_win = int(np.clip(round(anchor_idx * 0.15), 15, 40))
+    target_buf = seq_len + target_normal_test_win - 1
     max_safe_buffer = max(seq_len, anchor_idx - max(seq_len * 3, min_val_windows + seq_len * 2))
     effective_buf_max = max(seq_len, min(buffer_max, max_safe_buffer))
     effective_buf_min = max(seq_len, min(buffer_min, effective_buf_max))
-    target_buf = int(round(anchor_idx * 0.12))
     test_buffer = int(np.clip(target_buf, effective_buf_min, effective_buf_max))
 
-    # Choose train_ratio so validation has at least min_val_windows when possible
+    # 3. Choose train_ratio to give Validation enough windows for conformal + Ledoit-Wolf calibration
     val_end_idx = max(seq_len * 2, anchor_idx - max(test_buffer, seq_len))
-    needed_val_rows = min_val_windows + seq_len - 1
-    max_train_ratio_for_val = 1.0 - (needed_val_rows / max(1, val_end_idx))
-    raw_ratio = float(np.clip(max_train_ratio_for_val, train_ratio_min, train_ratio_max))
+    avail_windows = max(1, val_end_idx - seq_len + 1)
+    target_val_windows = max(min_val_windows, min(60, int(round(0.22 * avail_windows))))
+    needed_val_rows = target_val_windows + seq_len - 1
+    raw_ratio = float(np.clip(1.0 - (needed_val_rows / max(1, val_end_idx)), train_ratio_min, train_ratio_max))
     train_ratio = round(raw_ratio * 20) / 20.0  # snap to 0.05 slider increments
     train_ratio = float(np.clip(train_ratio, train_ratio_min, train_ratio_max))
 
-    # Inspect only the normal train prefix for fail_window and fast_switch_sec (leakage-free)
+    # Inspect only the exact Train split for fail_window and fast_switch_sec (leakage-free)
     splits = compute_split_indices(feat_df, seq_len=seq_len, train_ratio=train_ratio, test_buffer=test_buffer)
     train_prefix = feat_df.slice(0, max(1, splits["train_end_idx"]))
 
-    fail_rate = float(1.0 - train_prefix["Login Successful"].mean())
-    target_fail_win = 3 if fail_rate >= 0.12 else (5 if fail_rate >= 0.04 else 7)
+    # 4. Choose fail_window: wider to smooth noisy/streaky users, sharper for clean users
+    login_ok = train_prefix["Login Successful"].fill_null(1).to_numpy()
+    fail_rate = float(1.0 - np.mean(login_ok)) if len(login_ok) > 0 else 0.0
+    if fail_rate <= 1e-6:
+        target_fail_win = 4
+    else:
+        p90_streak = _p90_failure_streak(login_ok)
+        noise_win = int(round(3.0 + 35.0 * fail_rate))
+        target_fail_win = max(int(math.ceil(p90_streak)) + 2, noise_win)
     fail_window = int(np.clip(target_fail_win, fail_window_min, fail_window_max))
 
+    # 5. Choose fast_switch_sec: stay below legitimate cross-country transitions when observed in Train
     deltas = train_prefix["time_since_last_login_sec"].drop_nulls().to_numpy()
-    if len(deltas) > 5:
-        q20 = float(np.quantile(deltas, 0.20))
-        snapped = int(round(q20 / 300.0) * 300)
-        fast_switch_sec = int(np.clip(snapped, fast_switch_min, fast_switch_max))
+    switch_deltas = (
+        train_prefix.filter(
+            (pl.col("country_changed") == 1) & (pl.col("time_since_last_login_sec") > 0)
+        )["time_since_last_login_sec"]
+        .drop_nulls()
+        .to_numpy()
+    )
+    if len(switch_deltas) > 0:
+        raw_fast = 0.5 * float(np.quantile(switch_deltas, 0.10))
+    elif len(deltas) > 5:
+        # Single-country user: keep a realistic 2h-4h impossible-travel horizon instead of collapsing on bursty deltas
+        raw_fast = float(np.clip(np.median(deltas), 7200.0, 14400.0))
     else:
-        fast_switch_sec = int(np.clip(7200, fast_switch_min, fast_switch_max))
+        raw_fast = 7200.0
+    snapped_fast = int(round(raw_fast / 300.0) * 300)
+    fast_switch_sec = int(np.clip(snapped_fast, fast_switch_min, fast_switch_max))
 
     params = {
         "seq_len": seq_len,
@@ -94,7 +175,7 @@ def suggest_preprocess_params(
     )
     adapted_note = " (kısa geçmiş nedeniyle uyarlamalı bölünme/dolgu uygulanacak)" if splits.get("adapted") else ""
     summary = (
-        f"{basis_note} önerildi: "
+        f"{basis_note} (otokorelasyon/oturum ritmi ve seyahat profili analiz edilerek) önerildi: "
         f"`seq_len={seq_len}`, `test_buffer={test_buffer}`, `train_ratio={train_ratio:.2f}`, "
         f"`fail_window={fail_window}`, `fast_switch_sec={fast_switch_sec} sn`{adapted_note}."
     )
