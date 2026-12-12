@@ -11,7 +11,7 @@ import polars as pl
 import pytest
 import torch
 
-from app.utils.artifacts import clear_model_artifacts
+from app.utils.artifacts import build_test_window_table, clear_model_artifacts
 from cli.main import main as cli_main
 from core.autotune import find_optimal_sigma, suggest_preprocess_params
 from core.decision import (
@@ -51,16 +51,23 @@ def test_compute_split_indices_handles_zero_ato_and_rejects_short_history() -> N
     assert no_ato_splits["val_end_idx"] == 60
     assert no_ato_splits["train_end_idx"] == 48
     assert no_ato_splits["total_rows"] == 80
+    assert no_ato_splits["adapted"] is False
 
-    # Too few total rows without ATO still raises a clear error
+    # Too few total rows without ATO: strict=True raises, default adaptive mode succeeds
     short_no_ato = pl.DataFrame({"Is Account Takeover": [0] * 25})
     with pytest.raises(ValueError, match="yetersiz"):
-        compute_split_indices(short_no_ato, seq_len=10, train_ratio=0.8, test_buffer=15)
+        compute_split_indices(short_no_ato, seq_len=10, train_ratio=0.8, test_buffer=15, strict=True)
+    adapted_no_ato = compute_split_indices(short_no_ato, seq_len=10, train_ratio=0.8, test_buffer=15)
+    assert adapted_no_ato["adapted"] is True
+    assert 1 <= adapted_no_ato["train_end_idx"] < adapted_no_ato["val_end_idx"] < 25
 
-    # ATO at index 15 cannot fit test_buffer=30 + train/val windows; must never leak ATO into train/val
+    # ATO at index 15: strict=True raises, default adaptive mode keeps ATO out of Train/Val
     short_pre = pl.DataFrame({"Is Account Takeover": [0] * 15 + [1] + [0] * 34})
     with pytest.raises(ValueError, match="yetersiz"):
-        compute_split_indices(short_pre, seq_len=10, train_ratio=0.8, test_buffer=30)
+        compute_split_indices(short_pre, seq_len=10, train_ratio=0.8, test_buffer=30, strict=True)
+    adapted_pre = compute_split_indices(short_pre, seq_len=10, train_ratio=0.8, test_buffer=30)
+    assert adapted_pre["adapted"] is True
+    assert adapted_pre["val_end_idx"] < adapted_pre["ato_idx"]
 
     # Valid split guarantees val_end_idx <= ato_idx - test_buffer
     valid = pl.DataFrame({"Is Account Takeover": [0] * 80 + [1] + [0] * 20})
@@ -68,6 +75,7 @@ def test_compute_split_indices_handles_zero_ato_and_rejects_short_history() -> N
     assert splits["val_end_idx"] == 60
     assert splits["train_end_idx"] == 48
     assert splits["val_end_idx"] <= splits["ato_idx"] - 20
+    assert splits["adapted"] is False
 
 
 def test_log_time_delta_zero_future_timestamp_leakage(tmp_path: Path) -> None:
@@ -454,3 +462,58 @@ def test_zero_ato_user_end_to_end_pipeline(tmp_path: Path) -> None:
     assert 1.0 <= sigma_q <= 5.0
     assert 1.0 <= sigma_t <= 5.0
     assert "ATO etiketi yok" in note_t
+
+
+@pytest.mark.parametrize("n_rows", [1, 2])
+def test_ultra_short_user_one_and_two_logins_end_to_end(tmp_path: Path, n_rows: int) -> None:
+    df, _ = generate_synthetic_user(
+        num_logins=120,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=23,
+    )
+    short_pq = tmp_path / f"user_short_{n_rows}.parquet"
+    df.head(n_rows).with_columns(pl.lit(False).alias("Is Account Takeover")).write_parquet(short_pq)
+
+    params, summary = suggest_preprocess_params(str(short_pq))
+    assert "uyarlamalı" in summary
+    assert params["test_buffer"] >= params["seq_len"]
+
+    proc_dir = tmp_path / f"proc_{n_rows}"
+    model_dir = tmp_path / f"model_{n_rows}"
+    meta = run_preprocessing(
+        str(short_pq),
+        output_dir=str(proc_dir),
+        seq_len=10,
+        train_ratio=0.8,
+        test_buffer=30,
+    )
+    assert meta["splits"]["adapted"] is True
+    assert meta["window_counts"]["train"] >= 1
+    assert meta["window_counts"]["val"] >= 1
+    assert meta["window_counts"]["test"] >= 1
+
+    train_model(
+        data_dir=str(proc_dir),
+        output_dir=str(model_dir),
+        hidden_dim=8,
+        num_layers=1,
+        epochs=2,
+        device_arg="cpu",
+    )
+
+    for scoring_mode in ("mse", "mahalanobis"):
+        bundle = compute_test_errors(
+            data_dir=str(proc_dir),
+            model_dir=str(model_dir),
+            scoring_mode=scoring_mode,
+        )
+        window_df, metrics = build_test_window_table(
+            bundle,
+            sigma=3.0,
+            processed_dir=str(proc_dir),
+        )
+        assert len(window_df) == meta["window_counts"]["test"]
+        assert "Country" in window_df.columns
+        assert np.all(np.isfinite(bundle["test_errors"]))
+        assert metrics["ato_idx"] is None
