@@ -46,6 +46,27 @@ def list_candidate_users(
     return query.collect()
 
 
+def list_all_user_ids(csv_path: str) -> pl.Series:
+    lf = pl.scan_csv(csv_path, infer_schema_length=10000)
+    return (
+        lf.select(pl.col("User ID").drop_nulls().unique())
+        .collect()
+        .get_column("User ID")
+    )
+
+
+def select_random_user_id(
+    csv_path: str,
+    seed: int | None = None,
+) -> int:
+    user_ids = list_all_user_ids(csv_path)
+    if user_ids.is_empty():
+        raise ValueError("CSV dosyasında geçerli bir User ID bulunamadı.")
+    if seed is not None:
+        user_ids = user_ids.sort()
+    return int(user_ids.sample(n=1, seed=seed).item())
+
+
 def extract_user_sessions(
     csv_path: str,
     user_id: int,
