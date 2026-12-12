@@ -218,13 +218,14 @@ def build_test_window_table(
                 test_buffer=int(meta.get("test_buffer", 30)),
             )
         val_end_idx = int(splits["val_end_idx"])
-        test_raw = (
-            raw_df.with_columns(
-                pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f")
-            )
-            .sort("Login Timestamp")
-            .slice(val_end_idx + seq_len - 1, n_windows)
-        )
+        sorted_raw = raw_df.with_columns(
+            pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f")
+        ).sort("Login Timestamp")
+        test_slice_start = val_end_idx + seq_len - 1
+        if test_slice_start + n_windows <= sorted_raw.height:
+            test_raw = sorted_raw.slice(test_slice_start, n_windows)
+        else:
+            test_raw = sorted_raw.slice(max(0, sorted_raw.height - n_windows), n_windows)
         if test_raw.height == n_windows:
             context_cols = [
                 c

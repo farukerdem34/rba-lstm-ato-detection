@@ -372,6 +372,11 @@ with st.container(border=True):
         val_rows = splits["val_end_idx"] - splits["train_end_idx"]
         test_rows = splits["total_rows"] - splits["val_end_idx"]
         render_split_breakdown(train_rows, val_rows, test_rows, key="explorer_split_bar")
+        if splits.get("adapted"):
+            st.caption(
+                "Not: Oturum geçmişi seçili `seq_len` / `test_buffer` değerlerinden kısa olduğu için "
+                "ön işlemede uyarlamalı bölünme ve pencere dolgusu (padding) uygulanacaktır."
+            )
     except ValueError as exc:
         st.warning(str(exc), icon=":material/warning:")
 

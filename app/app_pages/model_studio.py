@@ -221,13 +221,18 @@ def _render_preprocess_card(
                     cleared_stale = clear_model_artifacts(model_dir)
                     clear_artifact_caches()
                     wc = meta["window_counts"]
+                    adapted_note = (
+                        " Kısa oturum geçmişi nedeniyle uyarlamalı bölünme ve pencere dolgusu (padding) uygulandı."
+                        if meta.get("splits", {}).get("adapted")
+                        else ""
+                    )
                     stale_note = (
                         " Önceki model yeni tensörlerle uyumsuz olmaması için temizlendi; lütfen modeli yeniden eğitin."
                         if cleared_stale
                         else ""
                     )
                     st.success(
-                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.{stale_note}",
+                        f"Train: **{wc['train']}** · Val: **{wc['val']}** · Test: **{wc['test']}** pencere kaydedildi.{adapted_note}{stale_note}",
                         title="Ön işleme tamamlandı",
                         icon=":material/check_circle:",
                     )
