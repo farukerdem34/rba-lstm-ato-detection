@@ -11,6 +11,7 @@ import polars as pl
 import pytest
 import torch
 
+from app.utils.artifacts import clear_model_artifacts
 from cli.main import main as cli_main
 from core.autotune import find_optimal_sigma, suggest_preprocess_params
 from core.decision import (
@@ -18,7 +19,13 @@ from core.decision import (
     build_feature_rows_from_scaled,
     decide_batch,
 )
-from core.evaluate import compute_threshold_sweep, evaluate_predictions, save_anomaly_plot
+from core.evaluate import (
+    ModelCompatibilityError,
+    compute_test_errors,
+    compute_threshold_sweep,
+    evaluate_predictions,
+    save_anomaly_plot,
+)
 from core.explain import load_scaler
 from core.extract import extract_user_sessions, list_candidate_users
 from core.preprocess import (
@@ -288,3 +295,53 @@ def test_cli_end_to_end_smoke(tmp_path: Path) -> None:
         "--no-show",
     ])
     assert plot_path.is_file()
+
+
+def test_model_compatibility_error_and_stale_artifact_cleanup(tmp_path: Path) -> None:
+    _, pq_path = generate_synthetic_user(
+        num_logins=120,
+        synthesizer="heuristic",
+        output_dir=str(tmp_path),
+        seed=19,
+    )
+    proc_dir = tmp_path / "proc"
+    model_dir = tmp_path / "model"
+    meta = run_preprocessing(pq_path, output_dir=str(proc_dir), seq_len=8, test_buffer=12)
+    cfg = train_model(
+        data_dir=str(proc_dir),
+        output_dir=str(model_dir),
+        hidden_dim=8,
+        num_layers=1,
+        epochs=2,
+        device_arg="cpu",
+    )
+
+    assert cfg["num_dim"] == len(meta["num_cols"])
+    assert cfg["num_cols"] == list(meta["num_cols"])
+    assert cfg["cat_dims"] == list(meta["cat_dims"])
+    assert cfg["seq_len"] == 8
+
+    # 1. Schema mismatch recorded in model_config.json raises ModelCompatibilityError
+    meta_path = proc_dir / "meta.json"
+    tampered_meta = dict(meta)
+    tampered_meta["num_cols"] = list(meta["num_cols"]) + ["extra_feature"]
+    meta_path.write_text(json.dumps(tampered_meta), encoding="utf-8")
+
+    with pytest.raises(ModelCompatibilityError, match="yeniden eğitin"):
+        compute_test_errors(data_dir=str(proc_dir), model_dir=str(model_dir))
+
+    # 2. Legacy model_config.json without schema keys still raises ModelCompatibilityError on state_dict mismatch
+    cfg_path = model_dir / "model_config.json"
+    legacy_cfg = {k: v for k, v in cfg.items() if k not in ("num_dim", "num_cols", "cat_dims", "seq_len")}
+    cfg_path.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+
+    with pytest.raises(ModelCompatibilityError, match="uyumsuz"):
+        compute_test_errors(data_dir=str(proc_dir), model_dir=str(model_dir))
+
+    # 3. clear_model_artifacts removes stale model files cleanly
+    assert clear_model_artifacts(str(model_dir)) is True
+    assert not (model_dir / "best_model.pt").exists()
+    assert not (model_dir / "model_config.json").exists()
+    assert not (model_dir / "val_errors.npy").exists()
+    assert not (model_dir / "val_error_stats.npz").exists()
+    assert clear_model_artifacts(str(model_dir)) is False
