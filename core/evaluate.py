@@ -13,6 +13,37 @@ from torch.utils.data import DataLoader
 from core.model import LSTMAutoencoder, RBADataset
 
 
+class ModelCompatibilityError(RuntimeError):
+    """Raised when a saved model checkpoint does not match the preprocessed feature schema."""
+
+
+def _validate_model_compatibility(meta: dict, mcfg: dict) -> None:
+    """Verify saved model config matches current preprocessed feature dimensions when recorded."""
+    expected_num_cols = list(meta["num_cols"])
+    expected_cat_dims = list(meta["cat_dims"])
+
+    saved_num_dim = mcfg.get("num_dim")
+    if saved_num_dim is not None and int(saved_num_dim) != len(expected_num_cols):
+        raise ModelCompatibilityError(
+            f"Kayıtlı model {saved_num_dim} sayısal öznitelikle eğitilmiş ancak mevcut işlenmiş veri "
+            f"{len(expected_num_cols)} sayısal öznitelik içeriyor. Lütfen modeli yeniden eğitin."
+        )
+
+    saved_num_cols = mcfg.get("num_cols")
+    if saved_num_cols is not None and list(saved_num_cols) != expected_num_cols:
+        raise ModelCompatibilityError(
+            "Kayıtlı modelin sayısal öznitelik listesi mevcut işlenmiş veriyle eşleşmiyor. "
+            "Lütfen modeli yeniden eğitin."
+        )
+
+    saved_cat_dims = mcfg.get("cat_dims")
+    if saved_cat_dims is not None and list(saved_cat_dims) != expected_cat_dims:
+        raise ModelCompatibilityError(
+            f"Kayıtlı modelin kategorik boyutları ({saved_cat_dims}) mevcut işlenmiş veriyle "
+            f"({expected_cat_dims}) eşleşmiyor. Lütfen modeli yeniden eğitin."
+        )
+
+
 def compute_empirical_percentiles(
     scores: np.ndarray,
     val_scores: np.ndarray,
@@ -60,6 +91,8 @@ def compute_test_errors(
     stats_path = os.path.join(model_dir, "val_error_stats.npz")
     has_maha_stats = os.path.exists(stats_path)
 
+    _validate_model_compatibility(meta, mcfg)
+
     model = LSTMAutoencoder(
         num_dim=len(meta["num_cols"]),
         cat_dims=meta["cat_dims"],
@@ -68,9 +101,16 @@ def compute_test_errors(
         dropout=mcfg["dropout"],
         rnn_type=mcfg.get("rnn_type", "lstm"),
     )
-    model.load_state_dict(
-        torch.load(os.path.join(model_dir, "best_model.pt"), map_location="cpu", weights_only=True)
-    )
+    try:
+        model.load_state_dict(
+            torch.load(os.path.join(model_dir, "best_model.pt"), map_location="cpu", weights_only=True)
+        )
+    except RuntimeError as exc:
+        raise ModelCompatibilityError(
+            "Kayıtlı model ağırlıkları mevcut işlenmiş veri şemasıyla uyumsuz "
+            "(ön işleme öznitelikleri veya boyutları değişmiş olabilir). "
+            "Lütfen modeli yeniden eğitin."
+        ) from exc
     model.eval()
 
     test_loader = DataLoader(

@@ -146,6 +146,7 @@ def train_model(
 
     best_val_loss = float("inf")
     best_epoch = 0
+    best_state_dict: dict[str, torch.Tensor] | None = None
     best_val_errors = None
     best_val_last_residuals = None
     patience_counter = 0
@@ -202,10 +203,12 @@ def train_model(
         if is_best:
             best_val_loss = float(val_loss)
             best_epoch = epoch
+            best_state_dict = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
             best_val_errors = np.array(val_errors, dtype=np.float64)
             best_val_last_residuals = np.concatenate(val_last_residuals, axis=0)
             patience_counter = 0
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pt"))
         else:
             patience_counter += 1
 
@@ -216,11 +219,12 @@ def train_model(
             stopped_early = True
             break
 
-    if best_val_errors is None:
+    if best_val_errors is None or best_state_dict is None:
         raise RuntimeError(
             "Doğrulama kaybı tüm epoch'larda geçersiz (NaN/Inf) oldu; model kaydedilmedi."
         )
 
+    torch.save(best_state_dict, os.path.join(output_dir, "best_model.pt"))
     np.save(os.path.join(output_dir, "val_errors.npy"), best_val_errors)
     if best_val_last_residuals is not None:
         maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
@@ -231,6 +235,10 @@ def train_model(
         "num_layers": num_layers,
         "dropout": dropout,
         "rnn_type": model.rnn_type,
+        "num_dim": len(meta["num_cols"]),
+        "num_cols": list(meta["num_cols"]),
+        "cat_dims": list(meta["cat_dims"]),
+        "seq_len": meta.get("seq_len"),
         "grad_clip": float(grad_clip),
         "noise_std": float(noise_std),
         "use_lr_scheduler": bool(use_lr_scheduler),
