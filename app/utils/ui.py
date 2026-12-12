@@ -132,7 +132,12 @@ def render_kpi_metrics(metrics: dict) -> None:
     pr_auc_str = f"{metrics['pr_auc']:.4f}" if metrics["pr_auc"] is not None else "—"
     roc_auc_str = f"{metrics['roc_auc']:.4f}" if metrics["roc_auc"] is not None else "—"
     far_str = f"%{metrics['far'] * 100:.2f}"
-    status_str = "Tespit edildi" if metrics["detected"] else "Kaçırıldı"
+    has_ato = metrics["ato_idx"] is not None
+    status_str = (
+        "Tespit edildi"
+        if metrics["detected"]
+        else ("Kaçırıldı" if has_ato else "ATO yok")
+    )
     status_delta = (
         f"Skor {metrics['ato_score']:.4f} > Eşik {metrics['threshold']:.4f}"
         if metrics["ato_score"] is not None and metrics["detected"]
@@ -141,6 +146,9 @@ def render_kpi_metrics(metrics: dict) -> None:
             if metrics["ato_score"] is not None
             else "ATO etiketi yok"
         )
+    )
+    status_delta_color = (
+        "normal" if metrics["detected"] else ("inverse" if has_ato else "off")
     )
 
     ato_pct = metrics.get("ato_percentile")
@@ -157,7 +165,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             "ATO durumu",
             status_str,
             status_delta,
-            delta_color="normal" if metrics["detected"] else "inverse",
+            delta_color=status_delta_color,
             help=TERMS["ato_status"],
             border=True,
             height="stretch",
