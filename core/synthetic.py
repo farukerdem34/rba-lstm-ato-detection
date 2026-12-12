@@ -387,7 +387,7 @@ def _inject_ato_sequence(
     ato_idx = int(total_target * ato_position)
 
     pre_fail_map = {
-        "impossible_travel": 1,
+        "impossible_travel": 0,
         "credential_stuffing": 4,
         "new_device_night": 0,
         "bot_takeover": 4,
