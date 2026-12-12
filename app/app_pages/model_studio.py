@@ -596,7 +596,7 @@ def _render_evaluation_section(
             sigma = st.slider(
                 "Anomali eşiği katsayısı (σ)",
                 min_value=0.5,
-                max_value=6.0,
+                max_value=20.0,
                 value=float(st.session_state.sigma),
                 step=0.1,
                 help=TERMS["threshold_sigma"],
@@ -617,8 +617,8 @@ def _render_evaluation_section(
                     s_bounds = st.slider(
                         "Sigma (σ) aralığı",
                         min_value=0.5,
-                        max_value=6.0,
-                        value=(1.0, 5.0),
+                        max_value=20.0,
+                        value=(1.0, 10.0),
                         step=0.1,
                         key="bound_sigma_range",
                     )
@@ -822,6 +822,7 @@ def _render_evaluation_section(
                     eval_bundle["val_errors"],
                     eval_bundle["y_test"],
                     sampling=str(sweep_sampling),
+                    sigma_max=max(6.0, float(sigma), float(s_bounds[1])),
                 )
                 render_sigma_sensitivity(
                     sweep_df,

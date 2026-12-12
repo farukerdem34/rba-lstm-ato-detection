@@ -254,8 +254,10 @@ def compute_sigma_sweep(
     y_test: np.ndarray,
     sigmas: np.ndarray | None = None,
     sampling: str = "linear",
+    sigma_max: float = 20.0,
 ) -> pd.DataFrame:
     """Evaluate threshold sensitivity linearly in sigma or logarithmically over score range."""
+    eff_max = max(1.0, float(sigma_max))
     if sampling == "log":
         raw_rows = compute_threshold_sweep(
             test_errors,
@@ -263,18 +265,20 @@ def compute_sigma_sweep(
             y_test,
             sampling="log",
             sigma_min=0.5,
-            sigma_max=6.0,
+            sigma_max=eff_max,
             steps=24,
         )
     elif sigmas is None:
+        linear_steps = max(23, int(round((eff_max - 0.5) / 0.25)) + 1)
+        linear_steps = min(linear_steps, 60)
         raw_rows = compute_threshold_sweep(
             test_errors,
             val_errors,
             y_test,
             sampling="linear",
             sigma_min=0.5,
-            sigma_max=6.0,
-            steps=23,
+            sigma_max=eff_max,
+            steps=linear_steps,
         )
     else:
         sig_arr = np.asarray(sigmas, dtype=np.float64)
