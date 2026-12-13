@@ -486,3 +486,36 @@ def test_cli_rejects_invalid_adaptive_window_and_chart_log_adaptive(
     assert len(opt["series"]) == 2
     assert (opt["dataset"]["source"]["score"] >= 1e-6).all()
     assert (opt["dataset"]["source"]["threshold"] >= 1e-6).all()
+
+
+@pytest.mark.parametrize("adaptive_threshold", [True, False])
+def test_mahalanobis_activates_after_short_warmup_without_block_deadlock(
+    siem_user_workspace: dict[str, str],
+    adaptive_threshold: bool,
+) -> None:
+    """Mahalanobis must backfill its baseline on activation instead of comparing against MSE thresholds."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.01,
+        seed=42,
+        sigma=3.0,
+        scoring_mode="mahalanobis",
+        adaptive_threshold=adaptive_threshold,
+    )
+    source = ParquetReplaySource(siem_user_workspace["parquet"], replay_all=True)
+    sink = InMemorySink()
+    engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
+
+    emitted = engine.run_all(max_events=80)
+    assert emitted == 80
+    assert detector.has_mahalanobis_stats
+
+    maha_alerts = [a for a in sink.alerts if a.scoring_mode == "mahalanobis"]
+    assert len(maha_alerts) >= 15
+    allow_count = sum(1 for a in maha_alerts if a.tier == "ALLOW")
+    assert allow_count >= len(maha_alerts) // 2
+

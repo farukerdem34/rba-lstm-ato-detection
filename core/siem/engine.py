@@ -22,6 +22,7 @@ from core.evaluate import compute_empirical_percentiles
 from core.explain import explain_window
 from core.model import LSTMAutoencoder
 from core.preprocess import build_features, load_sorted_user_parquet
+from core.train import _fit_mahalanobis_stats
 from core.siem.adapters import AlertSink, EventSource, ParquetReplaySource
 from core.siem.features import StreamFeatureState
 from core.siem.schema import LoginEvent, SIEMAlert
@@ -368,17 +369,20 @@ class StreamingDetector:
         return raw_feats, raw_num, scaled_num, cat_vec
 
     def _update_mahalanobis_stats(self) -> None:
-        if len(self._res_buffer) < len(self.num_cols) + 2:
+        if len(self._res_buffer) < 10:
             return
         mat = np.stack(self._res_buffer, axis=0).astype(np.float64)
-        mu = np.mean(mat, axis=0)
-        cov = np.cov(mat, rowvar=False) + 1e-3 * np.eye(mat.shape[1], dtype=np.float64)
-        try:
-            self._maha_mu = mu
-            self._maha_precision = np.linalg.inv(cov)
-        except np.linalg.LinAlgError:
-            self._maha_mu = None
-            self._maha_precision = None
+        stats = _fit_mahalanobis_stats(mat, reg_eps=1e-3)
+        self._maha_mu = stats["mu"]
+        self._maha_precision = stats["precision"]
+
+        # Backfill Mahalanobis baseline on first activation so scores are never compared against MSE thresholds
+        if not self._adaptive_maha_buffer:
+            for d in stats["val_mahalanobis"]:
+                if math.isfinite(float(d)):
+                    self._adaptive_maha_buffer.append(float(d))
+            if len(self._calibrated_maha_errors) == 0 and self._adaptive_maha_buffer:
+                self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
 
     def _maha_distance(self, last_res: np.ndarray) -> float | None:
         if self._maha_mu is None or self._maha_precision is None:
@@ -482,9 +486,12 @@ class StreamingDetector:
             last_res = (recon[0, -1, :] - x_num_t[0, -1, :]).numpy().astype(np.float64)
             last_sq_err = last_res ** 2
 
+        has_maha_baseline = (
+            len(self._adaptive_maha_buffer) >= 5 or len(self._calibrated_maha_errors) >= 5
+        )
         effective_mode = self.scoring_mode
         maha_score = self._maha_distance(last_res) if effective_mode == "mahalanobis" else None
-        if effective_mode == "mahalanobis" and maha_score is not None:
+        if effective_mode == "mahalanobis" and maha_score is not None and has_maha_baseline:
             score = maha_score
         else:
             effective_mode = "mse"
@@ -545,14 +552,17 @@ class StreamingDetector:
                     self._adaptive_mse_buffer.append(mse_score)
                     self._res_buffer.append(last_res)
             else:
-                if self.adaptive_threshold and math.isfinite(mse_score):
-                    self._adaptive_mse_buffer.append(mse_score)
+                if math.isfinite(mse_score) and (self.adaptive_threshold or not self.has_mahalanobis_stats):
+                    if self.adaptive_threshold:
+                        self._adaptive_mse_buffer.append(mse_score)
                     self._res_buffer.append(last_res)
                     self._normal_updates_since_maha += 1
-                    if self._normal_updates_since_maha >= 5:
+                    if self._normal_updates_since_maha >= 5 or (
+                        not self.has_mahalanobis_stats and len(self._res_buffer) >= 10
+                    ):
                         self._update_mahalanobis_stats()
                         self._normal_updates_since_maha = 0
-                    if maha_score is not None and math.isfinite(maha_score):
+                    if self.adaptive_threshold and maha_score is not None and math.isfinite(maha_score):
                         self._adaptive_maha_buffer.append(maha_score)
 
         if phase == "WARMUP" and self._event_counter == self.warmup_events - 1:
