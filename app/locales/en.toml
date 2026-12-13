@@ -525,6 +525,7 @@ progress_text = "Replayed {replayed} / {total} events · Queued injections: {que
 kpi_processed = "Processed events"
 kpi_alerts = "High alerts (ALERT/BLOCK)"
 kpi_mfa = "MFA challenges"
+kpi_threshold = "Current ALERT threshold"
 kpi_latency = "Avg latency"
 kpi_latest_tier = "Latest tier"
 empty_stream_hint = "Press Play, Step (+1), or inject a live attack event to start the SIEM simulation."

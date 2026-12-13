@@ -525,6 +525,7 @@ progress_text = "Oynatılan: {replayed} / {total} olay · Kuyruktaki enjeksiyon:
 kpi_processed = "İşlenen olay"
 kpi_alerts = "Yüksek alarm (ALERT/BLOCK)"
 kpi_mfa = "MFA doğrulaması"
+kpi_threshold = "Güncel ALERT eşiği"
 kpi_latency = "Ort. gecikme"
 kpi_latest_tier = "Son kademe"
 empty_stream_hint = "SIEM simülasyonunu başlatmak için Başlat, Adım (+1) veya canlı saldırı enjeksiyon butonlarından birine basın."

@@ -176,10 +176,7 @@ class StreamingDetector:
             enable_rule_escalation=self.enable_rule_escalation,
         )
 
-    @property
-    def tier_thresholds(self) -> dict[str, float]:
-        """Return active numeric score thresholds for MFA, ALERT, and BLOCK."""
-        val_errs = self.active_val_errors
+    def _thresholds_for(self, val_errs: np.ndarray) -> dict[str, float]:
         cfg = self.decision_config
         if cfg.mode == "percentile":
             return {
@@ -194,6 +191,16 @@ class StreamingDetector:
             "ALERT": mean + cfg.sigma_alert * std,
             "BLOCK": mean + cfg.sigma_block * std,
         }
+
+    @property
+    def tier_thresholds(self) -> dict[str, float]:
+        """Return active numeric score thresholds for MFA, ALERT, and BLOCK."""
+        return self._thresholds_for(self.active_val_errors)
+
+    @property
+    def static_alert_threshold(self) -> float:
+        """Return static validation-only ALERT threshold for adaptive drift comparison."""
+        return self._thresholds_for(self._static_val_errors())["ALERT"]
 
     @property
     def last_timestamp(self) -> datetime:

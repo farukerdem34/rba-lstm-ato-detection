@@ -367,10 +367,11 @@ def render_siem_live_timeline(
 
     series_list: list[dict] = [series_item]
     if has_thr_col:
+        last_thr = float(stream_df["threshold"].iloc[-1])
         series_list.append(
             {
                 "type": "line",
-                "name": t("siem.adaptive_threshold_series"),
+                "name": f"{t('siem.adaptive_threshold_series')} ({last_thr:.4f})",
                 "showSymbol": False,
                 "lineStyle": {"type": "dashed", "width": 2, "color": "#DC2626"},
                 "itemStyle": {"color": "#DC2626"},
@@ -380,8 +381,9 @@ def render_siem_live_timeline(
 
     option = {
         "animation": False,
+        "legend": {"show": True, "top": 0},
         "tooltip": {"trigger": "axis"},
-        "grid": {"left": 60, "right": 36, "top": 28, "bottom": 42},
+        "grid": {"left": 60, "right": 36, "top": 34, "bottom": 42},
         "dataset": {"source": chart_df},
         "xAxis": {
             "type": "category",

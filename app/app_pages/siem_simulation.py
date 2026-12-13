@@ -464,13 +464,19 @@ def _render_live_soc_dashboard() -> None:
     n_mfa = sum(1 for a in alerts if a.tier == "MFA")
     avg_ms = (sum(a.inference_ms for a in alerts) / total_proc) if total_proc else 0.0
     latest_tier = alerts[-1].tier if alerts else "-"
+    cur_thr = engine.detector.tier_thresholds["ALERT"]
+    thr_delta: str | None = None
+    if engine.detector.adaptive_threshold:
+        delta_val = cur_thr - engine.detector.static_alert_threshold
+        thr_delta = f"{delta_val:+.4f}"
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric(t("siem.kpi_processed"), f"{total_proc}")
     k2.metric(t("siem.kpi_alerts"), f"{n_high}")
     k3.metric(t("siem.kpi_mfa"), f"{n_mfa}")
-    k4.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
-    k5.metric(t("siem.kpi_latest_tier"), latest_tier)
+    k4.metric(t("siem.kpi_threshold"), f"{cur_thr:.4f}", delta=thr_delta, delta_color="off")
+    k5.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
+    k6.metric(t("siem.kpi_latest_tier"), latest_tier)
 
     if not alerts:
         st.info(t("siem.empty_stream_hint"), icon=":material/sensors:")
