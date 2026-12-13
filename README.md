@@ -35,7 +35,8 @@ Detailed guides live in the `docs/` directory:
 
 - [**Architecture**](docs/architecture.md) — 3-part modular design (`core/`, `cli/`, `app/`), dependency rules, file layout, and artifact isolation.
 - [**ML Methodology & Data Integrity**](docs/ml-methodology.md) — Causal feature engineering, chronological splitting, LSTM/GRU model architecture, evaluation metrics, and auto-tuning.
-- [**CLI Reference**](docs/cli-reference.md) — Command and flag documentation for `extract`, `synthetic`, `preprocess`, `train`, `evaluate`, and `simulate`.
+- [**CLI Reference**](docs/cli-reference.md) — Command and flag documentation for `extract`, `synthetic`, `preprocess`, `train`, `evaluate`, `model`, `benchmark`, and `simulate`.
+- [**Benchmarks & Drift Study**](docs/benchmarks.md) — Measured SIEM latency/throughput (p50/p95/p99, EPS), per-scenario batch + SIEM eval breakdown, and behavioral drift study.
 - [**Streamlit Application**](docs/streamlit-app.md) — Interactive Model Studio, Data Explorer, and SIEM Simulation workflows.
 
 ## Dataset
