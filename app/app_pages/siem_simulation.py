@@ -66,6 +66,10 @@ def _ensure_engine(
     enable_rule_escalation: bool,
     adaptive_threshold: bool,
     adaptive_window: int,
+    threshold_clamp_min: float,
+    threshold_clamp_max: float,
+    fn_ttl: int,
+    feedback_lr_scale: float,
     auto_soc_analyst: bool,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
     meta_path = os.path.join(siem_dir, "siem_meta.json")
@@ -90,6 +94,10 @@ def _ensure_engine(
             enable_rule_escalation=enable_rule_escalation,
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
+            threshold_clamp_min=threshold_clamp_min,
+            threshold_clamp_max=threshold_clamp_max,
+            fn_ttl=fn_ttl,
+            feedback_lr_scale=feedback_lr_scale,
         )
 
         st.session_state.siem_engine = engine
@@ -107,6 +115,10 @@ def _ensure_engine(
             enable_rule_escalation=enable_rule_escalation,
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
+            threshold_clamp_min=threshold_clamp_min,
+            threshold_clamp_max=threshold_clamp_max,
+            fn_ttl=fn_ttl,
+            feedback_lr_scale=feedback_lr_scale,
         )
         engine.auto_soc_analyst = bool(auto_soc_analyst)
     return engine, sink
@@ -318,6 +330,55 @@ with st.container(border=True):
             )
         )
 
+    with st.expander(t("siem.guardrails_title"), expanded=False):
+        g1, g2, g3, g4 = st.columns(4)
+        with g1:
+            threshold_clamp_min = float(
+                st.number_input(
+                    t("siem.clamp_min_label"),
+                    min_value=0.1,
+                    max_value=1.0,
+                    value=0.5,
+                    step=0.1,
+                    disabled=not adaptive_threshold,
+                    key="siem_clamp_min",
+                )
+            )
+        with g2:
+            threshold_clamp_max = float(
+                st.number_input(
+                    t("siem.clamp_max_label"),
+                    min_value=max(1.0, threshold_clamp_min),
+                    max_value=10.0,
+                    value=3.0,
+                    step=0.25,
+                    disabled=not adaptive_threshold,
+                    key="siem_clamp_max",
+                )
+            )
+        with g3:
+            fn_ttl = int(
+                st.number_input(
+                    t("siem.fn_ttl_label"),
+                    min_value=0,
+                    max_value=200,
+                    value=20,
+                    step=5,
+                    key="siem_fn_ttl",
+                )
+            )
+        with g4:
+            feedback_lr_scale = float(
+                st.number_input(
+                    t("siem.feedback_lr_scale_label"),
+                    min_value=0.1,
+                    max_value=2.0,
+                    value=0.5,
+                    step=0.1,
+                    key="siem_feedback_lr_scale",
+                )
+            )
+
     engine, sink = _ensure_engine(
         selected_parquet,
         siem_dir,
@@ -329,6 +390,10 @@ with st.container(border=True):
         enable_rule_escalation=enable_rules,
         adaptive_threshold=adaptive_threshold,
         adaptive_window=adaptive_window,
+        threshold_clamp_min=threshold_clamp_min,
+        threshold_clamp_max=threshold_clamp_max,
+        fn_ttl=fn_ttl,
+        feedback_lr_scale=feedback_lr_scale,
         auto_soc_analyst=auto_soc_analyst,
     )
 

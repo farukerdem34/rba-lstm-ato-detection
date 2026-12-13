@@ -87,6 +87,30 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Rolling baseline window size when adaptive thresholding is enabled (default: 100)",
     )
     parser.add_argument(
+        "--threshold-clamp-min",
+        type=float,
+        default=0.5,
+        help="Lower adaptive threshold multiplier relative to static post-warmup anchor (default: 0.5)",
+    )
+    parser.add_argument(
+        "--threshold-clamp-max",
+        type=float,
+        default=3.0,
+        help="Upper adaptive threshold multiplier relative to static post-warmup anchor (default: 3.0)",
+    )
+    parser.add_argument(
+        "--fn-ttl",
+        type=int,
+        default=20,
+        help="Normal online steps before an analyst-tagged FN margin window expires (default: 20)",
+    )
+    parser.add_argument(
+        "--feedback-lr-scale",
+        type=float,
+        default=0.5,
+        help="Learning rate multiplier applied during SOC analyst feedback updates (default: 0.5)",
+    )
+    parser.add_argument(
         "--speed",
         type=float,
         default=0.0,
@@ -116,6 +140,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> dict:
     if args.adaptive_window < 10:
         raise SystemExit("--adaptive-window must be >= 10.")
+    if args.threshold_clamp_min <= 0.0 or args.threshold_clamp_max < args.threshold_clamp_min:
+        raise SystemExit("--threshold-clamp-min must be > 0 and <= --threshold-clamp-max.")
+    if args.fn_ttl < 0:
+        raise SystemExit("--fn-ttl must be >= 0.")
+    if args.feedback_lr_scale <= 0.0:
+        raise SystemExit("--feedback-lr-scale must be > 0.")
 
     summary = run_siem_simulation(
         args.parquet,
@@ -135,6 +165,10 @@ def run(args: argparse.Namespace) -> dict:
         enable_rule_escalation=not args.no_rule_escalation,
         adaptive_threshold=args.adaptive_threshold,
         adaptive_window=args.adaptive_window,
+        threshold_clamp_min=args.threshold_clamp_min,
+        threshold_clamp_max=args.threshold_clamp_max,
+        fn_ttl=args.fn_ttl,
+        feedback_lr_scale=args.feedback_lr_scale,
         speed=args.speed,
         inject=args.inject,
         max_events=args.max_events,
