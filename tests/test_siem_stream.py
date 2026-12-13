@@ -691,4 +691,83 @@ def test_purging_all_replay_windows_clears_stale_baselines(
     assert detector.tier_thresholds["ALERT"] == 0.0
 
 
+def test_auto_soc_analyst_tags_fp_and_fn_during_replay(
+    siem_user_workspace: dict[str, str],
+) -> None:
+    """Automated SOC analyst inspects ground-truth post-scoring to auto-tag FP and FN without leaking labels to inference."""
+    from dataclasses import replace
+
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
+
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.01,
+        seed=42,
+        sigma=3.0,
+        enable_rule_escalation=True,
+    )
+    sink = InMemorySink()
+    engine = SIEMSimulationEngine(
+        source=source,
+        detector=detector,
+        sinks=[sink],
+        auto_soc_analyst=True,
+    )
+
+    # Warmup events must stay default even with auto_soc_analyst=True
+    engine.run_all(max_events=siem_meta["warmup_events"])
+    assert all(a.analyst_tag == "default" for a in sink.alerts)
+
+    # 1. Benign event that triggers ALERT/BLOCK (false positive) -> auto-tagged FP & admitted to replay
+    fp_event = replace(
+        SyntheticAttackFactory.impossible_travel(
+            user_id=source.user_id,
+            last_timestamp=detector.last_timestamp,
+            home_country=detector.home_country,
+        )[0],
+        source="replay",
+        ground_truth_ato=False,
+        is_attack_ip=False,
+    )
+    engine.inject(fp_event)
+    fp_alert = engine.step()
+    assert fp_alert is not None
+    assert fp_alert.tier in ("ALERT", "BLOCK")
+    assert fp_alert.analyst_tag == "false_positive"
+    assert fp_alert.model_updated is True
+    assert fp_alert.train_loss is not None
+    assert sink.alerts[-1].analyst_tag == "false_positive"
+    assert any(w[0] == fp_alert.event_index for w in detector._replay_windows)
+
+    # 2. Normal-looking event with ground_truth_ato=True scored as ALLOW (false negative) -> auto-tagged FN & purged
+    next_normal = source.next_event()
+    assert next_normal is not None
+    fn_event = replace(next_normal, ground_truth_ato=True, is_attack_ip=False)
+    engine.inject(fn_event)
+    fn_alert = engine.step()
+    assert fn_alert is not None
+    assert fn_alert.tier == "ALLOW"
+    assert fn_alert.analyst_tag == "false_negative"
+    assert sink.alerts[-1].analyst_tag == "false_negative"
+    assert not any(w[0] == fn_alert.event_index for w in detector._replay_windows)
+    assert any(w[0] == fn_alert.event_index for w in detector._attack_windows)
+
+    # 3. True positive (injected attack caught as ALERT/BLOCK) -> stays default
+    tp_ev = SyntheticAttackFactory.bot_legacy_ua(
+        user_id=source.user_id,
+        last_timestamp=detector.last_timestamp,
+        home_country=detector.home_country,
+    )
+    engine.inject(tp_ev)
+    tp_alert = engine.step()
+    assert tp_alert is not None
+    assert tp_alert.tier in ("ALERT", "BLOCK")
+    assert tp_alert.analyst_tag == "default"
+
+
 

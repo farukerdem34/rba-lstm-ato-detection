@@ -7,6 +7,7 @@ import math
 import os
 import time
 from collections import Counter, deque
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TextIO
@@ -751,11 +752,13 @@ class SIEMSimulationEngine:
         sinks: Sequence[AlertSink] = (),
         *,
         populate_window_on_warmup: bool = True,
+        auto_soc_analyst: bool = False,
     ) -> None:
         self.source = source
         self.detector = detector
         self.sinks: list[AlertSink] = list(sinks)
         self.populate_window_on_warmup = bool(populate_window_on_warmup)
+        self.auto_soc_analyst: bool = bool(auto_soc_analyst)
         self._injection_queue: deque[LoginEvent] = deque()
         self.warmup_count: int = 0
         self.processed_count: int = 0
@@ -795,6 +798,24 @@ class SIEMSimulationEngine:
             self._injection_queue.append(ev)
         return len(events)
 
+    @staticmethod
+    def _simulate_soc_verdict(alert: SIEMAlert) -> str:
+        """Simulate a SOC analyst with full post-hoc ground truth (never exposed to the model at inference)."""
+        ev = alert.event
+        has_label = (
+            ev.ground_truth_ato is not None
+            or ev.is_attack_ip is not None
+            or ev.source == "injected"
+        )
+        if not has_label:
+            return "default"
+        is_attack = bool(ev.ground_truth_ato) or bool(ev.is_attack_ip) or ev.source == "injected"
+        if is_attack and alert.tier == "ALLOW":
+            return "false_negative"
+        if (not is_attack) and alert.tier in ("ALERT", "BLOCK"):
+            return "false_positive"
+        return "default"
+
     def step(self) -> SIEMAlert | None:
         """Process exactly one event (injected first, else next from EventSource) and emit to sinks."""
         if not self._warmed_up:
@@ -810,6 +831,17 @@ class SIEMSimulationEngine:
 
         alert = self.detector.score_event(event)
         self.processed_count += 1
+        if self.auto_soc_analyst and alert.phase == "MONITORING":
+            tag = self._simulate_soc_verdict(alert)
+            if tag != "default":
+                fb = self.detector.record_feedback(alert.event_index, tag)
+                fb_loss = fb["train_loss"]
+                alert = replace(
+                    alert,
+                    analyst_tag=tag,
+                    model_updated=alert.model_updated or fb_loss is not None,
+                    train_loss=fb_loss if fb_loss is not None else alert.train_loss,
+                )
         for sink in self.sinks:
             sink.emit(alert)
         return alert
@@ -869,6 +901,7 @@ def create_siem_session(
     *,
     extra_sinks: Sequence[AlertSink] = (),
     max_memory_events: int | None = None,
+    auto_soc_analyst: bool = False,
     **detector_kwargs: Any,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
     """Wire a fresh StreamingDetector, ParquetReplaySource, InMemorySink, and SIEMSimulationEngine."""
@@ -879,6 +912,7 @@ def create_siem_session(
         source=source,
         detector=detector,
         sinks=[mem_sink, *extra_sinks],
+        auto_soc_analyst=auto_soc_analyst,
     )
     return engine, mem_sink
 
