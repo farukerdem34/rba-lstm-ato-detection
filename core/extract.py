@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 
+from collections.abc import Sequence
+
 import kagglehub
+import numpy as np
 import polars as pl
 
 
@@ -58,15 +61,24 @@ def list_all_user_ids(csv_path: str) -> pl.Series:
 
 
 def select_random_user_id(
-    csv_path: str,
+    csv_path: str | None = None,
     seed: int | None = None,
+    *,
+    user_ids: pl.Series | np.ndarray | Sequence[int] | None = None,
 ) -> int:
-    user_ids = list_all_user_ids(csv_path)
-    if user_ids.is_empty():
+    if user_ids is None:
+        if not csv_path:
+            raise ValueError("csv_path veya user_ids belirtilmelidir.")
+        ids_arr = list_all_user_ids(csv_path).to_numpy()
+    elif isinstance(user_ids, pl.Series):
+        ids_arr = user_ids.to_numpy()
+    else:
+        ids_arr = np.asarray(user_ids)
+    if ids_arr.size == 0:
         raise ValueError("CSV dosyasında geçerli bir User ID bulunamadı.")
     if seed is not None:
-        user_ids = user_ids.sort()
-    return int(user_ids.sample(n=1, seed=seed).item())
+        ids_arr = np.sort(ids_arr)
+    return int(np.random.default_rng(seed).choice(ids_arr))
 
 
 def extract_user_sessions(

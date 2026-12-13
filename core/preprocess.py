@@ -17,6 +17,40 @@ _AUTO_UA_REGEX = (
     r"selenium|playwright|puppeteer|scrapy|go-http-client|httpie|libwww-perl)"
 )
 
+BASE_NUM_COLS: tuple[str, ...] = (
+    "is_private_ip",
+    "Login Successful",
+    "hour_sin",
+    "hour_cos",
+    "weekday_sin",
+    "weekday_cos",
+    "is_weekend",
+    "causal_hour_zscore",
+    "log_time_delta",
+    "country_changed",
+    "asn_changed",
+    "device_changed",
+    "prev_login_failed",
+    "fast_country_switch",
+    "recent_fail_rate_5",
+    "is_legacy_or_auto_ua",
+    "log_login_count_1h",
+    "log_login_count_24h",
+    "log_failed_count_1h",
+    "log_failed_count_24h",
+    "log_distinct_ip_24h",
+    "log_distinct_country_24h",
+)
+CAT_COLS: tuple[str, ...] = ("Country", "ASN", "Device Type", "browser_family", "os_family")
+
+
+def get_feature_columns(df: pl.DataFrame) -> tuple[list[str], list[str]]:
+    """Return the ordered (num_cols, cat_cols) model feature lists for an engineered DataFrame."""
+    num_cols = list(BASE_NUM_COLS) + [
+        c for c in df.columns if c.startswith("is_new_") or c.startswith("hist_freq_")
+    ]
+    return num_cols, list(CAT_COLS)
+
 
 def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
     """Strictly causal (t' < t) circular hour deviation Z-score in [0, 6]."""
@@ -344,26 +378,15 @@ def run_preprocessing(
         if test_df.is_empty():
             test_df = df.slice(len(df) - 1, 1)
 
-    num_cols = [
-        "is_private_ip", "Login Successful", "hour_sin", "hour_cos",
-        "weekday_sin", "weekday_cos", "is_weekend", "causal_hour_zscore",
-        "log_time_delta", "country_changed",
-        "asn_changed", "device_changed", "prev_login_failed",
-        "fast_country_switch", "recent_fail_rate_5", "is_legacy_or_auto_ua",
-        "log_login_count_1h", "log_login_count_24h",
-        "log_failed_count_1h", "log_failed_count_24h",
-        "log_distinct_ip_24h", "log_distinct_country_24h",
-    ] + [c for c in df.columns if c.startswith("is_new_") or c.startswith("hist_freq_")]
-
-    cat_cols = ["Country", "ASN", "Device Type", "browser_family", "os_family"]
+    num_cols, cat_cols = get_feature_columns(df)
 
     scaler = StandardScaler()
     scaler.fit(train_df[num_cols].to_numpy())
 
     vocab = {col: {"<UNK>": 0} for col in cat_cols}
     for col in cat_cols:
-        for i, val in enumerate(train_df[col].unique().to_list(), start=1):
-            vocab[col][str(val)] = i
+        for i, val in enumerate(train_df[col].cast(pl.String).unique().sort().to_list(), start=1):
+            vocab[col][val] = i
 
     def transform_split(
         split_df: pl.DataFrame,

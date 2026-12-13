@@ -132,6 +132,11 @@ def test_scaler_persisted_in_json_without_pickle(tmp_path: Path) -> None:
     restored = scaler.inverse_transform(sample)
     assert np.allclose(restored[0], meta["scaler_mean"])
 
+    # Categorical vocab keys (after <UNK>) must be deterministically sorted
+    for col, mapping in meta["vocab"].items():
+        non_unk = [k for k in mapping if k != "<UNK>"]
+        assert non_unk == sorted(non_unk), f"Unsorted vocab for {col}"
+
 
 def test_train_model_guards_zero_epochs_and_non_finite_loss(tmp_path: Path) -> None:
     _, pq_path = generate_synthetic_user(

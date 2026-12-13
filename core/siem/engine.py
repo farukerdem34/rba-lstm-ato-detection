@@ -21,7 +21,7 @@ from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
 from core.explain import explain_window
 from core.model import LSTMAutoencoder
-from core.preprocess import build_features, load_sorted_user_parquet
+from core.preprocess import build_features, get_feature_columns, load_sorted_user_parquet
 from core.train import _fit_mahalanobis_stats
 from core.siem.adapters import (
     AlertSink,
@@ -33,33 +33,6 @@ from core.siem.adapters import (
 )
 from core.siem.features import StreamFeatureState
 from core.siem.schema import LoginEvent, SIEMAlert
-
-_BASE_NUM_COLS: list[str] = [
-    "is_private_ip",
-    "Login Successful",
-    "hour_sin",
-    "hour_cos",
-    "weekday_sin",
-    "weekday_cos",
-    "is_weekend",
-    "causal_hour_zscore",
-    "log_time_delta",
-    "country_changed",
-    "asn_changed",
-    "device_changed",
-    "prev_login_failed",
-    "fast_country_switch",
-    "recent_fail_rate_5",
-    "is_legacy_or_auto_ua",
-    "log_login_count_1h",
-    "log_login_count_24h",
-    "log_failed_count_1h",
-    "log_failed_count_24h",
-    "log_distinct_ip_24h",
-    "log_distinct_country_24h",
-]
-_CAT_COLS: list[str] = ["Country", "ASN", "Device Type", "browser_family", "os_family"]
-
 
 def preprocess_siem_stream(
     parquet_path: str,
@@ -88,9 +61,7 @@ def preprocess_siem_stream(
     )
 
     df = build_features(raw_df, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
-    num_cols = _BASE_NUM_COLS + [
-        c for c in df.columns if c.startswith("is_new_") or c.startswith("hist_freq_")
-    ]
+    num_cols, cat_cols = get_feature_columns(df)
 
     effective_warmup = max(1, min(int(warmup_events), total_rows))
     warmup_df = df.slice(0, effective_warmup)
@@ -99,10 +70,10 @@ def preprocess_siem_stream(
     scaler.fit(warmup_df.select(num_cols).to_numpy().astype(np.float64))
 
     vocab: dict[str, dict[str, int]] = {}
-    for col in _CAT_COLS:
+    for col in cat_cols:
         uniq = warmup_df[col].cast(pl.String).unique().sort().to_list()
         vocab[col] = {val: idx + 1 for idx, val in enumerate(uniq)}
-    cat_dims = [len(vocab[col]) + 1 for col in _CAT_COLS]
+    cat_dims = [len(vocab[col]) + 1 for col in cat_cols]
 
     siem_meta = {
         "input_parquet": os.path.abspath(parquet_path),
@@ -113,7 +84,7 @@ def preprocess_siem_stream(
         "fail_window": int(fail_window),
         "fast_switch_sec": int(fast_switch_sec),
         "num_cols": num_cols,
-        "cat_cols": list(_CAT_COLS),
+        "cat_cols": cat_cols,
         "cat_dims": cat_dims,
         "vocab": vocab,
         "scaler_mean": scaler.mean_.tolist(),

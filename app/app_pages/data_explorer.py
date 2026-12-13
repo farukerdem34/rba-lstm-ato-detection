@@ -2,7 +2,6 @@
 
 import os
 
-import numpy as np
 import polars as pl
 import streamlit as st
 
@@ -22,8 +21,9 @@ from app.utils.ui import card_header, render_parquet_selector
 from core.extract import (
     extract_user_sessions,
     resolve_csv_path,
+    select_random_user_id,
 )
-from core.preprocess import compute_split_indices
+from core.preprocess import compute_split_indices, get_feature_columns
 from core.synthetic import (
     SCENARIO_CHOICES,
     SYNTHESIZER_CHOICES,
@@ -99,7 +99,7 @@ with st.container(border=True):
                             all_user_ids = load_all_user_ids(csv_path)
                         if all_user_ids.size == 0:
                             raise ValueError(t("explorer.no_valid_uid_err"))
-                        target_uid = int(np.random.default_rng().choice(all_user_ids))
+                        target_uid = select_random_user_id(user_ids=all_user_ids)
                         mode_note = t("explorer.random_mode_note")
                     else:
                         try:
@@ -482,39 +482,9 @@ with st.container(border=True):
             alt=t("explorer.table_raw_alt"),
         )
     elif table_mode == "causal":
-        causal_cols = [
-            c
-            for c in feat_df.columns
-            if c
-            in (
-                "Login Timestamp",
-                "Country",
-                "ASN",
-                "Device Type",
-                "Is Account Takeover",
-                "is_weekend",
-                "causal_hour_zscore",
-                "is_legacy_or_auto_ua",
-            )
-            or c.startswith(
-                (
-                    "hour_",
-                    "weekday_",
-                    "log_time",
-                    "country_",
-                    "asn_",
-                    "device_",
-                    "prev_",
-                    "fast_",
-                    "recent_",
-                    "is_new_",
-                    "hist_freq_",
-                    "login_count_",
-                    "failed_count_",
-                    "distinct_",
-                )
-            )
-        ]
+        num_cols, cat_cols = get_feature_columns(feat_df)
+        context_cols = ["Login Timestamp", "Is Account Takeover"]
+        causal_cols = list(dict.fromkeys(c for c in [*context_cols, *cat_cols, *num_cols] if c in feat_df.columns))
         st.dataframe(
             feat_df.select(causal_cols).to_pandas(),
             hide_index=True,
