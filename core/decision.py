@@ -21,6 +21,13 @@ class AlertTier(IntEnum):
     BLOCK = 3
 
 
+TIER_LABELS_EN: dict[str, str] = {
+    "ALLOW": "ALLOW (Permit)",
+    "MFA": "MFA (Step-up Auth)",
+    "ALERT": "ALERT (Review)",
+    "BLOCK": "BLOCK (Deny)",
+}
+
 TIER_LABELS_TR: dict[AlertTier, str] = {
     AlertTier.ALLOW: "ALLOW (İzin Ver)",
     AlertTier.MFA: "MFA (Ek Doğrulama)",
@@ -33,13 +40,6 @@ RULE_LABELS_EN: dict[str, str] = {
     "fast_switch_new_country": "Rule: Impossible travel + new country",
     "high_fail_rate": "Rule: High failed login rate / brute-force signal",
     "legacy_ua_new_net": "Rule: Legacy OS or automation UA + new network",
-}
-
-RULE_LABELS_TR: dict[str, str] = {
-    "fast_switch_new_asn": "Kural: Kısa sürede ülke değişimi + yeni ASN ağı",
-    "fast_switch_new_country": "Kural: İmkansız seyahat + yeni ülke",
-    "high_fail_rate": "Kural: Yüksek başarısız giriş oranı / brute-force sinyali",
-    "legacy_ua_new_net": "Kural: Eski işletim sistemi veya otomasyon UA + yeni ağ",
 }
 
 

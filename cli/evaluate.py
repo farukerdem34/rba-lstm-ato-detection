@@ -11,22 +11,8 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.decision import (
-    RULE_LABELS_EN,
-    DecisionConfig,
-    build_feature_rows_from_scaled,
-    decide_batch,
-    summarize_decisions,
-)
-from core.evaluate import compute_test_errors, evaluate_predictions, save_anomaly_plot
-from core.explain import explain_all_windows, load_scaler
-
-_TIER_LABELS_EN: dict[str, str] = {
-    "ALLOW": "ALLOW (Permit)",
-    "MFA": "MFA (Step-up Auth)",
-    "ALERT": "ALERT (Review)",
-    "BLOCK": "BLOCK (Deny)",
-}
+from core.decision import RULE_LABELS_EN, TIER_LABELS_EN
+from core.evaluate import compute_test_errors, run_full_evaluation, save_anomaly_plot
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -65,26 +51,19 @@ def run(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         scoring_mode=args.scoring_mode,
     )
-    test_errors = eval_bundle["test_errors"]
-    val_errors = eval_bundle["val_errors"]
-    y_test = eval_bundle["y_test"]
-
-    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=args.sigma, f_beta=args.f_beta)
-    threshold = metrics["threshold"]
-
-    scaler = load_scaler(args.data_dir)
-    feature_rows = build_feature_rows_from_scaled(
-        eval_bundle["test_last_inputs"],
-        eval_bundle["meta"]["num_cols"],
-        scaler=scaler,
-    )
-    decision_cfg = DecisionConfig.from_sigma(
-        args.sigma,
-        mode=args.decision_mode,
+    metrics = run_full_evaluation(
+        eval_bundle,
+        sigma=args.sigma,
+        processed_dir=args.data_dir,
+        f_beta=args.f_beta,
+        decision_mode=args.decision_mode,
         enable_rule_escalation=not args.no_rule_escalation,
+        top_k=3,
     )
-    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
-    tier_summary = summarize_decisions(decisions)
+    test_errors = eval_bundle["test_errors"]
+    threshold = metrics["threshold"]
+    decisions = metrics["decisions"]
+    tier_summary = metrics["tier_summary"]
 
     print(f"Scoring Mode            : {eval_bundle['scoring_mode'].upper()}")
     print(f"Anomaly Threshold (Mean + {args.sigma}*Std): {threshold:.4f}")
@@ -97,7 +76,7 @@ def run(args: argparse.Namespace) -> None:
 
     if metrics["ato_idx"] is not None:
         ato_dec = decisions[metrics["ato_idx"]]
-        tier_label = _TIER_LABELS_EN.get(ato_dec["tier"], ato_dec["tier"])
+        tier_label = TIER_LABELS_EN.get(ato_dec["tier"], ato_dec["tier"])
         print("\n--- ATO DETECTION RESULTS ---")
         print(f"ATO Window Index        : {metrics['ato_idx']}")
         print(f"ATO Window Score        : {metrics['ato_score']:.4f}")
@@ -114,14 +93,7 @@ def run(args: argparse.Namespace) -> None:
             print(f"PR-AUC                  : {metrics['pr_auc']:.4f}")
             print(f"F2 / F0.5 Score         : {metrics['f2_score']:.4f} / {metrics['f05_score']:.4f}")
 
-        explanations = explain_all_windows(
-            eval_bundle["test_last_sq_errors"],
-            eval_bundle["meta"]["num_cols"],
-            test_last_inputs=eval_bundle["test_last_inputs"],
-            scaler=scaler,
-            top_k=3,
-        )
-        ato_reasons = explanations[metrics["ato_idx"]]
+        ato_reasons = metrics["explanations"][metrics["ato_idx"]]
         top_reasons_str = " · ".join(f"{r['feature']} ({r['share_pct']:.1f}%)" for r in ato_reasons[:3])
         print(f"Top Contributing (Top-3): {top_reasons_str}")
     else:

@@ -11,8 +11,9 @@ import polars as pl
 import pytest
 import torch
 
-from app.utils.artifacts import build_test_window_table, clear_model_artifacts
+from app.utils.artifacts import build_test_window_table
 from cli.main import main as cli_main
+from core.artifacts import clear_model_artifacts
 from core.autotune import find_optimal_sigma, suggest_preprocess_params
 from core.decision import (
     DecisionConfig,

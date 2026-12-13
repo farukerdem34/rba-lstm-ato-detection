@@ -144,10 +144,10 @@ def compute_test_errors(
                 f"Mahalanobis skorlaması için '{stats_path}' bulunamadı. "
                 "Lütfen modeli yeniden eğitin veya --scoring-mode mse kullanın."
             )
-        stats = np.load(stats_path)
-        mu = stats["mu"].astype(np.float64)
-        precision = stats["precision"].astype(np.float64)
-        val_errors = stats["val_mahalanobis"].astype(np.float64)
+        with np.load(stats_path) as stats:
+            mu = stats["mu"].astype(np.float64)
+            precision = stats["precision"].astype(np.float64)
+            val_errors = stats["val_mahalanobis"].astype(np.float64)
         diff = test_last_residuals - mu
         test_errors = np.maximum(np.einsum("ij,jk,ik->i", diff, precision, diff), 0.0)
     else:
@@ -305,6 +305,164 @@ def compute_threshold_sweep(
             sigmas, thresholds, far_arr, tp_arr, flagged_arr, f2_arr, f05_arr
         )
     ]
+
+
+def compute_sigma_sweep_rows(
+    test_errors: np.ndarray,
+    val_errors: np.ndarray,
+    y_test: np.ndarray,
+    *,
+    sigmas: np.ndarray | None = None,
+    sampling: str = "linear",
+    sigma_max: float = 20.0,
+) -> list[dict]:
+    """Compute threshold sensitivity rows with automatic step sizing for linear, log, or custom grids."""
+    eff_max = max(1.0, float(sigma_max))
+    if sampling == "log":
+        return compute_threshold_sweep(
+            test_errors,
+            val_errors,
+            y_test,
+            sampling="log",
+            sigma_min=0.5,
+            sigma_max=eff_max,
+            steps=24,
+        )
+    if sigmas is None:
+        linear_steps = min(60, max(23, int(round((eff_max - 0.5) / 0.25)) + 1))
+        return compute_threshold_sweep(
+            test_errors,
+            val_errors,
+            y_test,
+            sampling="linear",
+            sigma_min=0.5,
+            sigma_max=eff_max,
+            steps=linear_steps,
+        )
+    sig_arr = np.asarray(sigmas, dtype=np.float64)
+    return compute_threshold_sweep(
+        test_errors,
+        val_errors,
+        y_test,
+        sampling="linear",
+        sigma_min=float(np.min(sig_arr)),
+        sigma_max=float(np.max(sig_arr)),
+        steps=max(2, len(sig_arr)),
+    )
+
+
+def run_full_evaluation(
+    eval_bundle: dict,
+    sigma: float = 3.0,
+    *,
+    processed_dir: str | None = None,
+    f_beta: float = 2.0,
+    decision_mode: str = "sigma",
+    enable_rule_escalation: bool = True,
+    top_k: int = 3,
+) -> dict:
+    """Run metrics, 4-tier RBA decisions, and top-k feature explanations from an evaluation bundle."""
+    from core.decision import (
+        DecisionConfig,
+        build_feature_rows_from_scaled,
+        decide_batch,
+        summarize_decisions,
+    )
+    from core.explain import explain_all_windows, load_scaler
+
+    test_errors = eval_bundle["test_errors"]
+    val_errors = eval_bundle["val_errors"]
+    y_test = eval_bundle["y_test"]
+    meta = eval_bundle["meta"]
+    num_cols = meta["num_cols"]
+
+    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma, f_beta=f_beta)
+    scaler = load_scaler(processed_dir) if processed_dir else None
+    feature_rows = build_feature_rows_from_scaled(
+        eval_bundle["test_last_inputs"],
+        num_cols,
+        scaler=scaler,
+    )
+    decision_cfg = DecisionConfig.from_sigma(
+        sigma,
+        mode=decision_mode,
+        enable_rule_escalation=enable_rule_escalation,
+    )
+    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
+    explanations = explain_all_windows(
+        eval_bundle["test_last_sq_errors"],
+        num_cols,
+        test_last_inputs=eval_bundle["test_last_inputs"],
+        scaler=scaler,
+        top_k=top_k,
+    )
+
+    metrics["decisions"] = decisions
+    metrics["tier_summary"] = summarize_decisions(decisions)
+    metrics["explanations"] = explanations
+    metrics["scoring_mode"] = eval_bundle.get("scoring_mode", "mse")
+    return metrics
+
+
+def align_test_window_context(
+    meta: dict,
+    n_windows: int,
+    *,
+    raw_df=None,
+):
+    """Return raw end-of-window session metadata aligned to the n_windows test windows, or None."""
+    import polars as pl
+
+    from core.preprocess import build_features, compute_split_indices, ensure_datetime_timestamp
+
+    if raw_df is None:
+        input_parquet = meta.get("input_parquet")
+        if not input_parquet or not os.path.isfile(input_parquet):
+            return None
+        raw_df = pl.read_parquet(input_parquet)
+
+    seq_len = int(meta.get("seq_len", 10))
+    splits = meta.get("splits")
+    if splits is None:
+        feat_df = build_features(
+            raw_df,
+            fail_window=int(meta.get("fail_window", 5)),
+            fast_switch_sec=int(meta.get("fast_switch_sec", 7200)),
+        )
+        splits = compute_split_indices(
+            feat_df,
+            seq_len=seq_len,
+            train_ratio=float(meta.get("train_ratio", 0.8)),
+            test_buffer=int(meta.get("test_buffer", 30)),
+        )
+
+    val_end_idx = int(splits["val_end_idx"])
+    sorted_raw = ensure_datetime_timestamp(raw_df)
+    test_slice_start = val_end_idx + seq_len - 1
+    if test_slice_start + n_windows <= sorted_raw.height:
+        test_raw = sorted_raw.slice(test_slice_start, n_windows)
+    else:
+        test_raw = sorted_raw.slice(max(0, sorted_raw.height - n_windows), n_windows)
+    if test_raw.height != n_windows:
+        return None
+
+    context_cols = [
+        c
+        for c in (
+            "Login Timestamp",
+            "Country",
+            "City",
+            "ASN",
+            "Device Type",
+            "Login Successful",
+            "Is Attack IP",
+        )
+        if c in test_raw.columns
+    ]
+    ctx_pd = test_raw.select(context_cols).to_pandas()
+    if "Login Timestamp" in ctx_pd.columns:
+        ctx_pd["Login Timestamp"] = ctx_pd["Login Timestamp"].astype(str)
+    return ctx_pd.reset_index(drop=True)
 
 
 def save_anomaly_plot(

@@ -1,10 +1,9 @@
-"""Cached artifact loaders and workspace discovery helpers."""
+"""Thin Streamlit-cached wrappers around core artifact and evaluation functions."""
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -16,71 +15,28 @@ from app.utils.i18n import (
     t,
     translate_rule_text,
 )
-from core.decision import (
-    DecisionConfig,
-    build_feature_rows_from_scaled,
-    decide_batch,
-    summarize_decisions,
+from core.artifacts import (
+    DEFAULT_DATA_DIR,
+    DEFAULT_LOCAL_CSV,
+    DEFAULT_MODEL_DIR,
+    DEFAULT_PROCESSED_DIR,
+    artifact_dirs_for_parquet,
+    clear_model_artifacts,
+    detect_local_csv,
+    discover_parquet_files,
+    has_model_artifacts,
+    has_processed_artifacts,
+    has_siem_artifacts,
+    siem_dir_for_parquet,
 )
-from core.evaluate import compute_test_errors, compute_threshold_sweep, evaluate_predictions
-from core.explain import explain_all_windows, load_scaler
+from core.evaluate import (
+    align_test_window_context,
+    compute_sigma_sweep_rows,
+    compute_test_errors,
+    run_full_evaluation,
+)
 from core.extract import list_all_user_ids, list_candidate_users
-from core.preprocess import build_features, compute_split_indices, ensure_datetime_timestamp
-
-DEFAULT_DATA_DIR = "data"
-DEFAULT_PROCESSED_DIR = "artifacts/processed"
-DEFAULT_MODEL_DIR = "artifacts/model"
-DEFAULT_LOCAL_CSV = "rba-data/rba-dataset.csv"
-
-
-def detect_local_csv() -> str | None:
-    """Return the local RBA CSV path if present."""
-    return DEFAULT_LOCAL_CSV if os.path.isfile(DEFAULT_LOCAL_CSV) else None
-
-
-def discover_parquet_files(data_dir: str = DEFAULT_DATA_DIR) -> list[str]:
-    """List extracted single-user Parquet files sorted by name."""
-    base = Path(data_dir)
-    if not base.is_dir():
-        return []
-    return sorted(str(p) for p in base.glob("*.parquet"))
-
-
-def artifact_dirs_for_parquet(parquet_path: str | None) -> tuple[str | None, str | None]:
-    """Return isolated (processed_dir, model_dir) paths scoped to a specific Parquet file."""
-    if not parquet_path:
-        return None, None
-    stem = Path(parquet_path).stem
-    base = os.path.join("artifacts", stem)
-    return os.path.join(base, "processed"), os.path.join(base, "model")
-
-
-def siem_dir_for_parquet(parquet_path: str | None) -> str | None:
-    """Return isolated SIEM-only directory for a Parquet file, separate from Model & Analysis."""
-    if not parquet_path:
-        return None
-    return os.path.join("artifacts", "siem", Path(parquet_path).stem)
-
-
-def has_siem_artifacts(siem_dir: str | None) -> bool:
-    """Check whether SIEM-only preprocessing metadata exists."""
-    return bool(siem_dir and os.path.isfile(os.path.join(siem_dir, "siem_meta.json")))
-
-
-def has_processed_artifacts(processed_dir: str | None = DEFAULT_PROCESSED_DIR) -> bool:
-    """Check whether required preprocessed tensor and metadata files exist."""
-    if not processed_dir:
-        return False
-    required = ("meta.json", "train.pt", "val.pt", "test.pt")
-    return all(os.path.isfile(os.path.join(processed_dir, name)) for name in required)
-
-
-def has_model_artifacts(model_dir: str | None = DEFAULT_MODEL_DIR) -> bool:
-    """Check whether trained model weights, config, and validation errors exist."""
-    if not model_dir:
-        return False
-    required = ("best_model.pt", "model_config.json", "val_errors.npy")
-    return all(os.path.isfile(os.path.join(model_dir, name)) for name in required)
+from core.preprocess import build_features
 
 
 @st.cache_data(show_spinner=False)
@@ -187,43 +143,23 @@ def build_test_window_table(
     decision_mode: str = "sigma",
     enable_rule_escalation: bool = True,
 ) -> tuple[pd.DataFrame, dict]:
-    """Combine test anomaly scores, 4-tier RBA decisions, explanations, and session metadata."""
-    test_errors = eval_bundle["test_errors"]
-    val_errors = eval_bundle["val_errors"]
-    y_test = eval_bundle["y_test"]
-    meta = eval_bundle["meta"]
-
-    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma)
-    threshold = metrics["threshold"]
-    percentiles = metrics["percentiles"]
-
-    scaler = load_scaler(processed_dir) if processed_dir else None
-    num_cols = meta["num_cols"]
-    feature_rows = build_feature_rows_from_scaled(
-        eval_bundle["test_last_inputs"],
-        num_cols,
-        scaler=scaler,
-    )
-    decision_cfg = DecisionConfig.from_sigma(
-        sigma,
-        mode=decision_mode,
+    """Format core evaluation results, localized explanations, and aligned session context for UI display."""
+    metrics = run_full_evaluation(
+        eval_bundle,
+        sigma=sigma,
+        processed_dir=processed_dir,
+        decision_mode=decision_mode,
         enable_rule_escalation=enable_rule_escalation,
-    )
-    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
-    explanations = explain_all_windows(
-        eval_bundle["test_last_sq_errors"],
-        num_cols,
-        test_last_inputs=eval_bundle["test_last_inputs"],
-        scaler=scaler,
         top_k=3,
     )
+    test_errors = eval_bundle["test_errors"]
+    y_test = eval_bundle["y_test"]
+    meta = eval_bundle["meta"]
+    threshold = metrics["threshold"]
+    percentiles = metrics["percentiles"]
+    decisions = metrics["decisions"]
+    explanations = metrics["explanations"]
 
-    metrics["decisions"] = decisions
-    metrics["tier_summary"] = summarize_decisions(decisions)
-    metrics["explanations"] = explanations
-    metrics["scoring_mode"] = eval_bundle.get("scoring_mode", "mse")
-
-    n_windows = len(test_errors)
     reason_summaries = []
     for dec, reasons in zip(decisions, explanations):
         summary = format_explanation_summary_localized(reasons, max_items=3)
@@ -232,6 +168,7 @@ def build_test_window_table(
             summary = f"{summary} | {'; '.join(localized_rules)}"
         reason_summaries.append(summary)
 
+    n_windows = len(test_errors)
     window_df = pd.DataFrame(
         {
             "window_idx": np.arange(n_windows, dtype=int),
@@ -250,49 +187,11 @@ def build_test_window_table(
         }
     )
 
-    # Enrich with end-of-window session context if the source parquet is available
     input_parquet = meta.get("input_parquet")
-    seq_len = int(meta.get("seq_len", 10))
-    splits = meta.get("splits")
-    if input_parquet and os.path.isfile(input_parquet):
-        raw_df = load_user_parquet(input_parquet)
-        if splits is None:
-            feat_df = build_features(
-                raw_df,
-                fail_window=int(meta.get("fail_window", 5)),
-                fast_switch_sec=int(meta.get("fast_switch_sec", 7200)),
-            )
-            splits = compute_split_indices(
-                feat_df,
-                seq_len=seq_len,
-                train_ratio=float(meta.get("train_ratio", 0.8)),
-                test_buffer=int(meta.get("test_buffer", 30)),
-            )
-        val_end_idx = int(splits["val_end_idx"])
-        sorted_raw = ensure_datetime_timestamp(raw_df)
-        test_slice_start = val_end_idx + seq_len - 1
-        if test_slice_start + n_windows <= sorted_raw.height:
-            test_raw = sorted_raw.slice(test_slice_start, n_windows)
-        else:
-            test_raw = sorted_raw.slice(max(0, sorted_raw.height - n_windows), n_windows)
-        if test_raw.height == n_windows:
-            context_cols = [
-                c
-                for c in (
-                    "Login Timestamp",
-                    "Country",
-                    "City",
-                    "ASN",
-                    "Device Type",
-                    "Login Successful",
-                    "Is Attack IP",
-                )
-                if c in test_raw.columns
-            ]
-            ctx_pd = test_raw.select(context_cols).to_pandas()
-            if "Login Timestamp" in ctx_pd.columns:
-                ctx_pd["Login Timestamp"] = ctx_pd["Login Timestamp"].astype(str)
-            window_df = pd.concat([window_df, ctx_pd.reset_index(drop=True)], axis=1)
+    raw_df = load_user_parquet(input_parquet) if input_parquet and os.path.isfile(input_parquet) else None
+    ctx_pd = align_test_window_context(meta, n_windows, raw_df=raw_df)
+    if ctx_pd is not None:
+        window_df = pd.concat([window_df, ctx_pd], axis=1)
 
     return window_df, metrics
 
@@ -305,42 +204,15 @@ def compute_sigma_sweep(
     sampling: str = "linear",
     sigma_max: float = 20.0,
 ) -> pd.DataFrame:
-    """Evaluate threshold sensitivity linearly in sigma or logarithmically over score range."""
-    eff_max = max(1.0, float(sigma_max))
-    if sampling == "log":
-        raw_rows = compute_threshold_sweep(
-            test_errors,
-            val_errors,
-            y_test,
-            sampling="log",
-            sigma_min=0.5,
-            sigma_max=eff_max,
-            steps=24,
-        )
-    elif sigmas is None:
-        linear_steps = max(23, int(round((eff_max - 0.5) / 0.25)) + 1)
-        linear_steps = min(linear_steps, 60)
-        raw_rows = compute_threshold_sweep(
-            test_errors,
-            val_errors,
-            y_test,
-            sampling="linear",
-            sigma_min=0.5,
-            sigma_max=eff_max,
-            steps=linear_steps,
-        )
-    else:
-        sig_arr = np.asarray(sigmas, dtype=np.float64)
-        raw_rows = compute_threshold_sweep(
-            test_errors,
-            val_errors,
-            y_test,
-            sampling="linear",
-            sigma_min=float(np.min(sig_arr)),
-            sigma_max=float(np.max(sig_arr)),
-            steps=max(2, len(sig_arr)),
-        )
-
+    """Format core threshold sensitivity rows with localized detection status."""
+    raw_rows = compute_sigma_sweep_rows(
+        test_errors,
+        val_errors,
+        y_test,
+        sigmas=sigmas,
+        sampling=sampling,
+        sigma_max=sigma_max,
+    )
     rows = [
         {
             "sigma": r["sigma"],
@@ -357,19 +229,6 @@ def compute_sigma_sweep(
     return pd.DataFrame(rows)
 
 
-def clear_model_artifacts(model_dir: str | None) -> bool:
-    """Remove stale model artifacts from model_dir when preprocessing is re-run."""
-    if not model_dir or not os.path.isdir(model_dir):
-        return False
-    removed = False
-    for name in ("best_model.pt", "model_config.json", "val_errors.npy", "val_error_stats.npz"):
-        path = os.path.join(model_dir, name)
-        if os.path.isfile(path):
-            os.remove(path)
-            removed = True
-    return removed
-
-
 def clear_artifact_caches() -> None:
     """Clear artifact caches after generating new parquets, tensors, or models."""
     for fn in (
@@ -380,3 +239,29 @@ def clear_artifact_caches() -> None:
         _load_evaluation_bundle_cached,
     ):
         fn.clear()
+
+
+__all__ = [
+    "DEFAULT_DATA_DIR",
+    "DEFAULT_LOCAL_CSV",
+    "DEFAULT_MODEL_DIR",
+    "DEFAULT_PROCESSED_DIR",
+    "artifact_dirs_for_parquet",
+    "build_test_window_table",
+    "clear_artifact_caches",
+    "clear_model_artifacts",
+    "compute_sigma_sweep",
+    "detect_local_csv",
+    "discover_parquet_files",
+    "has_model_artifacts",
+    "has_processed_artifacts",
+    "has_siem_artifacts",
+    "load_all_user_ids",
+    "load_candidate_users",
+    "load_engineered_features",
+    "load_evaluation_bundle",
+    "load_model_config",
+    "load_processed_meta",
+    "load_user_parquet",
+    "siem_dir_for_parquet",
+]
