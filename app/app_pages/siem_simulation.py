@@ -66,6 +66,7 @@ def _ensure_engine(
     enable_rule_escalation: bool,
     adaptive_threshold: bool,
     adaptive_window: int,
+    auto_soc_analyst: bool,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
     meta_path = os.path.join(siem_dir, "siem_meta.json")
     meta_mtime = os.path.getmtime(meta_path) if os.path.isfile(meta_path) else 0.0
@@ -80,6 +81,7 @@ def _ensure_engine(
             parquet_path,
             siem_meta,
             max_memory_events=2000,
+            auto_soc_analyst=auto_soc_analyst,
             hidden_dim=hidden_dim,
             lr=lr,
             sigma=sigma,
@@ -106,6 +108,7 @@ def _ensure_engine(
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
         )
+        engine.auto_soc_analyst = bool(auto_soc_analyst)
     return engine, sink
 
 
@@ -282,7 +285,7 @@ with st.container(border=True):
             )
         )
 
-    rule_col, adapt_col, win_col, info_col = st.columns([1.05, 0.95, 0.75, 1.45], vertical_alignment="bottom")
+    rule_col, adapt_col, soc_col, win_col = st.columns([1.05, 1.0, 1.05, 0.75], vertical_alignment="bottom")
     with rule_col:
         enable_rules = st.toggle(
             t("siem.rule_escalation_label"),
@@ -294,6 +297,13 @@ with st.container(border=True):
             t("siem.adaptive_threshold_label"),
             value=True,
             key="siem_adaptive_threshold",
+        )
+    with soc_col:
+        auto_soc_analyst = st.toggle(
+            t("siem.auto_soc_label"),
+            value=True,
+            help=t("siem.auto_soc_help"),
+            key="siem_auto_soc_analyst",
         )
     with win_col:
         adaptive_window = int(
@@ -319,19 +329,19 @@ with st.container(border=True):
         enable_rule_escalation=enable_rules,
         adaptive_threshold=adaptive_threshold,
         adaptive_window=adaptive_window,
+        auto_soc_analyst=auto_soc_analyst,
     )
 
-    with info_col:
-        total_replay = engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
-        st.caption(
-            t(
-                "siem.baseline_caption",
-                user_id=getattr(engine.source, "user_id", "-"),
-                warmup=engine.detector.warmup_events,
-                replay=total_replay,
-                seq_len=engine.detector.seq_len,
-            )
+    total_replay = engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
+    st.caption(
+        t(
+            "siem.baseline_caption",
+            user_id=getattr(engine.source, "user_id", "-"),
+            warmup=engine.detector.warmup_events,
+            replay=total_replay,
+            seq_len=engine.detector.seq_len,
         )
+    )
 
 # ---------------------------------------------------------------------------
 # Stream playback & live attack injection controls
