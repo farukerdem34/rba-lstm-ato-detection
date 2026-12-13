@@ -1,4 +1,4 @@
-"""Unit and integration tests for the SIEM streaming simulation engine, parity, schemas, and CLI."""
+"""Unit and integration tests for the standalone online-learning SIEM simulation engine and CLI."""
 
 from __future__ import annotations
 
@@ -11,73 +11,55 @@ import polars as pl
 import pytest
 
 from cli.main import main as cli_main
-from core.evaluate import compute_test_errors
-from core.preprocess import build_features, run_preprocessing
+from core.preprocess import build_features
 from core.siem import (
     InMemorySink,
-    JsonlFileSink,
     LoginEvent,
     ParquetReplaySource,
     SIEMSimulationEngine,
     StreamFeatureState,
     StreamingDetector,
     SyntheticAttackFactory,
+    load_siem_meta,
+    preprocess_siem_stream,
 )
 from core.synthetic import generate_synthetic_user
-from core.train import train_model
 
 
 @pytest.fixture(scope="module")
-def trained_user_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
-    """Generate a synthetic user, preprocess, and train a tiny LSTM model once for the module."""
-    root = tmp_path_factory.mktemp("siem_workspace")
+def siem_user_workspace(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+    """Generate a synthetic user Parquet and run SIEM-only preprocessing (zero Model Studio artifacts)."""
+    root = tmp_path_factory.mktemp("siem_online_workspace")
     data_dir = root / "data"
-    proc_dir = root / "processed"
-    model_dir = root / "model"
+    siem_dir = root / "siem"
 
     _, parquet_path = generate_synthetic_user(
-        num_logins=140,
+        num_logins=120,
         scenario="impossible_travel",
         seed=42,
         output_dir=str(data_dir),
         synthesizer="heuristic",
     )
 
-    run_preprocessing(
-        input_parquet=parquet_path,
-        output_dir=str(proc_dir),
+    preprocess_siem_stream(
+        parquet_path,
+        output_dir=str(siem_dir),
         seq_len=6,
-        train_ratio=0.8,
-        test_buffer=15,
+        warmup_events=25,
         fail_window=5,
         fast_switch_sec=7200,
-    )
-    train_model(
-        data_dir=str(proc_dir),
-        output_dir=str(model_dir),
-        epochs=4,
-        hidden_dim=16,
-        num_layers=1,
-        dropout=0.0,
-        batch_size=16,
-        lr=0.01,
-        patience=3,
-        seed=42,
-        device_arg="cpu",
     )
     return {
         "root": str(root),
         "parquet": parquet_path,
-        "processed": str(proc_dir),
-        "model": str(model_dir),
+        "siem_dir": str(siem_dir),
     }
 
 
-def test_stream_features_match_batch_preprocess(trained_user_workspace: dict[str, str]) -> None:
+def test_stream_features_match_batch_preprocess(siem_user_workspace: dict[str, str]) -> None:
     """StreamFeatureState must match core.preprocess.build_features() within 1e-6 on all features."""
-    parquet_path = trained_user_workspace["parquet"]
-    with open(Path(trained_user_workspace["processed"]) / "meta.json", "r", encoding="utf-8") as f:
-        meta = json.load(f)
+    parquet_path = siem_user_workspace["parquet"]
+    meta = load_siem_meta(siem_user_workspace["siem_dir"])
 
     raw_df = pl.read_parquet(parquet_path)
     batch_df = build_features(
@@ -125,70 +107,64 @@ def test_stream_features_match_batch_preprocess(trained_user_workspace: dict[str
 
 
 @pytest.mark.parametrize("scoring_mode", ["mse", "mahalanobis"])
-def test_streaming_detector_matches_batch_evaluation(
-    trained_user_workspace: dict[str, str],
+def test_online_detector_trains_from_scratch_and_transitions_phases(
+    siem_user_workspace: dict[str, str],
     scoring_mode: str,
 ) -> None:
-    """StreamingDetector scores on Test events must match batch compute_test_errors()."""
-    proc_dir = trained_user_workspace["processed"]
-    model_dir = trained_user_workspace["model"]
-    parquet_path = trained_user_workspace["parquet"]
+    """StreamingDetector trains from scratch during warmup, lowers reconstruction error, and calibrates."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
 
-    batch_eval = compute_test_errors(
-        data_dir=proc_dir,
-        model_dir=model_dir,
-        batch_size=16,
-        scoring_mode=scoring_mode,
-    )
-    meta = batch_eval["meta"]
-    val_end_idx = int(meta["splits"]["val_end_idx"])
-    seq_len = int(meta["seq_len"])
-
-    source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
     detector = StreamingDetector(
-        data_dir=proc_dir,
-        model_dir=model_dir,
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.01,
+        seed=42,
         sigma=3.0,
         scoring_mode=scoring_mode,
     )
+    source = ParquetReplaySource(parquet_path, replay_all=True)
     sink = InMemorySink()
-    engine = SIEMSimulationEngine(
-        source=source,
-        detector=detector,
-        sinks=[sink],
-        populate_window_on_warmup=False,
-    )
-    engine.run_all()
+    engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
 
-    # Non-padded windows begin at index (seq_len - 1), matching batch create_windows() on test_df
-    full_window_alerts = [a for a in sink.alerts if not a.is_warmup_padded]
-    assert len(full_window_alerts) == len(batch_eval["test_errors"])
-    assert len(sink.alerts) - len(full_window_alerts) == seq_len - 1
+    emitted = engine.run_all(max_events=45)
+    assert emitted == 45
+    assert detector.train_steps >= 20
 
-    stream_scores = np.array([a.score for a in full_window_alerts], dtype=np.float64)
-    np.testing.assert_allclose(
-        stream_scores,
-        batch_eval["test_errors"],
-        atol=1e-5,
-        rtol=1e-4,
-    )
+    warmup_alerts = [a for a in sink.alerts if a.phase == "WARMUP"]
+    monitoring_alerts = [a for a in sink.alerts if a.phase == "MONITORING"]
+    assert len(warmup_alerts) == siem_meta["warmup_events"]
+    assert len(monitoring_alerts) == 45 - siem_meta["warmup_events"]
+
+    # Online training from scratch must reduce reconstruction loss over the warmup period
+    early_losses = [a.train_loss for a in warmup_alerts[:5] if a.train_loss is not None]
+    late_losses = [a.train_loss for a in warmup_alerts[-5:] if a.train_loss is not None]
+    assert early_losses and late_losses
+    assert float(np.mean(late_losses)) < float(np.mean(early_losses))
+
+    # Post-warmup threshold is calibrated (> 0) and reset() re-initializes from scratch
+    assert detector.static_alert_threshold > 0.0
+    engine.reset()
+    assert detector.train_steps == 0
+    assert detector.current_phase == "WARMUP"
 
 
-def test_ecs_and_splunk_schema_formatters_and_roundtrip(trained_user_workspace: dict[str, str]) -> None:
-    """ECS 8.x and Splunk HEC formatters produce valid SIEM documents and round-trip into LoginEvent."""
-    proc_dir = trained_user_workspace["processed"]
-    model_dir = trained_user_workspace["model"]
-    parquet_path = trained_user_workspace["parquet"]
+def test_ecs_and_splunk_schema_formatters_and_roundtrip(siem_user_workspace: dict[str, str]) -> None:
+    """ECS 8.x and Splunk HEC formatters include online-learning fields and round-trip into LoginEvent."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
 
-    with open(Path(proc_dir) / "meta.json", "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    source = ParquetReplaySource(parquet_path, val_end_idx=int(meta["splits"]["val_end_idx"]))
-    detector = StreamingDetector(data_dir=proc_dir, model_dir=model_dir)
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(siem_meta, hidden_dim=16, num_layers=1, dropout=0.0)
     sink = InMemorySink()
     engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
     alert = engine.step()
     assert alert is not None
+    assert alert.phase == "WARMUP"
+    assert alert.model_updated is True
+    assert alert.train_loss is not None
 
     ecs = alert.to_ecs_dict()
     assert ecs["ecs"]["version"] == "8.11.0"
@@ -196,7 +172,9 @@ def test_ecs_and_splunk_schema_formatters_and_roundtrip(trained_user_workspace: 
     assert ecs["user"]["name"] == alert.event.user_id
     assert ecs["source"]["ip"] == alert.event.ip_address
     assert ecs["rba_lstm"]["rba_tier"] == alert.tier
-    assert "anomaly_score" in ecs["rba_lstm"]
+    assert ecs["rba_lstm"]["phase"] == "WARMUP"
+    assert ecs["rba_lstm"]["model_updated"] is True
+    assert "train_loss" in ecs["rba_lstm"]
 
     hec = alert.to_splunk_hec_dict(index="sec_rba", sourcetype="rba:test")
     assert hec["index"] == "sec_rba"
@@ -204,6 +182,8 @@ def test_ecs_and_splunk_schema_formatters_and_roundtrip(trained_user_workspace: 
     assert isinstance(hec["time"], float)
     assert hec["event"]["src_ip"] == alert.event.ip_address
     assert hec["event"]["rba_tier"] == alert.tier
+    assert hec["event"]["phase"] == "WARMUP"
+    assert hec["event"]["model_updated"] is True
 
     # Round-trip parsers
     ev_from_ecs = LoginEvent.from_ecs_dict(ecs)
@@ -226,22 +206,31 @@ def test_ecs_and_splunk_schema_formatters_and_roundtrip(trained_user_workspace: 
     assert custom_ecs.user_id == "override-user"
 
 
-def test_live_attack_injection_triggers_alert(trained_user_workspace: dict[str, str]) -> None:
-    """Injected Impossible Travel and Bot/Legacy UA events must escalate to ALERT or BLOCK."""
-    proc_dir = trained_user_workspace["processed"]
-    model_dir = trained_user_workspace["model"]
-    parquet_path = trained_user_workspace["parquet"]
+def test_live_attack_injection_triggers_alert_and_does_not_poison_model(
+    siem_user_workspace: dict[str, str],
+) -> None:
+    """Injected Impossible Travel and Bot/Legacy UA events trigger ALERT/BLOCK and skip weight updates."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
 
-    with open(Path(proc_dir) / "meta.json", "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    source = ParquetReplaySource(parquet_path, val_end_idx=int(meta["splits"]["val_end_idx"]))
-    detector = StreamingDetector(data_dir=proc_dir, model_dir=model_dir, enable_rule_escalation=True)
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        enable_rule_escalation=True,
+    )
     sink = InMemorySink()
     engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
-    engine.warmup()
+    # Stream through warmup so detector enters MONITORING
+    engine.run_all(max_events=siem_meta["warmup_events"])
+    assert detector.current_phase == "MONITORING"
 
-    # Inject impossible travel
+    steps_before = detector.train_steps
+    buf_before = list(detector._adaptive_buffer)
+
+    # Inject impossible travel -> must alert and NOT update model or adaptive buffer
     travel_evs = SyntheticAttackFactory.impossible_travel(
         user_id=source.user_id,
         last_timestamp=detector.last_timestamp,
@@ -251,10 +240,13 @@ def test_live_attack_injection_triggers_alert(trained_user_workspace: dict[str, 
     travel_alert = engine.step()
     assert travel_alert is not None
     assert travel_alert.tier in ("ALERT", "BLOCK")
+    assert travel_alert.model_updated is False
+    assert detector.train_steps == steps_before
+    assert list(detector._adaptive_buffer) == buf_before
     assert len(travel_alert.triggered_rules) >= 1
     assert len(travel_alert.top_reasons) >= 1
 
-    # Inject bot / legacy UA
+    # Inject bot / legacy UA -> must also alert and skip weight update
     bot_evs = SyntheticAttackFactory.bot_legacy_ua(
         user_id=source.user_id,
         last_timestamp=detector.last_timestamp,
@@ -264,33 +256,38 @@ def test_live_attack_injection_triggers_alert(trained_user_workspace: dict[str, 
     bot_alert = engine.step()
     assert bot_alert is not None
     assert bot_alert.tier in ("ALERT", "BLOCK")
+    assert bot_alert.model_updated is False
+    assert detector.train_steps == steps_before
     assert len(bot_alert.triggered_rules) >= 1
 
 
 @pytest.mark.parametrize("siem_format", ["ecs", "splunk"])
-def test_cli_simulate_emits_valid_jsonl(
-    trained_user_workspace: dict[str, str],
+def test_cli_simulate_trains_from_scratch_and_emits_valid_jsonl(
+    siem_user_workspace: dict[str, str],
     tmp_path: Path,
     siem_format: str,
 ) -> None:
-    """CLI `simulate` subcommand writes valid ECS or Splunk HEC JSONL files."""
+    """CLI `simulate` trains from scratch using only --parquet (no Model Studio dirs) and writes JSONL."""
     out_file = tmp_path / f"alerts_{siem_format}.jsonl"
     cli_main(
         [
             "simulate",
             "--parquet",
-            trained_user_workspace["parquet"],
-            "--data-dir",
-            trained_user_workspace["processed"],
-            "--model-dir",
-            trained_user_workspace["model"],
+            siem_user_workspace["parquet"],
+            "--seq-len",
+            "6",
+            "--warmup-events",
+            "10",
+            "--hidden-dim",
+            "16",
+            "--num-layers",
+            "1",
             "--format",
             siem_format,
             "--output",
             str(out_file),
             "--inject",
             "impossible_travel",
-            "--adaptive-threshold",
             "--adaptive-window",
             "20",
             "--max-events",
@@ -408,30 +405,27 @@ def test_audit_edge_cases_out_of_order_nulls_datetime_and_boundaries(tmp_path: P
     assert dec["tier"] == "ALLOW"
 
 
-def test_adaptive_threshold_updates_on_allow_and_ignores_attacks(
-    trained_user_workspace: dict[str, str],
+def test_adaptive_threshold_updates_on_allow_during_monitoring(
+    siem_user_workspace: dict[str, str],
 ) -> None:
-    """Adaptive threshold buffer appends ALLOW scores and never lets ALERT/BLOCK spikes poison it."""
-    proc_dir = trained_user_workspace["processed"]
-    model_dir = trained_user_workspace["model"]
-    parquet_path = trained_user_workspace["parquet"]
+    """In MONITORING phase, ALLOW events update both model weights and the adaptive baseline buffer."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
 
-    with open(Path(proc_dir) / "meta.json", "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    source = ParquetReplaySource(parquet_path, val_end_idx=int(meta["splits"]["val_end_idx"]))
+    source = ParquetReplaySource(parquet_path, replay_all=True)
     detector = StreamingDetector(
-        data_dir=proc_dir,
-        model_dir=model_dir,
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
         sigma=3.0,
         adaptive_threshold=True,
         adaptive_window=20,
     )
     sink = InMemorySink()
     engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
-    engine.warmup()
+    engine.run_all(max_events=siem_meta["warmup_events"])
 
-    # Step until an ALLOW event occurs and assert it is appended to _adaptive_buffer
     allow_alert = None
     for _ in range(15):
         candidate = engine.step()
@@ -440,26 +434,13 @@ def test_adaptive_threshold_updates_on_allow_and_ignores_attacks(
         if candidate.tier == "ALLOW":
             allow_alert = candidate
             break
-    assert allow_alert is not None, "Expected at least one ALLOW event in replay stream"
+    assert allow_alert is not None, "Expected at least one ALLOW event in monitoring stream"
+    assert allow_alert.model_updated is True
     assert detector._adaptive_buffer[-1] == pytest.approx(allow_alert.score)
-
-    # Inject an impossible-travel attack -> must be ALERT/BLOCK and NOT appended to _adaptive_buffer
-    buf_before = list(detector._adaptive_buffer)
-    engine.inject(
-        SyntheticAttackFactory.impossible_travel(
-            user_id=source.user_id,
-            last_timestamp=detector.last_timestamp,
-            home_country=detector.home_country,
-        )
-    )
-    attack_alert = engine.step()
-    assert attack_alert is not None
-    assert attack_alert.tier in ("ALERT", "BLOCK")
-    assert list(detector._adaptive_buffer) == buf_before
 
 
 def test_cli_rejects_invalid_adaptive_window_and_chart_log_adaptive(
-    trained_user_workspace: dict[str, str],
+    siem_user_workspace: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CLI rejects --adaptive-window < 10 and live chart handles log scale + 0.0 scores + adaptive line."""
@@ -471,11 +452,8 @@ def test_cli_rejects_invalid_adaptive_window_and_chart_log_adaptive(
         cli_main(
             [
                 "simulate",
-                "--data-dir",
-                trained_user_workspace["processed"],
-                "--model-dir",
-                trained_user_workspace["model"],
-                "--adaptive-threshold",
+                "--parquet",
+                siem_user_workspace["parquet"],
                 "--adaptive-window",
                 "5",
             ]

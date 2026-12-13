@@ -55,6 +55,18 @@ def artifact_dirs_for_parquet(parquet_path: str | None) -> tuple[str | None, str
     return os.path.join(base, "processed"), os.path.join(base, "model")
 
 
+def siem_dir_for_parquet(parquet_path: str | None) -> str | None:
+    """Return isolated SIEM-only directory for a Parquet file, separate from Model & Analysis."""
+    if not parquet_path:
+        return None
+    return os.path.join("artifacts", "siem", Path(parquet_path).stem)
+
+
+def has_siem_artifacts(siem_dir: str | None) -> bool:
+    """Check whether SIEM-only preprocessing metadata exists."""
+    return bool(siem_dir and os.path.isfile(os.path.join(siem_dir, "siem_meta.json")))
+
+
 def has_processed_artifacts(processed_dir: str | None = DEFAULT_PROCESSED_DIR) -> bool:
     """Check whether required preprocessed tensor and metadata files exist."""
     if not processed_dir:

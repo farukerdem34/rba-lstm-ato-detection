@@ -1,4 +1,4 @@
-"""SIEM Data Stream Simulation page — real-time single-user SOC console."""
+"""SIEM Data Stream Simulation page — standalone online-learning single-user SOC console."""
 
 from __future__ import annotations
 
@@ -9,12 +9,7 @@ from datetime import timedelta
 import pandas as pd
 import streamlit as st
 
-from app.utils.artifacts import (
-    artifact_dirs_for_parquet,
-    has_model_artifacts,
-    has_processed_artifacts,
-    load_processed_meta,
-)
+from app.utils.artifacts import has_siem_artifacts, siem_dir_for_parquet
 from app.utils.charts import render_siem_live_timeline
 from app.utils.i18n import (
     format_explanation_summary_localized,
@@ -30,6 +25,8 @@ from core.siem import (
     SIEMSimulationEngine,
     StreamingDetector,
     SyntheticAttackFactory,
+    load_siem_meta,
+    preprocess_siem_stream,
 )
 
 # ---------------------------------------------------------------------------
@@ -50,9 +47,10 @@ def _clear_siem_state() -> None:
 
 def _ensure_engine(
     parquet_path: str,
-    processed_dir: str,
-    model_dir: str,
+    siem_dir: str,
     *,
+    hidden_dim: int,
+    lr: float,
     sigma: float,
     scoring_mode: str,
     decision_mode: str,
@@ -60,23 +58,19 @@ def _ensure_engine(
     adaptive_threshold: bool,
     adaptive_window: int,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
-    meta_path = os.path.join(processed_dir, "meta.json")
-    model_path = os.path.join(model_dir, "best_model.pt")
+    meta_path = os.path.join(siem_dir, "siem_meta.json")
     meta_mtime = os.path.getmtime(meta_path) if os.path.isfile(meta_path) else 0.0
-    model_mtime = os.path.getmtime(model_path) if os.path.isfile(model_path) else 0.0
-    ctx_key = (parquet_path, processed_dir, model_dir, meta_mtime, model_mtime)
+    ctx_key = (parquet_path, siem_dir, meta_mtime, hidden_dim, round(lr, 6))
     if (
         st.session_state.get("siem_context_key") != ctx_key
         or "siem_engine" not in st.session_state
         or "siem_sink" not in st.session_state
     ):
-        meta = load_processed_meta(processed_dir)
-        splits = meta.get("splits") or {}
-        val_end_idx = int(splits.get("val_end_idx", 0))
-
+        siem_meta = load_siem_meta(siem_dir)
         detector = StreamingDetector(
-            data_dir=processed_dir,
-            model_dir=model_dir,
+            siem_meta,
+            hidden_dim=hidden_dim,
+            lr=lr,
             sigma=sigma,
             scoring_mode=scoring_mode,
             decision_mode=decision_mode,
@@ -84,10 +78,9 @@ def _ensure_engine(
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
         )
-        source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
+        source = ParquetReplaySource(parquet_path, replay_all=True)
         sink = InMemorySink(max_events=2000)
         engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
-        engine.warmup()
 
         st.session_state.siem_engine = engine
         st.session_state.siem_sink = sink
@@ -120,6 +113,7 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
             {
                 "event_idx": a.event_index,
                 "timestamp": ev.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                "phase": a.phase,
                 "tier": a.tier,
                 "tier_label": translate_tier_label(a.tier),
                 "source": ev.source,
@@ -132,6 +126,7 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
                 "score": round(a.score, 6),
                 "threshold": round(a.threshold, 6),
                 "percentile_pct": round(a.percentile * 100.0, 1),
+                "model_updated": a.model_updated,
                 "escalated": a.escalated,
                 "latency_ms": round(a.inference_ms, 2),
                 "reasons": summary,
@@ -149,71 +144,134 @@ def _export_jsonl(alerts: list[SIEMAlert], siem_format: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Page body
+# Page body — Step 1: Standalone SIEM Preprocessing & Online Model Config
 # ---------------------------------------------------------------------------
 
 st.caption(t("siem.page_caption"))
 
 with st.container(border=True):
-    sel_col, cfg_col = st.columns([1.2, 2.0], vertical_alignment="bottom")
+    sel_col, prep_col = st.columns([1.15, 2.05], vertical_alignment="bottom")
     with sel_col:
         selected_parquet = render_parquet_selector(key="siem_parquet_selector")
 
-    processed_dir, model_dir = artifact_dirs_for_parquet(selected_parquet)
-    ready = bool(
-        selected_parquet
-        and os.path.isfile(selected_parquet)
-        and has_processed_artifacts(processed_dir)
-        and has_model_artifacts(model_dir)
-    )
+    siem_dir = siem_dir_for_parquet(selected_parquet)
+    has_parquet = bool(selected_parquet and os.path.isfile(selected_parquet))
 
+    with prep_col:
+        p1, p2, p3, p4, p5 = st.columns([0.85, 0.95, 0.9, 0.9, 1.15], vertical_alignment="bottom")
+        with p1:
+            seq_len = int(
+                st.number_input(
+                    t("siem.seq_len_label"),
+                    min_value=2,
+                    max_value=50,
+                    value=10,
+                    step=1,
+                    key="siem_seq_len",
+                )
+            )
+        with p2:
+            warmup_events = int(
+                st.number_input(
+                    t("siem.warmup_events_label"),
+                    min_value=5,
+                    max_value=500,
+                    value=30,
+                    step=5,
+                    key="siem_warmup_events",
+                )
+            )
+        with p3:
+            hidden_dim = int(
+                st.selectbox(
+                    t("siem.hidden_dim_label"),
+                    options=[16, 32, 64],
+                    index=1,
+                    key="siem_hidden_dim",
+                )
+            )
+        with p4:
+            lr = float(
+                st.number_input(
+                    t("siem.lr_label"),
+                    min_value=0.0001,
+                    max_value=0.05,
+                    value=0.005,
+                    step=0.001,
+                    format="%.4f",
+                    key="siem_lr",
+                )
+            )
+        with p5:
+            if st.button(
+                t("siem.preprocess_btn"),
+                icon=":material/tune:",
+                type="primary",
+                width="stretch",
+                disabled=not has_parquet,
+                key="siem_preprocess_btn",
+            ):
+                assert selected_parquet is not None and siem_dir is not None
+                try:
+                    with st.spinner(t("siem.preprocess_spinner")):
+                        preprocess_siem_stream(
+                            selected_parquet,
+                            output_dir=siem_dir,
+                            seq_len=seq_len,
+                            warmup_events=warmup_events,
+                        )
+                    _clear_siem_state()
+                    st.toast(t("siem.preprocess_ok"), icon=":material/check_circle:")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(t("siem.preprocess_err", error=str(exc)))
+
+    ready = bool(has_parquet and has_siem_artifacts(siem_dir))
     if not ready:
-        with cfg_col:
-            st.info(t("siem.not_ready_notice"), icon=":material/info:")
+        st.info(t("siem.not_ready_notice"), icon=":material/info:")
         _clear_siem_state()
         st.stop()
 
-    assert selected_parquet is not None and processed_dir is not None and model_dir is not None
+    assert selected_parquet is not None and siem_dir is not None
 
-    with cfg_col:
-        c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.0, 0.9], vertical_alignment="bottom")
-        with c1:
-            scoring_mode = st.segmented_control(
-                t("siem.scoring_mode_label"),
-                options=["mse", "mahalanobis"],
-                default="mse",
-                format_func=lambda m: "MSE" if m == "mse" else "Mahalanobis",
-                key="siem_scoring_mode",
-                width="stretch",
-            ) or "mse"
-        with c2:
-            decision_mode = st.segmented_control(
-                t("siem.decision_mode_label"),
-                options=["sigma", "percentile"],
-                default="sigma",
-                format_func=lambda m: "Sigma" if m == "sigma" else t("siem.percentile_opt"),
-                key="siem_decision_mode",
-                width="stretch",
-            ) or "sigma"
-        with c3:
-            sigma = st.number_input(
-                t("siem.sigma_label"),
-                min_value=0.5,
-                max_value=20.0,
-                value=float(st.session_state.get("sigma", 3.0)),
-                step=0.25,
-                key="siem_sigma_input",
+    c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.0, 0.9], vertical_alignment="bottom")
+    with c1:
+        scoring_mode = st.segmented_control(
+            t("siem.scoring_mode_label"),
+            options=["mse", "mahalanobis"],
+            default="mse",
+            format_func=lambda m: "MSE" if m == "mse" else "Mahalanobis",
+            key="siem_scoring_mode",
+            width="stretch",
+        ) or "mse"
+    with c2:
+        decision_mode = st.segmented_control(
+            t("siem.decision_mode_label"),
+            options=["sigma", "percentile"],
+            default="sigma",
+            format_func=lambda m: "Sigma" if m == "sigma" else t("siem.percentile_opt"),
+            key="siem_decision_mode",
+            width="stretch",
+        ) or "sigma"
+    with c3:
+        sigma = st.number_input(
+            t("siem.sigma_label"),
+            min_value=0.5,
+            max_value=20.0,
+            value=3.0,
+            step=0.25,
+            key="siem_sigma_input",
+        )
+    with c4:
+        speed_eps = int(
+            st.number_input(
+                t("siem.speed_label"),
+                min_value=1,
+                value=2,
+                step=1,
+                key="siem_speed_eps",
             )
-        with c4:
-            speed_eps = int(
-                st.number_input(
-                    t("siem.speed_label"),
-                    min_value=1,
-                    value=2,
-                    step=1,
-                    key="siem_speed_eps",
-                )
-            )
+        )
 
     rule_col, adapt_col, win_col, info_col = st.columns([1.05, 0.95, 0.75, 1.45], vertical_alignment="bottom")
     with rule_col:
@@ -225,7 +283,7 @@ with st.container(border=True):
     with adapt_col:
         adaptive_threshold = st.toggle(
             t("siem.adaptive_threshold_label"),
-            value=False,
+            value=True,
             key="siem_adaptive_threshold",
         )
     with win_col:
@@ -243,8 +301,9 @@ with st.container(border=True):
 
     engine, sink = _ensure_engine(
         selected_parquet,
-        processed_dir,
-        model_dir,
+        siem_dir,
+        hidden_dim=hidden_dim,
+        lr=lr,
         sigma=sigma,
         scoring_mode=scoring_mode,
         decision_mode=decision_mode,
@@ -259,7 +318,7 @@ with st.container(border=True):
             t(
                 "siem.baseline_caption",
                 user_id=getattr(engine.source, "user_id", "-"),
-                warmup=engine.warmup_count,
+                warmup=engine.detector.warmup_events,
                 replay=total_replay,
                 seq_len=engine.detector.seq_len,
             )
@@ -463,20 +522,23 @@ def _render_live_soc_dashboard() -> None:
     n_high = sum(1 for a in alerts if a.tier in ("ALERT", "BLOCK"))
     n_mfa = sum(1 for a in alerts if a.tier == "MFA")
     avg_ms = (sum(a.inference_ms for a in alerts) / total_proc) if total_proc else 0.0
-    latest_tier = alerts[-1].tier if alerts else "-"
+    cur_phase = engine.detector.current_phase
+    train_steps = engine.detector.train_steps
+    last_loss = engine.detector.last_train_loss
+    loss_delta = f"loss {last_loss:.4f}" if last_loss is not None else None
     cur_thr = engine.detector.tier_thresholds["ALERT"]
     thr_delta: str | None = None
-    if engine.detector.adaptive_threshold:
+    if engine.detector.adaptive_threshold and cur_phase == "MONITORING":
         delta_val = cur_thr - engine.detector.static_alert_threshold
         thr_delta = f"{delta_val:+.4f}"
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric(t("siem.kpi_processed"), f"{total_proc}")
-    k2.metric(t("siem.kpi_alerts"), f"{n_high}")
-    k3.metric(t("siem.kpi_mfa"), f"{n_mfa}")
-    k4.metric(t("siem.kpi_threshold"), f"{cur_thr:.4f}", delta=thr_delta, delta_color="off")
-    k5.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
-    k6.metric(t("siem.kpi_latest_tier"), latest_tier)
+    k1.metric(t("siem.kpi_processed"), f"{total_proc}", delta=cur_phase, delta_color="off")
+    k2.metric(t("siem.kpi_train_steps"), f"{train_steps}", delta=loss_delta, delta_color="off")
+    k3.metric(t("siem.kpi_alerts"), f"{n_high}")
+    k4.metric(t("siem.kpi_mfa"), f"{n_mfa}")
+    k5.metric(t("siem.kpi_threshold"), f"{cur_thr:.4f}", delta=thr_delta, delta_color="off")
+    k6.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
 
     if not alerts:
         st.info(t("siem.empty_stream_hint"), icon=":material/sensors:")
@@ -549,6 +611,7 @@ def _render_live_soc_dashboard() -> None:
                 [
                     "event_idx",
                     "timestamp",
+                    "phase",
                     "tier_label",
                     "source",
                     "country",
@@ -567,6 +630,7 @@ def _render_live_soc_dashboard() -> None:
                 column_config={
                     "event_idx": st.column_config.NumberColumn("#", width="small"),
                     "timestamp": st.column_config.TextColumn(t("siem.col_time")),
+                    "phase": st.column_config.TextColumn(t("siem.col_phase"), width="small"),
                     "tier_label": st.column_config.TextColumn(t("siem.col_tier")),
                     "source": st.column_config.TextColumn(t("siem.col_source"), width="small"),
                     "country": st.column_config.TextColumn(t("siem.col_country"), width="small"),

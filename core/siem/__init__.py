@@ -8,7 +8,12 @@ from core.siem.adapters import (
     ParquetReplaySource,
     SyntheticAttackFactory,
 )
-from core.siem.engine import SIEMSimulationEngine, StreamingDetector
+from core.siem.engine import (
+    SIEMSimulationEngine,
+    StreamingDetector,
+    load_siem_meta,
+    preprocess_siem_stream,
+)
 from core.siem.features import StreamFeatureState
 from core.siem.schema import LoginEvent, SIEMAlert, parse_timestamp
 
@@ -24,5 +29,7 @@ __all__ = [
     "StreamFeatureState",
     "StreamingDetector",
     "SyntheticAttackFactory",
+    "load_siem_meta",
     "parse_timestamp",
+    "preprocess_siem_stream",
 ]

@@ -205,6 +205,9 @@ class SIEMAlert:
     top_reasons: list[dict[str, Any]]
     inference_ms: float
     is_warmup_padded: bool = False
+    phase: str = "MONITORING"
+    model_updated: bool = False
+    train_loss: float | None = None
 
     def to_ecs_dict(self) -> dict[str, Any]:
         """Format this alert as an Elastic Common Schema (ECS 8.11) JSON document."""
@@ -261,8 +264,12 @@ class SIEMAlert:
                 "top_reasons": list(self.top_reasons),
                 "inference_ms": round(float(self.inference_ms), 3),
                 "is_warmup_padded": self.is_warmup_padded,
+                "phase": self.phase,
+                "model_updated": self.model_updated,
             },
         }
+        if self.train_loss is not None:
+            doc["rba_lstm"]["train_loss"] = round(float(self.train_loss), 6)
         if ev.ground_truth_ato is not None:
             doc["rba_lstm"]["ground_truth_ato"] = ev.ground_truth_ato
         if ev.is_attack_ip is not None:
@@ -307,7 +314,11 @@ class SIEMAlert:
             "triggered_rules": list(self.triggered_rules),
             "top_reasons": list(self.top_reasons),
             "inference_ms": round(float(self.inference_ms), 3),
+            "phase": self.phase,
+            "model_updated": self.model_updated,
         }
+        if self.train_loss is not None:
+            event_body["train_loss"] = round(float(self.train_loss), 6)
         if ev.ground_truth_ato is not None:
             event_body["ground_truth_ato"] = ev.ground_truth_ato
         if ev.is_attack_ip is not None:

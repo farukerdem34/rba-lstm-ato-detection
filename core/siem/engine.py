@@ -1,4 +1,4 @@
-"""Real-time single-window PyTorch StreamingDetector and SIEMSimulationEngine orchestrator."""
+"""Real-time prequential online-learning StreamingDetector and SIEMSimulationEngine."""
 
 from __future__ import annotations
 
@@ -8,81 +8,179 @@ import os
 import time
 from collections import Counter, deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterable, Sequence
 
 import numpy as np
+import polars as pl
 import torch
+import torch.nn as nn
+from sklearn.preprocessing import StandardScaler
 
 from core.decision import DecisionConfig, decide_window
-from core.evaluate import _validate_model_compatibility, compute_empirical_percentiles
-from core.explain import explain_window, load_scaler
+from core.evaluate import compute_empirical_percentiles
+from core.explain import explain_window
 from core.model import LSTMAutoencoder
+from core.preprocess import build_features, load_sorted_user_parquet
 from core.siem.adapters import AlertSink, EventSource, ParquetReplaySource
 from core.siem.features import StreamFeatureState
 from core.siem.schema import LoginEvent, SIEMAlert
 
+_BASE_NUM_COLS: list[str] = [
+    "is_private_ip",
+    "Login Successful",
+    "hour_sin",
+    "hour_cos",
+    "weekday_sin",
+    "weekday_cos",
+    "is_weekend",
+    "causal_hour_zscore",
+    "log_time_delta",
+    "country_changed",
+    "asn_changed",
+    "device_changed",
+    "prev_login_failed",
+    "fast_country_switch",
+    "recent_fail_rate_5",
+    "is_legacy_or_auto_ua",
+    "log_login_count_1h",
+    "log_login_count_24h",
+    "log_failed_count_1h",
+    "log_failed_count_24h",
+    "log_distinct_ip_24h",
+    "log_distinct_country_24h",
+]
+_CAT_COLS: list[str] = ["Country", "ASN", "Device Type", "browser_family", "os_family"]
+
+
+def preprocess_siem_stream(
+    parquet_path: str,
+    *,
+    output_dir: str | None = None,
+    seq_len: int = 10,
+    warmup_events: int = 30,
+    fail_window: int = 5,
+    fast_switch_sec: int = 7200,
+) -> dict:
+    """Fit causal SIEM-only scaler & vocab on the initial warm-up prefix (no Model Studio dependency)."""
+    if seq_len < 2:
+        raise ValueError(f"seq_len must be >= 2, got {seq_len}")
+    if warmup_events < 2:
+        raise ValueError(f"warmup_events must be >= 2, got {warmup_events}")
+
+    raw_df = load_sorted_user_parquet(parquet_path)
+    total_rows = raw_df.height
+    if total_rows == 0:
+        raise ValueError(f"Parquet file '{parquet_path}' has no rows.")
+
+    user_id = (
+        str(raw_df["User ID"][0])
+        if "User ID" in raw_df.columns and total_rows > 0
+        else Path(parquet_path).stem
+    )
+
+    df = build_features(raw_df, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
+    num_cols = _BASE_NUM_COLS + [
+        c for c in df.columns if c.startswith("is_new_") or c.startswith("hist_freq_")
+    ]
+
+    effective_warmup = max(1, min(int(warmup_events), total_rows))
+    warmup_df = df.slice(0, effective_warmup)
+
+    scaler = StandardScaler()
+    scaler.fit(warmup_df.select(num_cols).to_numpy().astype(np.float64))
+
+    vocab: dict[str, dict[str, int]] = {}
+    for col in _CAT_COLS:
+        uniq = warmup_df[col].cast(pl.String).unique().sort().to_list()
+        vocab[col] = {val: idx + 1 for idx, val in enumerate(uniq)}
+    cat_dims = [len(vocab[col]) + 1 for col in _CAT_COLS]
+
+    siem_meta = {
+        "input_parquet": os.path.abspath(parquet_path),
+        "user_id": user_id,
+        "total_rows": total_rows,
+        "seq_len": int(seq_len),
+        "warmup_events": effective_warmup,
+        "fail_window": int(fail_window),
+        "fast_switch_sec": int(fast_switch_sec),
+        "num_cols": num_cols,
+        "cat_cols": list(_CAT_COLS),
+        "cat_dims": cat_dims,
+        "vocab": vocab,
+        "scaler_mean": scaler.mean_.tolist(),
+        "scaler_scale": scaler.scale_.tolist(),
+        "scaler_var": scaler.var_.tolist(),
+    }
+
+    if output_dir is not None:
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, "siem_meta.json"), "w", encoding="utf-8") as f:
+            json.dump(siem_meta, f, indent=2)
+
+    return siem_meta
+
+
+def load_siem_meta(siem_dir: str) -> dict:
+    """Load SIEM-only preprocessing metadata from ``siem_meta.json``."""
+    with open(os.path.join(siem_dir, "siem_meta.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _scaler_from_meta(meta: dict) -> StandardScaler:
+    scaler = StandardScaler()
+    scaler.mean_ = np.asarray(meta["scaler_mean"], dtype=np.float64)
+    scaler.scale_ = np.asarray(meta["scaler_scale"], dtype=np.float64)
+    scaler.var_ = np.asarray(meta["scaler_var"], dtype=np.float64)
+    scaler.n_features_in_ = len(scaler.mean_)
+    return scaler
+
 
 class StreamingDetector:
-    """Loads a trained RBA-LSTM model and scores LoginEvents one-by-one in real time."""
+    """Prequential online-learning RBA-LSTM detector that trains from scratch on incoming events."""
 
     def __init__(
         self,
-        data_dir: str,
-        model_dir: str,
+        siem_meta: dict,
         *,
+        hidden_dim: int = 32,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+        rnn_type: str = "lstm",
+        lr: float = 0.005,
+        seed: int = 42,
         sigma: float = 3.0,
         scoring_mode: str = "mse",
         decision_mode: str = "sigma",
         enable_rule_escalation: bool = True,
-        adaptive_threshold: bool = False,
+        adaptive_threshold: bool = True,
         adaptive_window: int = 100,
+        replay_buffer_size: int = 64,
+        batch_size: int = 8,
+        warmup_grad_steps: int = 3,
+        online_grad_steps: int = 1,
     ) -> None:
-        self.data_dir = data_dir
-        self.model_dir = model_dir
-
-        with open(os.path.join(data_dir, "meta.json"), "r", encoding="utf-8") as f:
-            self.meta: dict = json.load(f)
-        with open(os.path.join(model_dir, "model_config.json"), "r", encoding="utf-8") as f:
-            self.model_config: dict = json.load(f)
-
-        _validate_model_compatibility(self.meta, self.model_config)
-
+        self.meta: dict = dict(siem_meta)
         self.num_cols: list[str] = list(self.meta["num_cols"])
         self.cat_cols: list[str] = list(self.meta["cat_cols"])
+        self.cat_dims: list[int] = list(self.meta["cat_dims"])
         self.vocab: dict[str, dict[str, int]] = self.meta["vocab"]
         self.seq_len: int = int(self.meta.get("seq_len", 10))
+        self.warmup_events: int = max(1, int(self.meta.get("warmup_events", 30)))
         self.fail_window: int = int(self.meta.get("fail_window", 5))
         self.fast_switch_sec: int = int(self.meta.get("fast_switch_sec", 7200))
+        self.scaler = _scaler_from_meta(self.meta)
 
-        self.scaler = load_scaler(data_dir)
-        if self.scaler is None:
-            raise ValueError(f"StandardScaler parameters missing in '{os.path.join(data_dir, 'meta.json')}'.")
-
-        self.val_mse_errors: np.ndarray = np.load(os.path.join(model_dir, "val_errors.npy")).astype(np.float64)
-        stats_path = os.path.join(model_dir, "val_error_stats.npz")
-        self.has_mahalanobis_stats: bool = os.path.isfile(stats_path)
-        if self.has_mahalanobis_stats:
-            stats = np.load(stats_path)
-            self._maha_mu: np.ndarray | None = stats["mu"].astype(np.float64)
-            self._maha_precision: np.ndarray | None = stats["precision"].astype(np.float64)
-            self._val_maha_errors: np.ndarray | None = stats["val_mahalanobis"].astype(np.float64)
-        else:
-            self._maha_mu = None
-            self._maha_precision = None
-            self._val_maha_errors = None
-
-        self.model = LSTMAutoencoder(
-            num_dim=len(self.num_cols),
-            cat_dims=self.meta["cat_dims"],
-            hidden_dim=self.model_config["hidden_dim"],
-            num_layers=self.model_config["num_layers"],
-            dropout=self.model_config["dropout"],
-            rnn_type=self.model_config.get("rnn_type", "lstm"),
-        )
-        self.model.load_state_dict(
-            torch.load(os.path.join(model_dir, "best_model.pt"), map_location="cpu", weights_only=True)
-        )
-        self.model.eval()
+        self.hidden_dim = int(hidden_dim)
+        self.num_layers = int(num_layers)
+        self.dropout = float(dropout)
+        self.rnn_type = str(rnn_type).lower()
+        self.lr = float(lr)
+        self.seed = int(seed)
+        self.replay_buffer_size = max(8, int(replay_buffer_size))
+        self.batch_size = max(1, int(batch_size))
+        self.warmup_grad_steps = max(1, int(warmup_grad_steps))
+        self.online_grad_steps = max(1, int(online_grad_steps))
 
         self.sigma: float = float(sigma)
         self.scoring_mode: str = "mse"
@@ -90,7 +188,13 @@ class StreamingDetector:
         self.enable_rule_escalation: bool = bool(enable_rule_escalation)
         self.adaptive_threshold: bool = bool(adaptive_threshold)
         self.adaptive_window: int = max(10, int(adaptive_window))
-        self._adaptive_buffer: deque[float] = deque(maxlen=self.adaptive_window)
+
+        self._criterion = nn.MSELoss()
+        self.feature_state = StreamFeatureState(
+            fail_window=self.fail_window,
+            fast_switch_sec=self.fast_switch_sec,
+        )
+        self._init_fresh_state()
         self.configure(
             sigma=sigma,
             scoring_mode=scoring_mode,
@@ -99,29 +203,64 @@ class StreamingDetector:
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
         )
-        self._seed_adaptive_buffer()
 
-        self.feature_state = StreamFeatureState(
-            fail_window=self.fail_window,
-            fast_switch_sec=self.fast_switch_sec,
+    def _init_fresh_state(self) -> None:
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        self.model = LSTMAutoencoder(
+            num_dim=len(self.num_cols),
+            cat_dims=self.cat_dims,
+            hidden_dim=self.hidden_dim,
+            num_layers=self.num_layers,
+            dropout=self.dropout,
+            rnn_type=self.rnn_type,
         )
+        self.model.eval()
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
+
+        self.feature_state.reset()
         self._window_num: deque[np.ndarray] = deque(maxlen=self.seq_len)
         self._window_cat: deque[np.ndarray] = deque(maxlen=self.seq_len)
+        self._replay_windows: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            maxlen=self.replay_buffer_size
+        )
+
+        self._adaptive_mse_buffer: deque[float] = deque(maxlen=self.adaptive_window)
+        self._adaptive_maha_buffer: deque[float] = deque(maxlen=self.adaptive_window)
+        self._calibrated_mse_errors: np.ndarray = np.empty(0, dtype=np.float64)
+        self._calibrated_maha_errors: np.ndarray = np.empty(0, dtype=np.float64)
+
+        self._res_buffer: deque[np.ndarray] = deque(maxlen=max(64, self.adaptive_window))
+        self._maha_mu: np.ndarray | None = None
+        self._maha_precision: np.ndarray | None = None
+
         self._event_counter: int = 0
+        self.train_steps: int = 0
+        self.last_train_loss: float | None = None
+        self._normal_updates_since_maha: int = 0
         self._last_timestamp: datetime | None = None
         self._country_counts: Counter[str] = Counter()
 
-    def _static_val_errors(self) -> np.ndarray:
-        if self.scoring_mode == "mahalanobis" and self._val_maha_errors is not None:
-            return self._val_maha_errors
-        return self.val_mse_errors
+    @property
+    def has_mahalanobis_stats(self) -> bool:
+        return self._maha_mu is not None and self._maha_precision is not None
 
-    def _seed_adaptive_buffer(self) -> None:
-        base = self._static_val_errors()
-        self._adaptive_buffer = deque(
-            (float(v) for v in base[-self.adaptive_window:]),
-            maxlen=self.adaptive_window,
-        )
+    @property
+    def current_phase(self) -> str:
+        return "WARMUP" if self._event_counter < self.warmup_events else "MONITORING"
+
+    @property
+    def _adaptive_buffer(self) -> deque[float]:
+        if self.scoring_mode == "mahalanobis" and self._adaptive_maha_buffer:
+            return self._adaptive_maha_buffer
+        return self._adaptive_mse_buffer
+
+    def _static_val_errors(self) -> np.ndarray:
+        if self.scoring_mode == "mahalanobis" and len(self._calibrated_maha_errors) > 0:
+            return self._calibrated_maha_errors
+        if len(self._calibrated_mse_errors) > 0:
+            return self._calibrated_mse_errors
+        return np.asarray(self._adaptive_buffer, dtype=np.float64)
 
     def configure(
         self,
@@ -133,18 +272,13 @@ class StreamingDetector:
         adaptive_threshold: bool | None = None,
         adaptive_window: int | None = None,
     ) -> None:
-        """Update scoring/decision parameters without reloading PyTorch weights."""
-        reseed = False
+        """Update scoring/decision parameters without resetting learned weights."""
         if sigma is not None:
             self.sigma = float(sigma)
         if scoring_mode is not None:
             mode = scoring_mode.lower()
             if mode not in ("mse", "mahalanobis"):
                 raise ValueError(f"Unsupported scoring_mode: {scoring_mode!r}")
-            if mode == "mahalanobis" and not self.has_mahalanobis_stats:
-                mode = "mse"
-            if mode != self.scoring_mode:
-                reseed = True
             self.scoring_mode = mode
         if decision_mode is not None:
             if decision_mode not in ("sigma", "percentile"):
@@ -158,15 +292,18 @@ class StreamingDetector:
             new_win = max(10, int(adaptive_window))
             if new_win != self.adaptive_window:
                 self.adaptive_window = new_win
-                self._adaptive_buffer = deque(self._adaptive_buffer, maxlen=new_win)
-        if reseed:
-            self._seed_adaptive_buffer()
+                self._adaptive_mse_buffer = deque(self._adaptive_mse_buffer, maxlen=new_win)
+                self._adaptive_maha_buffer = deque(self._adaptive_maha_buffer, maxlen=new_win)
 
     @property
     def active_val_errors(self) -> np.ndarray:
-        if self.adaptive_threshold and len(self._adaptive_buffer) >= 5:
-            return np.asarray(self._adaptive_buffer, dtype=np.float64)
-        return self._static_val_errors()
+        buf = self._adaptive_buffer
+        if self.adaptive_threshold and len(buf) >= 5:
+            return np.asarray(buf, dtype=np.float64)
+        static = self._static_val_errors()
+        if len(static) >= 5:
+            return static
+        return np.asarray(buf, dtype=np.float64)
 
     @property
     def decision_config(self) -> DecisionConfig:
@@ -177,6 +314,8 @@ class StreamingDetector:
         )
 
     def _thresholds_for(self, val_errs: np.ndarray) -> dict[str, float]:
+        if len(val_errs) == 0:
+            return {"MFA": 0.0, "ALERT": 0.0, "BLOCK": 0.0}
         cfg = self.decision_config
         if cfg.mode == "percentile":
             return {
@@ -199,7 +338,7 @@ class StreamingDetector:
 
     @property
     def static_alert_threshold(self) -> float:
-        """Return static validation-only ALERT threshold for adaptive drift comparison."""
+        """Return post-warmup calibrated ALERT threshold for adaptive drift comparison."""
         return self._thresholds_for(self._static_val_errors())["ALERT"]
 
     @property
@@ -213,13 +352,8 @@ class StreamingDetector:
         return self._country_counts.most_common(1)[0][0]
 
     def reset_state(self) -> None:
-        self.feature_state.reset()
-        self._window_num.clear()
-        self._window_cat.clear()
-        self._event_counter = 0
-        self._last_timestamp = None
-        self._country_counts.clear()
-        self._seed_adaptive_buffer()
+        """Reset stream state and re-initialize the model weights from scratch."""
+        self._init_fresh_state()
 
     def _encode_event(self, event: LoginEvent) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
         raw_feats, cat_vals = self.feature_state.update_and_extract(event)
@@ -233,24 +367,90 @@ class StreamingDetector:
         self._country_counts[event.country] += 1
         return raw_feats, raw_num, scaled_num, cat_vec
 
-    def warmup(self, events: Iterable[LoginEvent], *, populate_window: bool = False) -> int:
-        """Feed historical Train+Val events into StreamFeatureState without emitting alerts.
+    def _update_mahalanobis_stats(self) -> None:
+        if len(self._res_buffer) < len(self.num_cols) + 2:
+            return
+        mat = np.stack(self._res_buffer, axis=0).astype(np.float64)
+        mu = np.mean(mat, axis=0)
+        cov = np.cov(mat, rowvar=False) + 1e-3 * np.eye(mat.shape[1], dtype=np.float64)
+        try:
+            self._maha_mu = mu
+            self._maha_precision = np.linalg.inv(cov)
+        except np.linalg.LinAlgError:
+            self._maha_mu = None
+            self._maha_precision = None
 
-        When ``populate_window=False`` (default), matches ``core/preprocess.py`` test-split
-        windowing where test windows begin strictly at ``val_end_idx``; when ``True``,
-        also pre-fills the sliding window buffer with the last ``seq_len`` baseline frames.
-        """
+    def _maha_distance(self, last_res: np.ndarray) -> float | None:
+        if self._maha_mu is None or self._maha_precision is None:
+            return None
+        diff = last_res - self._maha_mu
+        return float(max(0.0, float(diff @ self._maha_precision @ diff)))
+
+    def _online_train_step(self, *, steps: int) -> float:
+        """Run mini-batch online gradient update on the current window + recent normal replay windows."""
+        recent = list(self._replay_windows)[-self.batch_size :]
+        x_num = torch.from_numpy(np.stack([w[0] for w in recent], axis=0)).float()
+        x_cat = torch.from_numpy(np.stack([w[1] for w in recent], axis=0)).long()
+
+        self.model.train()
+        loss_val = 0.0
+        for _ in range(steps):
+            self.optimizer.zero_grad()
+            recon = self.model(x_num, x_cat)
+            loss = self._criterion(recon, x_num)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            self.optimizer.step()
+            loss_val = float(loss.item())
+        self.model.eval()
+        self.train_steps += 1
+        self.last_train_loss = loss_val
+        return loss_val
+
+    def _recalibrate_baseline(self) -> None:
+        """Snapshot the post-warmup model's normal error distribution so early random-weight noise is cleared."""
+        if not self._replay_windows:
+            return
+        windows = list(self._replay_windows)
+        x_num = torch.from_numpy(np.stack([w[0] for w in windows], axis=0)).float()
+        x_cat = torch.from_numpy(np.stack([w[1] for w in windows], axis=0)).long()
+
+        self.model.eval()
+        with torch.no_grad():
+            recon = self.model(x_num, x_cat)
+            mse_errs = torch.mean((recon - x_num) ** 2, dim=(1, 2)).numpy().astype(np.float64)
+            residuals = (recon[:, -1, :] - x_num[:, -1, :]).numpy().astype(np.float64)
+
+        self._adaptive_mse_buffer.clear()
+        self._res_buffer.clear()
+        for err, res in zip(mse_errs, residuals):
+            if math.isfinite(float(err)):
+                self._adaptive_mse_buffer.append(float(err))
+                self._res_buffer.append(res)
+        self._calibrated_mse_errors = np.asarray(self._adaptive_mse_buffer, dtype=np.float64)
+
+        self._update_mahalanobis_stats()
+        self._adaptive_maha_buffer.clear()
+        if self.has_mahalanobis_stats:
+            for res in self._res_buffer:
+                d = self._maha_distance(res)
+                if d is not None and math.isfinite(d):
+                    self._adaptive_maha_buffer.append(d)
+            self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
+
+    def warmup(self, events: Iterable[LoginEvent], *, populate_window: bool = True) -> int:
+        """Optionally fast-forward initial baseline events through online training without emitting alerts."""
         count = 0
         for ev in events:
-            _, _, scaled_num, cat_vec = self._encode_event(ev)
-            if populate_window:
-                self._window_num.append(scaled_num)
-                self._window_cat.append(cat_vec)
+            self.score_event(ev)
             count += 1
+        if not populate_window:
+            self._window_num.clear()
+            self._window_cat.clear()
         return count
 
     def score_event(self, event: LoginEvent) -> SIEMAlert:
-        """Process a single incoming LoginEvent and emit a scored SIEMAlert."""
+        """Prequential step: test incoming LoginEvent first, then update model weights on normal windows."""
         t0 = time.perf_counter()
         raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event)
         self._window_num.append(scaled_num)
@@ -274,43 +474,97 @@ class StreamingDetector:
         x_num_t = torch.from_numpy(num_seq).unsqueeze(0).float()
         x_cat_t = torch.from_numpy(cat_seq).unsqueeze(0).long()
 
+        # 1. TEST FIRST (strictly prequential, zero leakage)
+        self.model.eval()
         with torch.no_grad():
             recon = self.model(x_num_t, x_cat_t)
             mse_score = float(torch.mean((recon - x_num_t) ** 2).item())
             last_res = (recon[0, -1, :] - x_num_t[0, -1, :]).numpy().astype(np.float64)
             last_sq_err = last_res ** 2
 
-        if self.scoring_mode == "mahalanobis" and self._maha_mu is not None and self._maha_precision is not None:
-            diff = last_res - self._maha_mu
-            score = float(max(0.0, float(diff @ self._maha_precision @ diff)))
+        effective_mode = self.scoring_mode
+        maha_score = self._maha_distance(last_res) if effective_mode == "mahalanobis" else None
+        if effective_mode == "mahalanobis" and maha_score is not None:
+            score = maha_score
         else:
+            effective_mode = "mse"
             score = mse_score
 
+        phase = self.current_phase
         val_errs = self.active_val_errors
-        val_mean = float(np.mean(val_errs))
-        val_std = float(np.std(val_errs))
-        percentile = float(compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0])
+        has_baseline = len(val_errs) >= 5 and phase == "MONITORING"
 
-        decision = decide_window(
-            score,
-            percentile,
-            val_mean,
-            val_std,
-            features=raw_feats,
-            config=self.decision_config,
-        )
+        if has_baseline:
+            val_mean = float(np.mean(val_errs))
+            val_std = float(np.std(val_errs))
+            percentile = float(
+                compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0]
+            )
+            decision = decide_window(
+                score,
+                percentile,
+                val_mean,
+                val_std,
+                features=raw_feats,
+                config=self.decision_config,
+            )
+        else:
+            # Cold-start warmup: ML baseline is still being learned, keep deterministic rule guard active
+            percentile = (
+                float(compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0])
+                if len(val_errs) >= 5
+                else 0.0
+            )
+            decision = decide_window(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                features=raw_feats,
+                config=self.decision_config,
+            )
+
         reasons = explain_window(last_sq_err, self.num_cols, raw_values_row=raw_num, top_k=3)
-        threshold = self.tier_thresholds["ALERT"]
-        # Only feed finite normal (ALLOW) scores into the adaptive baseline so spikes/NaNs never poison thresholds
-        if self.adaptive_threshold and decision["tier"] == "ALLOW" and math.isfinite(score):
-            self._adaptive_buffer.append(score)
+        threshold = self.tier_thresholds["ALERT"] if len(val_errs) >= 5 else 0.0
+
+        # 2. TRAIN SECOND (online weight update on normal windows only; attacks never poison weights)
+        model_updated = False
+        train_loss: float | None = None
+        should_train = math.isfinite(score) and (
+            (phase == "WARMUP" and decision["tier"] not in ("ALERT", "BLOCK"))
+            or (phase == "MONITORING" and decision["tier"] == "ALLOW")
+        )
+        if should_train:
+            self._replay_windows.append((num_seq.copy(), cat_seq.copy()))
+            grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
+            train_loss = self._online_train_step(steps=grad_steps)
+            model_updated = True
+
+            if phase == "WARMUP":
+                if math.isfinite(mse_score):
+                    self._adaptive_mse_buffer.append(mse_score)
+                    self._res_buffer.append(last_res)
+            else:
+                if self.adaptive_threshold and math.isfinite(mse_score):
+                    self._adaptive_mse_buffer.append(mse_score)
+                    self._res_buffer.append(last_res)
+                    self._normal_updates_since_maha += 1
+                    if self._normal_updates_since_maha >= 5:
+                        self._update_mahalanobis_stats()
+                        self._normal_updates_since_maha = 0
+                    if maha_score is not None and math.isfinite(maha_score):
+                        self._adaptive_maha_buffer.append(maha_score)
+
+        if phase == "WARMUP" and self._event_counter == self.warmup_events - 1:
+            self._recalibrate_baseline()
+
         inference_ms = (time.perf_counter() - t0) * 1000.0
 
         alert = SIEMAlert(
             event=event,
             event_index=self._event_counter,
             score=score,
-            scoring_mode=self.scoring_mode,
+            scoring_mode=effective_mode,
             percentile=percentile,
             threshold=threshold,
             tier=decision["tier"],
@@ -321,13 +575,16 @@ class StreamingDetector:
             top_reasons=reasons,
             inference_ms=inference_ms,
             is_warmup_padded=is_padded,
+            phase=phase,
+            model_updated=model_updated,
+            train_loss=train_loss,
         )
         self._event_counter += 1
         return alert
 
 
 class SIEMSimulationEngine:
-    """Orchestrates an EventSource, live attack injection queue, StreamingDetector, and AlertSinks."""
+    """Orchestrates an EventSource, live attack injection queue, online StreamingDetector, and AlertSinks."""
 
     def __init__(
         self,
@@ -360,7 +617,7 @@ class SIEMSimulationEngine:
         return self.pending_injections == 0 and rem == 0
 
     def warmup(self) -> int:
-        """Warm up detector state from source historical baseline (if ParquetReplaySource)."""
+        """Fast-forward any pre-split warmup_events if the source has them (no-op when replay_all=True)."""
         if self._warmed_up:
             return self.warmup_count
         if isinstance(self.source, ParquetReplaySource) and self.source.warmup_events:
@@ -400,7 +657,7 @@ class SIEMSimulationEngine:
         return alert
 
     def reset(self) -> None:
-        """Reset source, detector state, injection queue, and re-run baseline warm-up."""
+        """Reset source, re-initialize detector weights from scratch, and clear injection queue."""
         self.source.reset()
         self.detector.reset_state()
         self._injection_queue.clear()

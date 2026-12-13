@@ -1,9 +1,8 @@
-"""CLI subcommand for streaming single-user SIEM simulation (ECS / Splunk HEC JSONL)."""
+"""CLI subcommand for from-scratch online-learning SIEM simulation (ECS / Splunk HEC JSONL)."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections import Counter
@@ -20,6 +19,7 @@ from core.siem import (
     SIEMSimulationEngine,
     StreamingDetector,
     SyntheticAttackFactory,
+    preprocess_siem_stream,
 )
 
 
@@ -27,21 +27,32 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--parquet",
         type=str,
+        required=True,
+        help="Path to single-user Parquet file to preprocess and stream from scratch",
+    )
+    parser.add_argument(
+        "--siem-dir",
+        type=str,
         default=None,
-        help="Path to single-user Parquet file (defaults to input_parquet recorded in meta.json)",
+        help="Optional directory to persist SIEM-only siem_meta.json (isolated from Model Studio)",
     )
+    parser.add_argument("--seq-len", type=int, default=10, help="Sliding window sequence length")
     parser.add_argument(
-        "--data-dir",
-        type=str,
-        default="artifacts/processed",
-        help="Directory containing meta.json and preprocessed artifacts",
+        "--warmup-events",
+        type=int,
+        default=30,
+        help="Initial events used to fit SIEM scaler/vocab and warm up online model weights",
     )
+    parser.add_argument("--hidden-dim", type=int, default=32, help="LSTM/GRU hidden dimension")
+    parser.add_argument("--num-layers", type=int, default=2, help="Number of recurrent layers")
     parser.add_argument(
-        "--model-dir",
-        type=str,
-        default="artifacts/model",
-        help="Directory containing best_model.pt, model_config.json, and val_errors.npy",
+        "--rnn-type",
+        choices=["lstm", "gru"],
+        default="lstm",
+        help="Recurrent backbone type",
     )
+    parser.add_argument("--lr", type=float, default=0.005, help="Online Adam learning rate")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for fresh model init")
     parser.add_argument(
         "--format",
         dest="siem_format",
@@ -75,14 +86,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--adaptive-threshold",
-        action="store_true",
-        help="Enable ALLOW-only rolling adaptive thresholding",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable/disable ALLOW-only rolling adaptive thresholding (default: enabled)",
     )
     parser.add_argument(
         "--adaptive-window",
         type=int,
         default=100,
-        help="Rolling baseline window size when --adaptive-threshold is enabled (default: 100)",
+        help="Rolling baseline window size when adaptive thresholding is enabled (default: 100)",
     )
     parser.add_argument(
         "--speed",
@@ -94,7 +106,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--inject",
         choices=["impossible_travel", "brute_force_burst", "bot_legacy_ua"],
         default=None,
-        help="Optional live attack scenario to inject after warm-up",
+        help="Optional live attack scenario to inject into the stream",
     )
     parser.add_argument(
         "--max-events",
@@ -114,23 +126,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> dict:
     if args.adaptive_window < 10:
         raise SystemExit("--adaptive-window must be >= 10.")
+    if not os.path.isfile(args.parquet):
+        raise FileNotFoundError(f"Parquet file not found: {args.parquet!r}.")
 
-    meta_path = os.path.join(args.data_dir, "meta.json")
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    parquet_path = args.parquet or meta.get("input_parquet")
-    if not parquet_path or not os.path.isfile(parquet_path):
-        raise FileNotFoundError(
-            f"Parquet file not found: {parquet_path!r}. Pass --parquet explicitly."
-        )
-
-    splits = meta.get("splits") or {}
-    val_end_idx = int(splits.get("val_end_idx", 0))
+    siem_meta = preprocess_siem_stream(
+        args.parquet,
+        output_dir=args.siem_dir,
+        seq_len=args.seq_len,
+        warmup_events=args.warmup_events,
+    )
 
     detector = StreamingDetector(
-        data_dir=args.data_dir,
-        model_dir=args.model_dir,
+        siem_meta,
+        hidden_dim=args.hidden_dim,
+        num_layers=args.num_layers,
+        rnn_type=args.rnn_type,
+        lr=args.lr,
+        seed=args.seed,
         sigma=args.sigma,
         scoring_mode=args.scoring_mode,
         decision_mode=args.decision_mode,
@@ -138,7 +150,7 @@ def run(args: argparse.Namespace) -> dict:
         adaptive_threshold=args.adaptive_threshold,
         adaptive_window=args.adaptive_window,
     )
-    source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
+    source = ParquetReplaySource(args.parquet, replay_all=True)
     mem_sink = InMemorySink()
     out_target = sys.stdout if args.output == "-" else args.output
     jsonl_sink = JsonlFileSink(
@@ -149,7 +161,6 @@ def run(args: argparse.Namespace) -> dict:
 
     engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[mem_sink, jsonl_sink])
     try:
-        engine.warmup()
         if args.inject:
             factory_fn = getattr(SyntheticAttackFactory, args.inject)
             injected = factory_fn(
@@ -172,7 +183,8 @@ def run(args: argparse.Namespace) -> dict:
     )
     summary = {
         "user_id": source.user_id,
-        "warmup_events": engine.warmup_count,
+        "warmup_events": detector.warmup_events,
+        "train_steps": detector.train_steps,
         "emitted_events": emitted,
         "tier_counts": dict(tier_counts),
         "avg_inference_ms": round(avg_ms, 3),
@@ -180,8 +192,8 @@ def run(args: argparse.Namespace) -> dict:
         "output": args.output,
     }
     print(
-        f"[SIEM Simulate] user={source.user_id} warmup={engine.warmup_count} "
-        f"emitted={emitted} tiers={dict(tier_counts)} avg_latency={avg_ms:.2f}ms",
+        f"[SIEM Simulate] user={source.user_id} emitted={emitted} "
+        f"train_steps={detector.train_steps} tiers={dict(tier_counts)} avg_latency={avg_ms:.2f}ms",
         file=sys.stderr,
     )
     return summary
@@ -189,7 +201,7 @@ def run(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Stream single-user login events and emit SIEM alerts (ECS / Splunk HEC)."
+        description="Stream single-user login events, train RBA-LSTM online from scratch, and emit SIEM alerts."
     )
     add_arguments(parser)
     run(parser.parse_args())
