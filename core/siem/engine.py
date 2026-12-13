@@ -141,6 +141,10 @@ class StreamingDetector:
         online_grad_steps: int = 1,
         feedback_grad_steps: int = 5,
         fn_margin_weight: float = 0.5,
+        threshold_clamp_min: float = 0.5,
+        threshold_clamp_max: float = 3.0,
+        fn_ttl: int = 20,
+        feedback_lr_scale: float = 0.5,
         max_event_history: int = 2000,
     ) -> None:
         self.meta: dict = dict(siem_meta)
@@ -174,6 +178,10 @@ class StreamingDetector:
         self.enable_rule_escalation: bool = bool(enable_rule_escalation)
         self.adaptive_threshold: bool = bool(adaptive_threshold)
         self.adaptive_window: int = max(10, int(adaptive_window))
+        self.threshold_clamp_min: float = float(threshold_clamp_min)
+        self.threshold_clamp_max: float = float(threshold_clamp_max)
+        self.fn_ttl: int = int(fn_ttl)
+        self.feedback_lr_scale: float = float(feedback_lr_scale)
 
         self._criterion = nn.MSELoss()
         self.feature_state = StreamFeatureState(
@@ -188,11 +196,16 @@ class StreamingDetector:
             enable_rule_escalation=enable_rule_escalation,
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
+            threshold_clamp_min=threshold_clamp_min,
+            threshold_clamp_max=threshold_clamp_max,
+            fn_ttl=fn_ttl,
+            feedback_lr_scale=feedback_lr_scale,
         )
 
     def _init_fresh_state(self) -> None:
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
+        self._rng = np.random.default_rng(self.seed)
         self.model = LSTMAutoencoder(
             num_dim=len(self.num_cols),
             cat_dims=self.cat_dims,
@@ -207,20 +220,25 @@ class StreamingDetector:
         self.feature_state.reset()
         self._window_num: deque[np.ndarray] = deque(maxlen=self.seq_len)
         self._window_cat: deque[np.ndarray] = deque(maxlen=self.seq_len)
-        self._replay_windows: deque[tuple[int, np.ndarray, np.ndarray]] = deque(
+        self._window_ids: deque[int] = deque(maxlen=self.seq_len)
+        self._replay_windows: deque[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = deque(
             maxlen=self.replay_buffer_size
         )
-        self._attack_windows: deque[tuple[int, np.ndarray, np.ndarray]] = deque(maxlen=64)
+        self._attack_windows: deque[tuple[int, np.ndarray, np.ndarray, int]] = deque(maxlen=64)
         self._event_records: dict[int, dict[str, Any]] = {}
         self._event_record_order: deque[int] = deque()
         self._feedback_tags: dict[int, str] = {}
 
         self._adaptive_mse_buffer: deque[float] = deque(maxlen=self.adaptive_window)
+        self._adaptive_mse_ids: deque[tuple[int, ...]] = deque(maxlen=self.adaptive_window)
         self._adaptive_maha_buffer: deque[float] = deque(maxlen=self.adaptive_window)
+        self._adaptive_maha_ids: deque[tuple[int, ...]] = deque(maxlen=self.adaptive_window)
         self._calibrated_mse_errors: np.ndarray = np.empty(0, dtype=np.float64)
         self._calibrated_maha_errors: np.ndarray = np.empty(0, dtype=np.float64)
 
-        self._res_buffer: deque[np.ndarray] = deque(maxlen=max(64, self.adaptive_window))
+        res_cap = max(64, self.adaptive_window)
+        self._res_buffer: deque[np.ndarray] = deque(maxlen=res_cap)
+        self._res_ids: deque[tuple[int, ...]] = deque(maxlen=res_cap)
         self._maha_mu: np.ndarray | None = None
         self._maha_precision: np.ndarray | None = None
 
@@ -261,6 +279,10 @@ class StreamingDetector:
         enable_rule_escalation: bool | None = None,
         adaptive_threshold: bool | None = None,
         adaptive_window: int | None = None,
+        threshold_clamp_min: float | None = None,
+        threshold_clamp_max: float | None = None,
+        fn_ttl: int | None = None,
+        feedback_lr_scale: float | None = None,
     ) -> None:
         """Update scoring/decision parameters without resetting learned weights."""
         if sigma is not None:
@@ -283,7 +305,25 @@ class StreamingDetector:
             if new_win != self.adaptive_window:
                 self.adaptive_window = new_win
                 self._adaptive_mse_buffer = deque(self._adaptive_mse_buffer, maxlen=new_win)
+                self._adaptive_mse_ids = deque(self._adaptive_mse_ids, maxlen=new_win)
                 self._adaptive_maha_buffer = deque(self._adaptive_maha_buffer, maxlen=new_win)
+                self._adaptive_maha_ids = deque(self._adaptive_maha_ids, maxlen=new_win)
+        new_cmin = self.threshold_clamp_min if threshold_clamp_min is None else float(threshold_clamp_min)
+        new_cmax = self.threshold_clamp_max if threshold_clamp_max is None else float(threshold_clamp_max)
+        if new_cmin <= 0.0 or new_cmax < new_cmin:
+            raise ValueError(
+                f"threshold_clamp_min ({new_cmin}) must be > 0 and <= threshold_clamp_max ({new_cmax})."
+            )
+        self.threshold_clamp_min = new_cmin
+        self.threshold_clamp_max = new_cmax
+        if fn_ttl is not None:
+            if int(fn_ttl) < 0:
+                raise ValueError(f"fn_ttl must be >= 0, got {fn_ttl}.")
+            self.fn_ttl = int(fn_ttl)
+        if feedback_lr_scale is not None:
+            if float(feedback_lr_scale) <= 0.0:
+                raise ValueError(f"feedback_lr_scale must be > 0, got {feedback_lr_scale}.")
+            self.feedback_lr_scale = float(feedback_lr_scale)
 
     @property
     def active_val_errors(self) -> np.ndarray:
@@ -323,8 +363,26 @@ class StreamingDetector:
 
     @property
     def tier_thresholds(self) -> dict[str, float]:
-        """Return active numeric score thresholds for MFA, ALERT, and BLOCK."""
-        return self._thresholds_for(self.active_val_errors)
+        """Return active numeric score thresholds for MFA, ALERT, and BLOCK (clamped to static anchor band)."""
+        raw = self._thresholds_for(self.active_val_errors)
+        if not self.adaptive_threshold:
+            return raw
+        anchor_errs = (
+            self._calibrated_maha_errors
+            if self.scoring_mode == "mahalanobis" and len(self._calibrated_maha_errors) >= 5
+            else self._calibrated_mse_errors
+        )
+        if len(anchor_errs) < 5:
+            return raw
+        anchor = self._thresholds_for(anchor_errs)
+        return {
+            tier: (
+                float(np.clip(val, anchor[tier] * self.threshold_clamp_min, anchor[tier] * self.threshold_clamp_max))
+                if anchor[tier] > 0.0
+                else val
+            )
+            for tier, val in raw.items()
+        }
 
     @property
     def static_alert_threshold(self) -> float:
@@ -370,9 +428,10 @@ class StreamingDetector:
 
         # Backfill Mahalanobis baseline on first activation so scores are never compared against MSE thresholds
         if not self._adaptive_maha_buffer:
-            for d in stats["val_mahalanobis"]:
+            for d, w_ids in zip(stats["val_mahalanobis"], self._res_ids):
                 if math.isfinite(float(d)):
                     self._adaptive_maha_buffer.append(float(d))
+                    self._adaptive_maha_ids.append(w_ids)
             if len(self._calibrated_maha_errors) == 0 and self._adaptive_maha_buffer:
                 self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
 
@@ -395,55 +454,138 @@ class StreamingDetector:
             return float(max(mse_thr * 1.5, mse_mean * 3.0, 0.5))
         return 1.0
 
-    def _online_train_step(self, *, steps: int) -> float:
-        """Run mini-batch online gradient update on recent normal replay windows (+ bounded margin on tagged FNs)."""
+    def _maha_margin_target(self) -> float:
+        """Compute a safe upper Mahalanobis margin for bounded hinge loss on analyst-tagged false negatives."""
+        maha_errs = (
+            self._calibrated_maha_errors
+            if len(self._calibrated_maha_errors) >= 5
+            else np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
+        )
+        if len(maha_errs) >= 5:
+            maha_thr = self._thresholds_for(maha_errs)["ALERT"]
+            maha_mean = float(np.mean(maha_errs))
+            return float(max(maha_thr * 1.5, maha_mean * 3.0, 1.0))
+        return 1.0
+
+    def _sample_replay_batch(
+        self,
+        *,
+        focus_latest: bool = False,
+    ) -> list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]]:
+        """Randomly sample a mini-batch from replay windows to prevent catastrophic forgetting."""
+        buf = list(self._replay_windows)
+        n = len(buf)
+        if n <= self.batch_size:
+            return buf
+        if focus_latest:
+            idxs = self._rng.choice(n - 1, size=self.batch_size - 1, replace=False)
+            return [buf[int(i)] for i in idxs] + [buf[-1]]
+        idxs = self._rng.choice(n, size=self.batch_size, replace=False)
+        return [buf[int(i)] for i in idxs]
+
+    def _tick_attack_ttl(self) -> None:
+        """Decrement remaining TTL on FN attack windows and expire stale entries."""
+        if not self._attack_windows:
+            return
+        self._attack_windows = deque(
+            ((eid, x_n, x_c, ttl - 1) for eid, x_n, x_c, ttl in self._attack_windows if ttl > 1),
+            maxlen=64,
+        )
+
+    def _online_train_step(
+        self,
+        *,
+        steps: int,
+        is_feedback: bool = False,
+        focus_normal: bool = False,
+        include_attacks: bool = True,
+    ) -> float:
+        """Run mini-batch online gradient update on sampled normal replay windows (+ TTL-bounded FN margin)."""
         has_normal = len(self._replay_windows) > 0
-        has_attacks = len(self._attack_windows) > 0 and self.fn_margin_weight > 0.0
+        active_attacks = (
+            [w for w in self._attack_windows if is_feedback or w[3] > 0]
+            if (include_attacks and self.fn_margin_weight > 0.0)
+            else []
+        )
+        has_attacks = len(active_attacks) > 0
         if not has_normal and not has_attacks:
             return 0.0
 
         if has_normal:
-            recent = list(self._replay_windows)[-self.batch_size :]
-            x_num = torch.from_numpy(np.stack([w[1] for w in recent], axis=0)).float()
-            x_cat = torch.from_numpy(np.stack([w[2] for w in recent], axis=0)).long()
+            batch = self._sample_replay_batch(focus_latest=focus_normal or not is_feedback)
+            x_num = torch.from_numpy(np.stack([w[1] for w in batch], axis=0)).float()
+            x_cat = torch.from_numpy(np.stack([w[2] for w in batch], axis=0)).long()
         if has_attacks:
-            atk_recent = list(self._attack_windows)[-self.batch_size :]
+            atk_recent = active_attacks[-self.batch_size :]
             ax_num = torch.from_numpy(np.stack([w[1] for w in atk_recent], axis=0)).float()
             ax_cat = torch.from_numpy(np.stack([w[2] for w in atk_recent], axis=0)).long()
-            margin = self._mse_margin_target()
+            mse_margin = self._mse_margin_target()
+            use_maha_margin = self.scoring_mode == "mahalanobis" and self.has_mahalanobis_stats
+            if use_maha_margin:
+                assert self._maha_mu is not None and self._maha_precision is not None
+                mu_t = torch.from_numpy(self._maha_mu).float()
+                prec_t = torch.from_numpy(self._maha_precision).float()
+                maha_margin = self._maha_margin_target()
+
+        orig_lrs = [pg["lr"] for pg in self.optimizer.param_groups]
+        if is_feedback and self.feedback_lr_scale != 1.0:
+            for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
+                pg["lr"] = base_lr * self.feedback_lr_scale
 
         self.model.train()
         loss_val = 0.0
-        for _ in range(steps):
-            self.optimizer.zero_grad()
-            loss = torch.tensor(0.0)
-            if has_normal:
-                recon = self.model(x_num, x_cat)
-                loss = loss + self._criterion(recon, x_num)
-            if has_attacks:
-                a_recon = self.model(ax_num, ax_cat)
-                a_mse = torch.mean((a_recon - ax_num) ** 2, dim=(1, 2))
-                margin_loss = torch.relu(margin - a_mse).mean()
-                loss = loss + self.fn_margin_weight * margin_loss
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-            self.optimizer.step()
-            loss_val = float(loss.item())
-        self.model.eval()
+        try:
+            for _ in range(steps):
+                self.optimizer.zero_grad()
+                loss = torch.tensor(0.0)
+                if has_normal:
+                    recon = self.model(x_num, x_cat)
+                    loss = loss + self._criterion(recon, x_num)
+                if has_attacks:
+                    a_recon = self.model(ax_num, ax_cat)
+                    a_mse = torch.mean((a_recon - ax_num) ** 2, dim=(1, 2))
+                    mse_hinge = torch.relu(mse_margin - a_mse).mean()
+                    if use_maha_margin:
+                        a_last_res = a_recon[:, -1, :] - ax_num[:, -1, :]
+                        diff = a_last_res - mu_t
+                        a_maha = torch.clamp((diff @ prec_t * diff).sum(dim=-1), min=0.0)
+                        maha_hinge = torch.relu(maha_margin - a_maha).mean() / max(maha_margin, 1.0)
+                        margin_loss = 0.5 * maha_hinge + 0.5 * mse_hinge
+                    else:
+                        margin_loss = mse_hinge
+                    loss = loss + self.fn_margin_weight * margin_loss
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                self.optimizer.step()
+                loss_val = float(loss.item())
+        finally:
+            if is_feedback and self.feedback_lr_scale != 1.0:
+                for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
+                    pg["lr"] = base_lr
+            self.model.eval()
+
+        if not is_feedback:
+            self._tick_attack_ttl()
         self.train_steps += 1
         self.last_train_loss = loss_val
         return loss_val
 
+    def _clear_all_baselines(self) -> None:
+        self._adaptive_mse_buffer.clear()
+        self._adaptive_mse_ids.clear()
+        self._adaptive_maha_buffer.clear()
+        self._adaptive_maha_ids.clear()
+        self._res_buffer.clear()
+        self._res_ids.clear()
+        self._calibrated_mse_errors = np.empty(0, dtype=np.float64)
+        self._calibrated_maha_errors = np.empty(0, dtype=np.float64)
+        self._maha_mu = None
+        self._maha_precision = None
+
     def _recalibrate_baseline(self) -> None:
-        """Snapshot the post-warmup/post-feedback model's normal error distribution on clean replay windows."""
+        """Snapshot the post-warmup model's frozen static anchor distribution on clean replay windows."""
         if not self._replay_windows:
-            self._adaptive_mse_buffer.clear()
-            self._adaptive_maha_buffer.clear()
-            self._res_buffer.clear()
-            self._calibrated_mse_errors = np.empty(0, dtype=np.float64)
-            self._calibrated_maha_errors = np.empty(0, dtype=np.float64)
-            self._maha_mu = None
-            self._maha_precision = None
+            self._clear_all_baselines()
             return
         windows = list(self._replay_windows)
         x_num = torch.from_numpy(np.stack([w[1] for w in windows], axis=0)).float()
@@ -456,20 +598,26 @@ class StreamingDetector:
             residuals = (recon[:, -1, :] - x_num[:, -1, :]).numpy().astype(np.float64)
 
         self._adaptive_mse_buffer.clear()
+        self._adaptive_mse_ids.clear()
         self._res_buffer.clear()
-        for err, res in zip(mse_errs, residuals):
+        self._res_ids.clear()
+        for w, err, res in zip(windows, mse_errs, residuals):
             if math.isfinite(float(err)):
                 self._adaptive_mse_buffer.append(float(err))
+                self._adaptive_mse_ids.append(w[3])
                 self._res_buffer.append(res)
+                self._res_ids.append(w[3])
         self._calibrated_mse_errors = np.asarray(self._adaptive_mse_buffer, dtype=np.float64)
 
         self._update_mahalanobis_stats()
         self._adaptive_maha_buffer.clear()
+        self._adaptive_maha_ids.clear()
         if self.has_mahalanobis_stats:
-            for res in self._res_buffer:
+            for res, w_ids in zip(self._res_buffer, self._res_ids):
                 d = self._maha_distance(res)
                 if d is not None and math.isfinite(d):
                     self._adaptive_maha_buffer.append(d)
+                    self._adaptive_maha_ids.append(w_ids)
             self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
 
     def _score_window(self, num_seq: np.ndarray, cat_seq: np.ndarray) -> tuple[float, float | None, float]:
@@ -486,15 +634,43 @@ class StreamingDetector:
         active = maha_score if (self.scoring_mode == "mahalanobis" and maha_score is not None and has_maha) else mse_score
         return mse_score, maha_score, float(active)
 
-    def _purge_from_normal(self, event_index: int) -> bool:
-        """Remove an event from normal replay windows (baseline buffers are rebuilt by _recalibrate_baseline)."""
-        if not any(w[0] == event_index for w in self._replay_windows):
-            return False
-        self._replay_windows = deque(
-            (w for w in self._replay_windows if w[0] != event_index),
-            maxlen=self.replay_buffer_size,
-        )
-        return True
+    @staticmethod
+    def _filter_pair(
+        vals: deque,
+        ids: deque[tuple[int, ...]],
+        event_index: int,
+    ) -> tuple[deque, deque[tuple[int, ...]]]:
+        kept_v = deque(maxlen=vals.maxlen)
+        kept_i = deque(maxlen=ids.maxlen)
+        for v, w_ids in zip(vals, ids):
+            if event_index not in w_ids:
+                kept_v.append(v)
+                kept_i.append(w_ids)
+        return kept_v, kept_i
+
+    def _purge_from_normal(self, event_index: int, *, include_contaminated: bool = False) -> bool:
+        """Remove an event (and optionally any subsequent contaminated windows) from normal buffers."""
+        before_len = len(self._replay_windows)
+        if include_contaminated:
+            self._replay_windows = deque(
+                (w for w in self._replay_windows if event_index not in w[3]),
+                maxlen=self.replay_buffer_size,
+            )
+            self._adaptive_mse_buffer, self._adaptive_mse_ids = self._filter_pair(
+                self._adaptive_mse_buffer, self._adaptive_mse_ids, event_index
+            )
+            self._adaptive_maha_buffer, self._adaptive_maha_ids = self._filter_pair(
+                self._adaptive_maha_buffer, self._adaptive_maha_ids, event_index
+            )
+            self._res_buffer, self._res_ids = self._filter_pair(
+                self._res_buffer, self._res_ids, event_index
+            )
+        else:
+            self._replay_windows = deque(
+                (w for w in self._replay_windows if w[0] != event_index),
+                maxlen=self.replay_buffer_size,
+            )
+        return len(self._replay_windows) < before_len
 
     def _purge_from_attacks(self, event_index: int) -> bool:
         """Remove an event from confirmed false-negative attack windows."""
@@ -507,7 +683,7 @@ class StreamingDetector:
         return True
 
     def record_feedback(self, event_index: int, tag: str) -> dict[str, Any]:
-        """Apply SOC analyst verdict ('default', 'false_positive', 'false_negative') to a scored event."""
+        """Apply SOC analyst verdict ('default', 'false_positive', 'false_negative') without in-sample recalibration."""
         norm_tag = str(tag).strip().lower()
         if norm_tag not in ANALYST_TAGS:
             raise ValueError(f"Unsupported analyst tag {tag!r}. Expected one of {ANALYST_TAGS}.")
@@ -517,6 +693,7 @@ class StreamingDetector:
         rec = self._event_records[event_index]
         num_seq: np.ndarray = rec["num_seq"]
         cat_seq: np.ndarray = rec["cat_seq"]
+        win_ids: tuple[int, ...] = rec["window_ids"]
         prev_tag = self._feedback_tags.get(event_index, "default")
 
         mse_before, _, score_before = self._score_window(num_seq, cat_seq)
@@ -526,21 +703,33 @@ class StreamingDetector:
         if prev_tag == norm_tag:
             action = "confirmed_default" if norm_tag == "default" else "already_tagged"
         elif norm_tag == "false_negative":
-            # Missed attack: purge any normal poisoning, push above margin via bounded hinge loss, recalibrate
-            self._purge_from_normal(event_index)
+            # Missed attack: purge event + contaminated subsequent windows, penalize via TTL-bounded margin
+            self._purge_from_normal(event_index, include_contaminated=True)
             self._purge_from_attacks(event_index)
-            self._attack_windows.append((event_index, num_seq.copy(), cat_seq.copy()))
-            train_loss = self._online_train_step(steps=self.feedback_grad_steps)
-            self._recalibrate_baseline()
+            if not self._replay_windows:
+                self._clear_all_baselines()
+            else:
+                self._update_mahalanobis_stats()
+            self._attack_windows.append((event_index, num_seq.copy(), cat_seq.copy(), self.fn_ttl))
+            train_loss = self._online_train_step(
+                steps=self.feedback_grad_steps,
+                is_feedback=True,
+                focus_normal=False,
+                include_attacks=True,
+            )
             self._feedback_tags[event_index] = norm_tag
             action = "purged_and_penalized_fn"
         elif norm_tag == "false_positive":
-            # Benign false alarm: remove from attacks, admit to normal replay, train & recalibrate baseline
+            # Benign false alarm: remove from attacks, admit to normal replay, train with scaled LR
             self._purge_from_attacks(event_index)
-            self._purge_from_normal(event_index)
-            self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy()))
-            train_loss = self._online_train_step(steps=self.feedback_grad_steps)
-            self._recalibrate_baseline()
+            self._purge_from_normal(event_index, include_contaminated=False)
+            self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy(), win_ids))
+            train_loss = self._online_train_step(
+                steps=self.feedback_grad_steps,
+                is_feedback=True,
+                focus_normal=True,
+                include_attacks=False,
+            )
             self._feedback_tags[event_index] = norm_tag
             action = "trained_fp_as_normal"
         else:
@@ -548,10 +737,13 @@ class StreamingDetector:
             if prev_tag == "false_negative":
                 self._purge_from_attacks(event_index)
                 if rec["trained_as_normal"]:
-                    self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy()))
+                    self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy(), win_ids))
             elif prev_tag == "false_positive" and not rec["trained_as_normal"]:
-                self._purge_from_normal(event_index)
-            self._recalibrate_baseline()
+                self._purge_from_normal(event_index, include_contaminated=False)
+            if not self._replay_windows:
+                self._clear_all_baselines()
+            else:
+                self._update_mahalanobis_stats()
             self._feedback_tags.pop(event_index, None)
             action = "reverted_to_default"
 
@@ -580,6 +772,7 @@ class StreamingDetector:
         if not populate_window:
             self._window_num.clear()
             self._window_cat.clear()
+            self._window_ids.clear()
         return count
 
     def score_event(self, event: LoginEvent) -> SIEMAlert:
@@ -588,6 +781,8 @@ class StreamingDetector:
         raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event)
         self._window_num.append(scaled_num)
         self._window_cat.append(cat_vec)
+        self._window_ids.append(self._event_counter)
+        window_ids = tuple(self._window_ids)
 
         is_padded = len(self._window_num) < self.seq_len
         if is_padded:
@@ -636,6 +831,7 @@ class StreamingDetector:
             percentile = float(
                 compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0]
             )
+            active_thresholds = self.tier_thresholds
             decision = decide_window(
                 score,
                 percentile,
@@ -643,6 +839,7 @@ class StreamingDetector:
                 val_std,
                 features=raw_feats,
                 config=self.decision_config,
+                thresholds=active_thresholds,
             )
         else:
             # Cold-start warmup: ML baseline is still being learned, keep deterministic rule guard active
@@ -668,6 +865,7 @@ class StreamingDetector:
         if decision["tier"] in ("ALERT", "BLOCK") and len(self._window_num) > 0:
             self._window_num.pop()
             self._window_cat.pop()
+            self._window_ids.pop()
 
         model_updated = False
         train_loss: float | None = None
@@ -676,7 +874,7 @@ class StreamingDetector:
             or (phase == "MONITORING" and decision["tier"] == "ALLOW")
         )
         if should_train:
-            self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy()))
+            self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy(), window_ids))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
             if grad_steps > 0:
                 train_loss = self._online_train_step(steps=grad_steps)
@@ -685,12 +883,16 @@ class StreamingDetector:
             if phase == "WARMUP":
                 if math.isfinite(mse_score):
                     self._adaptive_mse_buffer.append(mse_score)
+                    self._adaptive_mse_ids.append(window_ids)
                     self._res_buffer.append(last_res)
+                    self._res_ids.append(window_ids)
             else:
                 if math.isfinite(mse_score) and (self.adaptive_threshold or not self.has_mahalanobis_stats):
                     if self.adaptive_threshold:
                         self._adaptive_mse_buffer.append(mse_score)
+                        self._adaptive_mse_ids.append(window_ids)
                     self._res_buffer.append(last_res)
+                    self._res_ids.append(window_ids)
                     self._normal_updates_since_maha += 1
                     if self._normal_updates_since_maha >= 5 or (
                         not self.has_mahalanobis_stats and len(self._res_buffer) >= 10
@@ -699,12 +901,14 @@ class StreamingDetector:
                         self._normal_updates_since_maha = 0
                     if self.adaptive_threshold and maha_score is not None and math.isfinite(maha_score):
                         self._adaptive_maha_buffer.append(maha_score)
+                        self._adaptive_maha_ids.append(window_ids)
 
         # Cache scored window so SOC analysts can retroactively tag FP / FN / TP-TN
         self._event_records[self._event_counter] = {
             "event_index": self._event_counter,
             "num_seq": num_seq.copy(),
             "cat_seq": cat_seq.copy(),
+            "window_ids": window_ids,
             "tier": decision["tier"],
             "trained_as_normal": should_train,
         }
@@ -936,6 +1140,10 @@ def run_siem_simulation(
     enable_rule_escalation: bool = True,
     adaptive_threshold: bool = True,
     adaptive_window: int = 100,
+    threshold_clamp_min: float = 0.5,
+    threshold_clamp_max: float = 3.0,
+    fn_ttl: int = 20,
+    feedback_lr_scale: float = 0.5,
     speed: float = 0.0,
     inject: str | None = None,
     max_events: int | None = None,
@@ -973,6 +1181,10 @@ def run_siem_simulation(
         enable_rule_escalation=enable_rule_escalation,
         adaptive_threshold=adaptive_threshold,
         adaptive_window=adaptive_window,
+        threshold_clamp_min=threshold_clamp_min,
+        threshold_clamp_max=threshold_clamp_max,
+        fn_ttl=fn_ttl,
+        feedback_lr_scale=feedback_lr_scale,
     )
 
     delay_sec = (1.0 / speed) if speed and speed > 0 else 0.0

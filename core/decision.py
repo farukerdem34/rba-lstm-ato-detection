@@ -95,7 +95,17 @@ def _ml_tier_from_score(
     val_mean: float,
     val_std: float,
     cfg: DecisionConfig,
+    thresholds: dict[str, float] | None = None,
 ) -> AlertTier:
+    if thresholds is not None:
+        if score > thresholds["BLOCK"]:
+            return AlertTier.BLOCK
+        if score > thresholds["ALERT"]:
+            return AlertTier.ALERT
+        if score > thresholds["MFA"]:
+            return AlertTier.MFA
+        return AlertTier.ALLOW
+
     if cfg.mode == "percentile":
         if percentile >= cfg.pct_block:
             return AlertTier.BLOCK
@@ -160,10 +170,11 @@ def decide_window(
     *,
     features: dict[str, Any] | None = None,
     config: DecisionConfig | None = None,
+    thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Produce a 4-tier RBA decision for a single login window."""
     cfg = config or DecisionConfig()
-    ml_tier = _ml_tier_from_score(score, percentile, val_mean, val_std, cfg)
+    ml_tier = _ml_tier_from_score(score, percentile, val_mean, val_std, cfg, thresholds=thresholds)
 
     triggered_rules: list[str] = []
     final_tier = ml_tier
