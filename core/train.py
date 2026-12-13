@@ -13,6 +13,7 @@ from sklearn.covariance import LedoitWolf
 from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
+from core.registry import allocate_version_dir, commit_version, compute_meta_hash
 
 
 def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> dict[str, np.ndarray]:
@@ -91,6 +92,7 @@ def train_model(
     noise_std: float = 0.0,
     use_lr_scheduler: bool = True,
     on_epoch_end: Callable[[int, int, float, float, bool], None] | None = None,
+    version_note: str | None = None,
 ) -> dict:
     if epochs < 1:
         raise ValueError(f"epochs en az 1 olmalıdır (verilen: {epochs}).")
@@ -224,13 +226,18 @@ def train_model(
             "Doğrulama kaybı tüm epoch'larda geçersiz (NaN/Inf) oldu; model kaydedilmedi."
         )
 
-    torch.save(best_state_dict, os.path.join(output_dir, "best_model.pt"))
-    np.save(os.path.join(output_dir, "val_errors.npy"), best_val_errors)
+    data_meta_hash = compute_meta_hash(meta)
+    version_id, version_dir = allocate_version_dir(output_dir)
+
+    torch.save(best_state_dict, os.path.join(version_dir, "best_model.pt"))
+    np.save(os.path.join(version_dir, "val_errors.npy"), best_val_errors)
     if best_val_last_residuals is not None:
         maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
-        np.savez(os.path.join(output_dir, "val_error_stats.npz"), **maha_stats)
+        np.savez(os.path.join(version_dir, "val_error_stats.npz"), **maha_stats)
 
     train_config = {
+        "version_id": version_id,
+        "data_meta_hash": data_meta_hash,
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "dropout": dropout,
@@ -253,7 +260,15 @@ def train_model(
         "best_val_loss": best_val_loss,
         "history": history,
     }
-    with open(os.path.join(output_dir, "model_config.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(version_dir, "model_config.json"), "w", encoding="utf-8") as f:
         json.dump(train_config, f, indent=2)
+
+    commit_version(
+        output_dir,
+        version_id,
+        train_config,
+        data_meta_hash=data_meta_hash,
+        note=version_note,
+    )
 
     return train_config

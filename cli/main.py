@@ -11,7 +11,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cli import evaluate, extract, preprocess, simulate, synthetic, train
+from cli import evaluate, extract, model, preprocess, simulate, synthetic, train
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,6 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("preprocess", "Run causal feature engineering and 3D windowing", preprocess),
         ("train", "Train the LSTM-Autoencoder on normal login windows", train),
         ("evaluate", "Evaluate test-set anomalies and save score plots", evaluate),
+        ("model", "List, roll back, or prune versioned model artifacts", model),
         ("simulate", "Stream single-user events and emit SIEM alerts (ECS / Splunk HEC)", simulate),
     ]
     for name, help_text, module in commands:

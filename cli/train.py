@@ -30,6 +30,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient norm clipping limit (0 to disable)")
     parser.add_argument("--noise-std", type=float, default=0.0, help="Gaussian noise std for denoising training (0 to disable)")
     parser.add_argument("--no-lr-scheduler", action="store_true", help="Disable ReduceLROnPlateau learning rate scheduler")
+    parser.add_argument("--note", type=str, default=None, help="Optional release note stored in model registry")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -56,10 +57,13 @@ def run(args: argparse.Namespace) -> None:
         noise_std=args.noise_std,
         use_lr_scheduler=not args.no_lr_scheduler,
         on_epoch_end=log_epoch,
+        version_note=args.note,
     )
     if config["stopped_early"]:
         print(f"Early stopping triggered (Epoch {config['epochs_run']}).")
-    print(f"Saved best model and validation errors -> {args.output_dir}")
+    print(
+        f"Saved version {config['version_id']} (val MSE={config['best_val_loss']:.5f}) -> {args.output_dir}"
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
