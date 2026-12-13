@@ -94,11 +94,15 @@ def translate_feature_reason(feature_name: str, *, lang: str | None = None) -> s
 
 
 def translate_rule_text(rule_text: str, *, lang: str | None = None) -> str:
-    """Map core RBA rule strings to the active UI language."""
+    """Map core RBA rule IDs (or legacy Turkish strings) to the active UI language."""
+    active = normalize_lang(lang) if lang is not None else get_lang()
+    rules_table = load_translations(active).get("rules", {})
+    if isinstance(rules_table, dict) and rule_text in rules_table:
+        return str(rules_table[rule_text])
     key = _CORE_RULE_KEY_MAP.get(rule_text)
     if key is None:
         return rule_text
-    return t(key, lang=lang)
+    return t(key, lang=active)
 
 
 def translate_tier_label(tier_name: str, *, lang: str | None = None) -> str:

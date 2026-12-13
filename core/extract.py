@@ -13,7 +13,9 @@ def resolve_csv_path(
     dataset: str = "dasgroup/rba-dataset",
     csv_name: str = "rba-dataset.csv",
 ) -> str:
-    if csv_path and os.path.isfile(csv_path):
+    if csv_path:
+        if not os.path.isfile(csv_path):
+            raise FileNotFoundError(f"CSV file not found: {csv_path}")
         return csv_path
     local_default = os.path.join("rba-data", csv_name)
     if os.path.isfile(local_default):

@@ -32,6 +32,12 @@ page = st.navigation(
             icon=":material/database:",
             help=t("nav.data_explorer_help"),
         ),
+        st.Page(
+            "app_pages/siem_simulation.py",
+            title=t("nav.siem_simulation_title"),
+            icon=":material/stream:",
+            help=t("nav.siem_simulation_help"),
+        ),
     ],
     position="top",
 )

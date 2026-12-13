@@ -1,0 +1,552 @@
+"""SIEM Data Stream Simulation page — real-time single-user SOC console."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import timedelta
+
+import pandas as pd
+import streamlit as st
+
+from app.utils.artifacts import (
+    artifact_dirs_for_parquet,
+    has_model_artifacts,
+    has_processed_artifacts,
+    load_processed_meta,
+)
+from app.utils.charts import render_siem_live_timeline
+from app.utils.i18n import (
+    format_explanation_summary_localized,
+    t,
+    translate_rule_text,
+    translate_tier_label,
+)
+from app.utils.ui import card_header, render_parquet_selector
+from core.siem import (
+    InMemorySink,
+    ParquetReplaySource,
+    SIEMAlert,
+    SIEMSimulationEngine,
+    StreamingDetector,
+    SyntheticAttackFactory,
+)
+
+# ---------------------------------------------------------------------------
+# Session-state helpers
+# ---------------------------------------------------------------------------
+
+
+def _clear_siem_state() -> None:
+    for key in (
+        "siem_engine",
+        "siem_sink",
+        "siem_context_key",
+        "siem_running",
+        "siem_selected_idx",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _ensure_engine(
+    parquet_path: str,
+    processed_dir: str,
+    model_dir: str,
+    *,
+    sigma: float,
+    scoring_mode: str,
+    decision_mode: str,
+    enable_rule_escalation: bool,
+) -> tuple[SIEMSimulationEngine, InMemorySink]:
+    meta_path = os.path.join(processed_dir, "meta.json")
+    model_path = os.path.join(model_dir, "best_model.pt")
+    meta_mtime = os.path.getmtime(meta_path) if os.path.isfile(meta_path) else 0.0
+    model_mtime = os.path.getmtime(model_path) if os.path.isfile(model_path) else 0.0
+    ctx_key = (parquet_path, processed_dir, model_dir, meta_mtime, model_mtime)
+    if (
+        st.session_state.get("siem_context_key") != ctx_key
+        or "siem_engine" not in st.session_state
+        or "siem_sink" not in st.session_state
+    ):
+        meta = load_processed_meta(processed_dir)
+        splits = meta.get("splits") or {}
+        val_end_idx = int(splits.get("val_end_idx", 0))
+
+        detector = StreamingDetector(
+            data_dir=processed_dir,
+            model_dir=model_dir,
+            sigma=sigma,
+            scoring_mode=scoring_mode,
+            decision_mode=decision_mode,
+            enable_rule_escalation=enable_rule_escalation,
+        )
+        source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
+        sink = InMemorySink(max_events=2000)
+        engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
+        engine.warmup()
+
+        st.session_state.siem_engine = engine
+        st.session_state.siem_sink = sink
+        st.session_state.siem_context_key = ctx_key
+        st.session_state.siem_running = False
+        st.session_state.siem_selected_idx = None
+    else:
+        engine = st.session_state.siem_engine
+        sink = st.session_state.siem_sink
+        engine.detector.configure(
+            sigma=sigma,
+            scoring_mode=scoring_mode,
+            decision_mode=decision_mode,
+            enable_rule_escalation=enable_rule_escalation,
+        )
+    return engine, sink
+
+
+def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
+    rows = []
+    for a in alerts:
+        ev = a.event
+        summary = format_explanation_summary_localized(a.top_reasons, max_items=2)
+        if a.triggered_rules:
+            loc_rules = [translate_rule_text(r) for r in a.triggered_rules]
+            summary = f"{summary} | {'; '.join(loc_rules)}"
+        rows.append(
+            {
+                "event_idx": a.event_index,
+                "timestamp": ev.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                "tier": a.tier,
+                "tier_label": translate_tier_label(a.tier),
+                "source": ev.source,
+                "scenario": ev.attack_scenario or "-",
+                "country": ev.country,
+                "asn": ev.asn,
+                "ip_address": ev.ip_address,
+                "device": ev.device_type,
+                "login_ok": ev.login_successful,
+                "score": round(a.score, 6),
+                "percentile_pct": round(a.percentile * 100.0, 1),
+                "escalated": a.escalated,
+                "latency_ms": round(a.inference_ms, 2),
+                "reasons": summary,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _export_jsonl(alerts: list[SIEMAlert], siem_format: str) -> str:
+    lines = []
+    for a in alerts:
+        doc = a.to_ecs_dict() if siem_format == "ecs" else a.to_splunk_hec_dict()
+        lines.append(json.dumps(doc, ensure_ascii=False))
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+# ---------------------------------------------------------------------------
+# Page body
+# ---------------------------------------------------------------------------
+
+st.caption(t("siem.page_caption"))
+
+with st.container(border=True):
+    sel_col, cfg_col = st.columns([1.2, 2.0], vertical_alignment="bottom")
+    with sel_col:
+        selected_parquet = render_parquet_selector(key="siem_parquet_selector")
+
+    processed_dir, model_dir = artifact_dirs_for_parquet(selected_parquet)
+    ready = bool(
+        selected_parquet
+        and os.path.isfile(selected_parquet)
+        and has_processed_artifacts(processed_dir)
+        and has_model_artifacts(model_dir)
+    )
+
+    if not ready:
+        with cfg_col:
+            st.info(t("siem.not_ready_notice"), icon=":material/info:")
+        _clear_siem_state()
+        st.stop()
+
+    assert selected_parquet is not None and processed_dir is not None and model_dir is not None
+
+    with cfg_col:
+        c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.0, 0.9], vertical_alignment="bottom")
+        with c1:
+            scoring_mode = st.segmented_control(
+                t("siem.scoring_mode_label"),
+                options=["mse", "mahalanobis"],
+                default="mse",
+                format_func=lambda m: "MSE" if m == "mse" else "Mahalanobis",
+                key="siem_scoring_mode",
+                width="stretch",
+            ) or "mse"
+        with c2:
+            decision_mode = st.segmented_control(
+                t("siem.decision_mode_label"),
+                options=["sigma", "percentile"],
+                default="sigma",
+                format_func=lambda m: "Sigma" if m == "sigma" else t("siem.percentile_opt"),
+                key="siem_decision_mode",
+                width="stretch",
+            ) or "sigma"
+        with c3:
+            sigma = st.number_input(
+                t("siem.sigma_label"),
+                min_value=0.5,
+                max_value=20.0,
+                value=float(st.session_state.get("sigma", 3.0)),
+                step=0.25,
+                key="siem_sigma_input",
+            )
+        with c4:
+            speed_eps = st.selectbox(
+                t("siem.speed_label"),
+                options=[0.5, 1.0, 2.0, 5.0],
+                index=1,
+                format_func=lambda v: f"{v:g} ev/s",
+                key="siem_speed_eps",
+            )
+
+    rule_col, info_col = st.columns([1.2, 2.0], vertical_alignment="center")
+    with rule_col:
+        enable_rules = st.toggle(
+            t("siem.rule_escalation_label"),
+            value=True,
+            key="siem_rule_escalation",
+        )
+
+    engine, sink = _ensure_engine(
+        selected_parquet,
+        processed_dir,
+        model_dir,
+        sigma=sigma,
+        scoring_mode=scoring_mode,
+        decision_mode=decision_mode,
+        enable_rule_escalation=enable_rules,
+    )
+
+    with info_col:
+        total_replay = engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
+        st.caption(
+            t(
+                "siem.baseline_caption",
+                user_id=getattr(engine.source, "user_id", "-"),
+                warmup=engine.warmup_count,
+                replay=total_replay,
+                seq_len=engine.detector.seq_len,
+            )
+        )
+
+# ---------------------------------------------------------------------------
+# Stream playback & live attack injection controls
+# ---------------------------------------------------------------------------
+
+with st.container(border=True):
+    ctrl_col, inject_col = st.columns([1.15, 1.85], vertical_alignment="center")
+
+    with ctrl_col:
+        st.markdown(f"**{t('siem.playback_heading')}**")
+        b1, b2, b3 = st.columns(3)
+        is_running = bool(st.session_state.get("siem_running", False))
+        with b1:
+            if is_running:
+                if st.button(
+                    t("siem.pause_btn"),
+                    icon=":material/pause:",
+                    type="primary",
+                    width="stretch",
+                    key="siem_pause_btn",
+                ):
+                    st.session_state.siem_running = False
+                    st.rerun()
+            else:
+                if st.button(
+                    t("siem.play_btn"),
+                    icon=":material/play_arrow:",
+                    type="primary",
+                    width="stretch",
+                    disabled=engine.is_exhausted,
+                    key="siem_play_btn",
+                ):
+                    st.session_state.siem_running = True
+                    st.rerun()
+        with b2:
+            if st.button(
+                t("siem.step_btn"),
+                icon=":material/skip_next:",
+                width="stretch",
+                disabled=engine.is_exhausted,
+                key="siem_step_btn",
+            ):
+                st.session_state.siem_running = False
+                engine.step()
+        with b3:
+            if st.button(
+                t("siem.reset_btn"),
+                icon=":material/replay:",
+                width="stretch",
+                key="siem_reset_btn",
+            ):
+                st.session_state.siem_running = False
+                sink.clear()
+                engine.reset()
+                st.session_state.siem_selected_idx = None
+                st.rerun()
+
+    with inject_col:
+        st.markdown(f"**{t('siem.inject_heading')}**")
+        i1, i2, i3 = st.columns(3)
+        uid = getattr(engine.source, "user_id", "unknown")
+        with i1:
+            if st.button(
+                t("siem.inject_impossible_travel"),
+                icon=":material/flight_takeoff:",
+                width="stretch",
+                key="siem_inj_travel",
+            ):
+                evs = SyntheticAttackFactory.impossible_travel(
+                    user_id=uid,
+                    last_timestamp=engine.detector.last_timestamp,
+                    home_country=engine.detector.home_country,
+                )
+                engine.inject(evs)
+                if not st.session_state.get("siem_running", False):
+                    engine.step()
+        with i2:
+            if st.button(
+                t("siem.inject_brute_force"),
+                icon=":material/gpp_maybe:",
+                width="stretch",
+                key="siem_inj_bf",
+            ):
+                evs = SyntheticAttackFactory.brute_force_burst(
+                    user_id=uid,
+                    last_timestamp=engine.detector.last_timestamp,
+                    home_country=engine.detector.home_country,
+                )
+                engine.inject(evs)
+                if not st.session_state.get("siem_running", False):
+                    engine.step()
+        with i3:
+            if st.button(
+                t("siem.inject_bot_ua"),
+                icon=":material/smart_toy:",
+                width="stretch",
+                key="siem_inj_bot",
+            ):
+                evs = SyntheticAttackFactory.bot_legacy_ua(
+                    user_id=uid,
+                    last_timestamp=engine.detector.last_timestamp,
+                    home_country=engine.detector.home_country,
+                )
+                engine.inject(evs)
+                if not st.session_state.get("siem_running", False):
+                    engine.step()
+
+    custom_exp = st.expander(t("siem.custom_injector_title"), expanded=False, on_change="rerun")
+    if custom_exp.open:
+        with custom_exp:
+            default_json = json.dumps(
+                {
+                    "@timestamp": (engine.detector.last_timestamp + timedelta(minutes=2)).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "source": {
+                        "ip": "198.51.100.77",
+                        "as": {"number": 64512},
+                        "geo": {"country_iso_code": "BR", "city_name": "Sao Paulo"},
+                    },
+                    "user_agent": {
+                        "original": "curl/8.4.0",
+                        "name": "curl",
+                        "os": {"full": "Linux"},
+                        "device": {"name": "bot"},
+                    },
+                    "event": {"outcome": "success"},
+                },
+                indent=2,
+            )
+            with st.form("siem_custom_event_form"):
+                raw_payload = st.text_area(
+                    t("siem.custom_json_label"),
+                    value=default_json,
+                    height=180,
+                )
+                submitted = st.form_submit_button(
+                    t("siem.custom_inject_btn"),
+                    icon=":material/send:",
+                )
+            if submitted:
+                try:
+                    parsed = json.loads(raw_payload)
+                    custom_ev = SyntheticAttackFactory.from_custom_payload(
+                        parsed,
+                        user_id=uid,
+                        default_timestamp=engine.detector.last_timestamp + timedelta(minutes=2),
+                    )
+                    engine.inject(custom_ev)
+                    if not st.session_state.get("siem_running", False):
+                        engine.step()
+                    st.success(t("siem.custom_inject_ok"))
+                except Exception as exc:
+                    st.error(t("siem.custom_inject_err", error=str(exc)))
+
+# ---------------------------------------------------------------------------
+# Live auto-refreshing SOC Dashboard fragment
+# ---------------------------------------------------------------------------
+
+run_interval = (1.0 / float(speed_eps)) if st.session_state.get("siem_running", False) else None
+
+
+@st.fragment(run_every=run_interval)
+def _render_live_soc_dashboard() -> None:
+    if st.session_state.get("siem_running", False):
+        alert = engine.step()
+        if alert is None:
+            st.session_state.siem_running = False
+            st.rerun()
+
+    alerts = sink.alerts
+    total_replay_n = (
+        engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
+    )
+    remaining_n = engine.remaining_source_events or 0
+    replayed_n = max(0, total_replay_n - remaining_n)
+
+    # Progress & status bar
+    if total_replay_n > 0:
+        st.progress(
+            min(1.0, replayed_n / total_replay_n),
+            text=t(
+                "siem.progress_text",
+                replayed=replayed_n,
+                total=total_replay_n,
+                queued=engine.pending_injections,
+            ),
+        )
+
+    # KPI Row
+    total_proc = len(alerts)
+    n_high = sum(1 for a in alerts if a.tier in ("ALERT", "BLOCK"))
+    n_mfa = sum(1 for a in alerts if a.tier == "MFA")
+    avg_ms = (sum(a.inference_ms for a in alerts) / total_proc) if total_proc else 0.0
+    latest_tier = alerts[-1].tier if alerts else "-"
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric(t("siem.kpi_processed"), f"{total_proc}")
+    k2.metric(t("siem.kpi_alerts"), f"{n_high}")
+    k3.metric(t("siem.kpi_mfa"), f"{n_mfa}")
+    k4.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
+    k5.metric(t("siem.kpi_latest_tier"), latest_tier)
+
+    if not alerts:
+        st.info(t("siem.empty_stream_hint"), icon=":material/sensors:")
+        return
+
+    stream_df = _alerts_to_dataframe(alerts)
+
+    # Live Anomaly Timeline Chart
+    with st.container(border=True):
+        card_header(
+            t("siem.chart_title"),
+            caption=t("siem.chart_caption", mode=engine.detector.scoring_mode.upper()),
+        )
+        render_siem_live_timeline(
+            stream_df,
+            thresholds=engine.detector.tier_thresholds,
+            scoring_mode=engine.detector.scoring_mode,
+            key="siem_live_timeline_chart",
+        )
+
+    # SOC Alert Feed + SIEM Payload Inspector
+    feed_col, payload_col = st.columns([1.45, 1.0], vertical_alignment="top")
+
+    with feed_col:
+        with st.container(border=True):
+            card_header(
+                t("siem.feed_title"),
+                caption=t("siem.feed_caption"),
+            )
+            tier_filter = st.pills(
+                t("siem.tier_filter_label"),
+                options=["ALLOW", "MFA", "ALERT", "BLOCK"],
+                default=["ALLOW", "MFA", "ALERT", "BLOCK"],
+                selection_mode="multi",
+                key="siem_tier_filter",
+            )
+            filtered_df = stream_df[stream_df["tier"].isin(tier_filter)] if tier_filter else stream_df.iloc[0:0]
+            display_df = filtered_df.iloc[::-1][
+                [
+                    "event_idx",
+                    "timestamp",
+                    "tier_label",
+                    "source",
+                    "country",
+                    "asn",
+                    "ip_address",
+                    "score",
+                    "percentile_pct",
+                    "reasons",
+                ]
+            ]
+            st.dataframe(
+                display_df,
+                hide_index=True,
+                width="stretch",
+                height=380,
+                column_config={
+                    "event_idx": st.column_config.NumberColumn("#", width="small"),
+                    "timestamp": st.column_config.TextColumn(t("siem.col_time")),
+                    "tier_label": st.column_config.TextColumn(t("siem.col_tier")),
+                    "source": st.column_config.TextColumn(t("siem.col_source"), width="small"),
+                    "country": st.column_config.TextColumn(t("siem.col_country"), width="small"),
+                    "asn": st.column_config.TextColumn("ASN", width="small"),
+                    "ip_address": st.column_config.TextColumn("IP"),
+                    "score": st.column_config.NumberColumn(t("siem.col_score"), format="%.5f"),
+                    "percentile_pct": st.column_config.NumberColumn(t("siem.col_pct"), format="%.1f%%"),
+                    "reasons": st.column_config.TextColumn(t("siem.col_reasons"), width="large"),
+                },
+            )
+
+    with payload_col:
+        with st.container(border=True):
+            card_header(
+                t("siem.payload_title"),
+                caption=t("siem.payload_caption"),
+            )
+            siem_fmt = st.segmented_control(
+                t("siem.format_label"),
+                options=["ecs", "splunk"],
+                default="ecs",
+                format_func=lambda f: "Elasticsearch ECS" if f == "ecs" else "Splunk HEC",
+                key="siem_payload_format",
+                width="stretch",
+            ) or "ecs"
+
+            alerts_by_idx = {a.event_index: a for a in alerts}
+            alert_indices = list(alerts_by_idx.keys())
+            chosen_idx = st.selectbox(
+                t("siem.inspect_event_label"),
+                options=list(reversed(alert_indices)),
+                index=0,
+                format_func=lambda idx: f"#{idx} · {alerts_by_idx[idx].tier} · {alerts_by_idx[idx].event.country} ({alerts_by_idx[idx].event.ip_address})",
+                key="siem_inspect_event_select",
+            )
+            inspected = alerts_by_idx[int(chosen_idx)]
+            payload_dict = (
+                inspected.to_ecs_dict() if siem_fmt == "ecs" else inspected.to_splunk_hec_dict()
+            )
+            st.json(payload_dict, expanded=2)
+
+            jsonl_data = _export_jsonl(alerts, siem_fmt)
+            st.download_button(
+                t("siem.download_jsonl_btn", fmt="ECS" if siem_fmt == "ecs" else "Splunk HEC"),
+                data=jsonl_data,
+                file_name=f"siem_alerts_{siem_fmt}.jsonl",
+                mime="application/x-ndjson",
+                icon=":material/download:",
+                width="stretch",
+                key="siem_download_jsonl",
+            )
+
+
+_render_live_soc_dashboard()

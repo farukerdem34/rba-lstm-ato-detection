@@ -56,10 +56,22 @@ def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
     return z
 
 
+def ensure_datetime_timestamp(df: pl.DataFrame) -> pl.DataFrame:
+    """Parse Login Timestamp to Datetime only when stored as String, then sort chronologically."""
+    dtype = df.schema.get("Login Timestamp")
+    if dtype == pl.String or dtype == pl.Utf8:
+        df = df.with_columns(pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f"))
+    return df.sort("Login Timestamp")
+
+
+def load_sorted_user_parquet(parquet_path: str) -> pl.DataFrame:
+    """Read a single-user Parquet file and return it chronologically sorted by Datetime."""
+    return ensure_datetime_timestamp(pl.read_parquet(parquet_path))
+
+
 def build_features(df: pl.DataFrame, fail_window: int, fast_switch_sec: int) -> pl.DataFrame:
     df = (
-        df.with_columns(pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f"))
-        .sort("Login Timestamp")
+        ensure_datetime_timestamp(df)
         .drop([c for c in ["index", "User ID", "Round-Trip Time [ms]"] if c in df.columns])
         .with_columns([
             pl.when(pl.col("Region") == "-").then(pl.lit("Unknown")).otherwise(pl.col("Region")).alias("Region"),
@@ -71,8 +83,8 @@ def build_features(df: pl.DataFrame, fail_window: int, fast_switch_sec: int) -> 
         pl.col("Login Timestamp").dt.hour().alias("hour"),
         pl.col("Login Timestamp").dt.weekday().alias("weekday"),
         pl.col("IP Address").str.starts_with("10.").cast(pl.Int8).alias("is_private_ip"),
-        pl.col("Login Successful").cast(pl.Int8),
-        pl.col("Is Account Takeover").cast(pl.Int8),
+        pl.col("Login Successful").fill_null(0).cast(pl.Int8),
+        pl.col("Is Account Takeover").fill_null(0).cast(pl.Int8),
     ])
 
     df = df.with_columns([

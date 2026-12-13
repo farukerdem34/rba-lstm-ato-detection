@@ -12,6 +12,7 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.decision import (
+    RULE_LABELS_EN,
     DecisionConfig,
     build_feature_rows_from_scaled,
     decide_batch,
@@ -25,13 +26,6 @@ _TIER_LABELS_EN: dict[str, str] = {
     "MFA": "MFA (Step-up Auth)",
     "ALERT": "ALERT (Review)",
     "BLOCK": "BLOCK (Deny)",
-}
-
-_RULE_LABELS_EN: dict[str, str] = {
-    "Kural: Kısa sürede ülke değişimi + yeni ASN ağı": "Rule: Fast country switch + new ASN network",
-    "Kural: İmkansız seyahat + yeni ülke": "Rule: Impossible travel + new country",
-    "Kural: Yüksek başarısız giriş oranı / brute-force sinyali": "Rule: High failed login rate / brute-force signal",
-    "Kural: Eski işletim sistemi veya otomasyon UA + yeni ağ": "Rule: Legacy OS or automation UA + new network",
 }
 
 
@@ -110,7 +104,7 @@ def run(args: argparse.Namespace) -> None:
         print(f"ATO Anomaly Percentile  : {metrics['ato_percentile'] * 100:.1f}%")
         print(f"ATO RBA Decision        : {tier_label} (ML: {ato_dec['ml_tier']})")
         if ato_dec["triggered_rules"]:
-            rules_en = [_RULE_LABELS_EN.get(r, r) for r in ato_dec["triggered_rules"]]
+            rules_en = [RULE_LABELS_EN.get(r, r) for r in ato_dec["triggered_rules"]]
             print(f"Triggered Rules         : {'; '.join(rules_en)}")
         print(f"ATO Rank                : {metrics['rank']} / {metrics['total_windows']}")
         print(f"Above Threshold?        : {'Yes' if metrics['detected'] else 'No'}")

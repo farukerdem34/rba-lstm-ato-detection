@@ -279,3 +279,94 @@ def render_split_breakdown(
         key=key,
         alt=t("charts.split_breakdown_alt", train=train_rows, val=val_rows, test=test_rows),
     )
+
+
+def render_siem_live_timeline(
+    stream_df: pd.DataFrame,
+    thresholds: dict[str, float],
+    scoring_mode: str = "mse",
+    height: int = 340,
+    key: str = "siem_live_timeline",
+) -> None:
+    """Render live streaming anomaly scores with 4-tier threshold lines and alert markers."""
+    is_maha = scoring_mode.lower() == "mahalanobis"
+    series_name = t("charts.mahalanobis_distance") if is_maha else t("charts.reconstruction_mse")
+    y_axis_name = "Mahalanobis" if is_maha else "MSE"
+
+    chart_df = stream_df[["event_idx", "score", "tier", "source"]].copy()
+    chart_df["event_label"] = chart_df["event_idx"].astype(str)
+
+    mark_lines: list[dict] = []
+    tier_styles = [
+        ("MFA", "#D97706"),
+        ("ALERT", "#DC2626"),
+        ("BLOCK", "#7C2D12"),
+    ]
+    for tier_name, color in tier_styles:
+        val = thresholds.get(tier_name)
+        if val is not None and np.isfinite(val):
+            mark_lines.append(
+                {
+                    "yAxis": round(float(val), 6),
+                    "lineStyle": {"type": "dashed", "width": 1.5, "color": color},
+                    "label": {"formatter": f"{tier_name} ({val:.4f})", "color": color},
+                }
+            )
+
+    mark_points: list[dict] = []
+    high_rows = chart_df[chart_df["tier"].isin(["ALERT", "BLOCK"])]
+    for _, row in high_rows.tail(25).iterrows():
+        color = "#7C2D12" if row["tier"] == "BLOCK" else "#DC2626"
+        mark_points.append(
+            {
+                "name": str(row["tier"]),
+                "coord": [str(row["event_label"]), float(row["score"])],
+                "value": str(row["tier"]),
+                "itemStyle": {"color": color},
+            }
+        )
+
+    series_item: dict = {
+        "type": "line",
+        "name": series_name,
+        "showSymbol": True,
+        "symbolSize": 5,
+        "encode": {
+            "x": "event_label",
+            "y": "score",
+            "tooltip": ["event_idx", "score", "tier", "source"],
+        },
+        "markLine": {
+            "symbol": ["none", "none"],
+            "data": mark_lines,
+        },
+    }
+    if mark_points:
+        series_item["markPoint"] = {
+            "symbol": "circle",
+            "symbolSize": 10,
+            "label": {"show": False},
+            "data": mark_points,
+        }
+
+    option = {
+        "animation": False,
+        "tooltip": {"trigger": "axis"},
+        "grid": {"left": 60, "right": 36, "top": 28, "bottom": 42},
+        "dataset": {"source": chart_df},
+        "xAxis": {
+            "type": "category",
+            "name": t("charts.siem_event_axis"),
+            "nameLocation": "middle",
+            "nameGap": 26,
+        },
+        "yAxis": {"type": "value", "name": y_axis_name},
+        "series": [series_item],
+    }
+
+    st.echarts_chart(
+        option,
+        height=height,
+        key=key,
+        alt=t("charts.siem_timeline_alt", count=len(chart_df), mode=y_axis_name),
+    )

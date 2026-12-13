@@ -25,7 +25,7 @@ from core.decision import (
 from core.evaluate import compute_test_errors, compute_threshold_sweep, evaluate_predictions
 from core.explain import explain_all_windows, load_scaler
 from core.extract import list_all_user_ids, list_candidate_users
-from core.preprocess import build_features, compute_split_indices
+from core.preprocess import build_features, compute_split_indices, ensure_datetime_timestamp
 
 DEFAULT_DATA_DIR = "data"
 DEFAULT_PROCESSED_DIR = "artifacts/processed"
@@ -104,33 +104,66 @@ def load_engineered_features(
     return build_features(raw_df, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
 
 
+def _file_mtime(path: str) -> float:
+    return os.path.getmtime(path) if os.path.isfile(path) else 0.0
+
+
 @st.cache_data(show_spinner=False)
-def load_processed_meta(processed_dir: str = DEFAULT_PROCESSED_DIR) -> dict:
-    """Load preprocessing metadata JSON."""
+def _load_processed_meta_cached(processed_dir: str, mtime: float) -> dict:
+    _ = mtime
     with open(os.path.join(processed_dir, "meta.json"), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
+def load_processed_meta(processed_dir: str = DEFAULT_PROCESSED_DIR) -> dict:
+    """Load preprocessing metadata JSON (invalidates automatically when meta.json changes)."""
+    return _load_processed_meta_cached(processed_dir, _file_mtime(os.path.join(processed_dir, "meta.json")))
+
+
 @st.cache_data(show_spinner=False)
-def load_model_config(model_dir: str = DEFAULT_MODEL_DIR) -> dict:
-    """Load model training configuration and loss history."""
+def _load_model_config_cached(model_dir: str, mtime: float) -> dict:
+    _ = mtime
     with open(os.path.join(model_dir, "model_config.json"), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
+def load_model_config(model_dir: str = DEFAULT_MODEL_DIR) -> dict:
+    """Load model training configuration and loss history (invalidates on disk update)."""
+    return _load_model_config_cached(model_dir, _file_mtime(os.path.join(model_dir, "model_config.json")))
+
+
 @st.cache_data(show_spinner=False)
+def _load_evaluation_bundle_cached(
+    processed_dir: str,
+    model_dir: str,
+    batch_size: int,
+    scoring_mode: str,
+    meta_mtime: float,
+    model_mtime: float,
+) -> dict:
+    _ = (meta_mtime, model_mtime)
+    return compute_test_errors(
+        data_dir=processed_dir,
+        model_dir=model_dir,
+        batch_size=batch_size,
+        scoring_mode=scoring_mode,
+    )
+
+
 def load_evaluation_bundle(
     processed_dir: str = DEFAULT_PROCESSED_DIR,
     model_dir: str = DEFAULT_MODEL_DIR,
     batch_size: int = 32,
     scoring_mode: str = "mse",
 ) -> dict:
-    """Run model inference on test windows and cache anomaly scores."""
-    return compute_test_errors(
-        data_dir=processed_dir,
-        model_dir=model_dir,
-        batch_size=batch_size,
-        scoring_mode=scoring_mode,
+    """Run model inference on test windows and cache anomaly scores (invalidates on CLI retrain)."""
+    return _load_evaluation_bundle_cached(
+        processed_dir,
+        model_dir,
+        batch_size,
+        scoring_mode,
+        _file_mtime(os.path.join(processed_dir, "meta.json")),
+        _file_mtime(os.path.join(model_dir, "best_model.pt")),
     )
 
 
@@ -224,9 +257,7 @@ def build_test_window_table(
                 test_buffer=int(meta.get("test_buffer", 30)),
             )
         val_end_idx = int(splits["val_end_idx"])
-        sorted_raw = raw_df.with_columns(
-            pl.col("Login Timestamp").str.to_datetime("%Y-%m-%d %H:%M:%S%.f")
-        ).sort("Login Timestamp")
+        sorted_raw = ensure_datetime_timestamp(raw_df)
         test_slice_start = val_end_idx + seq_len - 1
         if test_slice_start + n_windows <= sorted_raw.height:
             test_raw = sorted_raw.slice(test_slice_start, n_windows)
@@ -332,8 +363,8 @@ def clear_artifact_caches() -> None:
     for fn in (
         load_user_parquet,
         load_engineered_features,
-        load_processed_meta,
-        load_model_config,
-        load_evaluation_bundle,
+        _load_processed_meta_cached,
+        _load_model_config_cached,
+        _load_evaluation_bundle_cached,
     ):
         fn.clear()

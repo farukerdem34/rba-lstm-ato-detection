@@ -28,6 +28,20 @@ TIER_LABELS_TR: dict[AlertTier, str] = {
     AlertTier.BLOCK: "BLOCK (Engelle)",
 }
 
+RULE_LABELS_EN: dict[str, str] = {
+    "fast_switch_new_asn": "Rule: Fast country switch + new ASN network",
+    "fast_switch_new_country": "Rule: Impossible travel + new country",
+    "high_fail_rate": "Rule: High failed login rate / brute-force signal",
+    "legacy_ua_new_net": "Rule: Legacy OS or automation UA + new network",
+}
+
+RULE_LABELS_TR: dict[str, str] = {
+    "fast_switch_new_asn": "Kural: Kısa sürede ülke değişimi + yeni ASN ağı",
+    "fast_switch_new_country": "Kural: İmkansız seyahat + yeni ülke",
+    "high_fail_rate": "Kural: Yüksek başarısız giriş oranı / brute-force sinyali",
+    "legacy_ua_new_net": "Kural: Eski işletim sistemi veya otomasyon UA + yeni ağ",
+}
+
 
 @dataclass(frozen=True)
 class DecisionConfig:
@@ -91,12 +105,12 @@ def _ml_tier_from_score(
             return AlertTier.MFA
         return AlertTier.ALLOW
 
-    # Default: sigma-based thresholds
-    if score >= val_mean + cfg.sigma_block * val_std:
+    # Default: sigma-based thresholds (strict '>' matches evaluate_predictions)
+    if score > val_mean + cfg.sigma_block * val_std:
         return AlertTier.BLOCK
-    if score >= val_mean + cfg.sigma_alert * val_std:
+    if score > val_mean + cfg.sigma_alert * val_std:
         return AlertTier.ALERT
-    if score >= val_mean + cfg.sigma_mfa * val_std:
+    if score > val_mean + cfg.sigma_mfa * val_std:
         return AlertTier.MFA
     return AlertTier.ALLOW
 
@@ -121,19 +135,19 @@ def _evaluate_rules(features: dict[str, Any] | None) -> tuple[AlertTier, list[st
 
     if fast_switch >= 0.5 and is_new_asn >= 0.5:
         rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
-        triggered.append("Kural: Kısa sürede ülke değişimi + yeni ASN ağı")
+        triggered.append("fast_switch_new_asn")
 
     if fast_switch >= 0.5 and is_new_country >= 0.5:
         rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
-        triggered.append("Kural: İmkansız seyahat + yeni ülke")
+        triggered.append("fast_switch_new_country")
 
     if fail_rate >= 0.6 or failed_1h >= 3.0:
         rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.MFA)))
-        triggered.append("Kural: Yüksek başarısız giriş oranı / brute-force sinyali")
+        triggered.append("high_fail_rate")
 
     if legacy_ua >= 0.5 and (is_new_ip >= 0.5 or is_new_asn >= 0.5):
         rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
-        triggered.append("Kural: Eski işletim sistemi veya otomasyon UA + yeni ağ")
+        triggered.append("legacy_ua_new_net")
 
     return rule_tier, triggered
 

@@ -315,7 +315,12 @@ def save_anomaly_plot(
     scoring_mode: str = "mse",
 ) -> str:
     """Save a static matplotlib anomaly-score plot for test windows."""
-    import matplotlib.pyplot as plt
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise ImportError(
+            "matplotlib is required for static CLI plots. Install with: uv sync --extra plot"
+        ) from exc
 
     y_label = "Mahalanobis Mesafesi" if scoring_mode == "mahalanobis" else "MSE"
     os.makedirs(os.path.dirname(plot_path) or ".", exist_ok=True)
