@@ -554,3 +554,141 @@ def test_cli_simulate_inject_runs_after_warmup_with_replay_timestamp(
     assert inj["@timestamp"].startswith("2024-")
 
 
+@pytest.mark.parametrize("scoring_mode", ["mse", "mahalanobis"])
+def test_soc_analyst_feedback_scenarios_fn_fp_and_default(
+    siem_user_workspace: dict[str, str],
+    scoring_mode: str,
+) -> None:
+    """Simulate SOC analyst tagging for False Negative, False Positive, and TP/TN Default."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
+
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.01,
+        seed=42,
+        sigma=3.0,
+        scoring_mode=scoring_mode,
+        feedback_grad_steps=8,
+    )
+    sink = InMemorySink()
+    engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
+
+    # Run through warmup + a few monitoring events
+    engine.run_all(max_events=siem_meta["warmup_events"] + 5)
+    assert detector.current_phase == "MONITORING"
+
+    # --- Scenario 3: TP/TN (Default) confirmation ---
+    normal_alerts = [a for a in sink.alerts if a.phase == "MONITORING" and a.tier == "ALLOW"]
+    assert normal_alerts, "Expected at least one ALLOW event in MONITORING"
+    default_idx = normal_alerts[0].event_index
+    steps_before_default = detector.train_steps
+
+    res_default = engine.tag_event(default_idx, "default")
+    assert res_default["tag"] == "default"
+    assert res_default["action"] == "confirmed_default"
+    assert detector.train_steps == steps_before_default
+    assert default_idx not in detector._feedback_tags
+
+    # --- Scenario 1: SOC Analyst tags an ALLOW event as False Negative (missed attack) ---
+    fn_idx = normal_alerts[-1].event_index
+    assert any(w[0] == fn_idx for w in detector._replay_windows)
+    res_fn = engine.tag_event(fn_idx, "false_negative")
+    assert res_fn["tag"] == "false_negative"
+    assert res_fn["action"] == "purged_and_penalized_fn"
+    assert not any(w[0] == fn_idx for w in detector._replay_windows)
+    assert any(w[0] == fn_idx for w in detector._attack_windows)
+    assert np.isfinite(res_fn["mse_after"])
+    assert res_fn["mse_after"] > res_fn["mse_before"]
+    fn_alert = next(a for a in sink.alerts if a.event_index == fn_idx)
+    assert fn_alert.analyst_tag == "false_negative"
+    assert fn_alert.to_ecs_dict()["rba_lstm"]["analyst_tag"] == "false_negative"
+    assert fn_alert.to_splunk_hec_dict()["event"]["analyst_tag"] == "false_negative"
+
+    # Re-applying the same FN tag is idempotent (no extra gradient steps)
+    steps_after_fn = detector.train_steps
+    res_fn_again = engine.tag_event(fn_idx, "false_negative")
+    assert res_fn_again["action"] == "already_tagged"
+    assert res_fn_again["train_loss"] is None
+    assert detector.train_steps == steps_after_fn
+
+    # --- Scenario 2: SOC Analyst tags an ALERT/BLOCK event as False Positive (benign) ---
+    win_before_attack = [arr.copy() for arr in detector._window_num]
+    travel_evs = SyntheticAttackFactory.impossible_travel(
+        user_id=source.user_id,
+        last_timestamp=detector.last_timestamp,
+        home_country=detector.home_country,
+    )
+    engine.inject(travel_evs)
+    alert_ev = engine.step()
+    assert alert_ev is not None
+    assert alert_ev.tier in ("ALERT", "BLOCK")
+    # Flagged attack must be rolled back from the sliding sequence window
+    assert len(detector._window_num) == len(win_before_attack) - 1
+    assert np.allclose(detector._window_num[-1], win_before_attack[-1])
+
+    fp_idx = alert_ev.event_index
+    assert not any(w[0] == fp_idx for w in detector._replay_windows)
+
+    res_fp = engine.tag_event(fp_idx, "false_positive")
+    assert res_fp["tag"] == "false_positive"
+    assert res_fp["action"] == "trained_fp_as_normal"
+    assert any(w[0] == fp_idx for w in detector._replay_windows)
+    assert np.isfinite(res_fp["mse_after"])
+    assert res_fp["mse_after"] < res_fp["mse_before"]
+    fp_alert = next(a for a in sink.alerts if a.event_index == fp_idx)
+    assert fp_alert.analyst_tag == "false_positive"
+
+    # Re-applying the same FP tag is idempotent
+    steps_after_fp = detector.train_steps
+    res_fp_again = engine.tag_event(fp_idx, "false_positive")
+    assert res_fp_again["action"] == "already_tagged"
+    assert detector.train_steps == steps_after_fp
+
+    # --- Revert FN back to TP/TN (Default) ---
+    res_revert = engine.tag_event(fn_idx, "default")
+    assert res_revert["action"] == "reverted_to_default"
+    assert not any(w[0] == fn_idx for w in detector._attack_windows)
+    assert fn_idx not in detector._feedback_tags
+    assert detector._feedback_tags == {fp_idx: "false_positive"}
+
+
+def test_purging_all_replay_windows_clears_stale_baselines(
+    siem_user_workspace: dict[str, str],
+) -> None:
+    """Purging replay windows below 10 (and to 0) must clear stale Mahalanobis and MSE baselines."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
+
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        scoring_mode="mahalanobis",
+        replay_buffer_size=10,
+    )
+    engine = SIEMSimulationEngine(source=source, detector=detector)
+    engine.run_all(max_events=siem_meta["warmup_events"])
+    assert detector.has_mahalanobis_stats
+
+    # Purge one replay window -> drops below 10, so Mahalanobis stats must be cleared
+    ids = [w[0] for w in detector._replay_windows]
+    engine.tag_event(ids[0], "false_negative")
+    assert not detector.has_mahalanobis_stats
+    assert len(detector._calibrated_maha_errors) == 0
+
+    # Purge remaining replay windows -> all calibrated baselines must be cleared
+    for eid in ids[1:]:
+        engine.tag_event(eid, "false_negative")
+    assert len(detector._replay_windows) == 0
+    assert len(detector._calibrated_mse_errors) == 0
+    assert detector.tier_thresholds["ALERT"] == 0.0
+
+
+

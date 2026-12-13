@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
@@ -268,6 +269,14 @@ class InMemorySink:
 
     def clear(self) -> None:
         self.alerts.clear()
+
+    def update_tag(self, event_index: int, analyst_tag: str) -> bool:
+        """Update the analyst_tag on the stored SIEMAlert matching event_index."""
+        for i in range(len(self.alerts) - 1, -1, -1):
+            if self.alerts[i].event_index == event_index:
+                self.alerts[i] = replace(self.alerts[i], analyst_tag=analyst_tag)
+                return True
+        return False
 
     def flush(self) -> None:
         return None

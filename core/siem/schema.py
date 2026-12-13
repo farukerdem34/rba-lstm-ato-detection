@@ -17,6 +17,8 @@ _TIER_TO_ECS_SEVERITY: dict[str, int] = {
     "BLOCK": 95,
 }
 
+ANALYST_TAGS: tuple[str, ...] = ("default", "false_positive", "false_negative")
+
 
 def parse_timestamp(value: Any) -> datetime:
     """Parse ISO-8601, RBA string, epoch seconds, or datetime into a naive UTC-like datetime."""
@@ -210,6 +212,7 @@ class SIEMAlert:
     phase: str = "MONITORING"
     model_updated: bool = False
     train_loss: float | None = None
+    analyst_tag: str = "default"
 
     def to_ecs_dict(self) -> dict[str, Any]:
         """Format this alert as an Elastic Common Schema (ECS 8.11) JSON document."""
@@ -268,6 +271,7 @@ class SIEMAlert:
                 "is_warmup_padded": self.is_warmup_padded,
                 "phase": self.phase,
                 "model_updated": self.model_updated,
+                "analyst_tag": self.analyst_tag,
             },
         }
         if self.train_loss is not None:
@@ -318,6 +322,7 @@ class SIEMAlert:
             "inference_ms": round(float(self.inference_ms), 3),
             "phase": self.phase,
             "model_updated": self.model_updated,
+            "analyst_tag": self.analyst_tag,
         }
         if self.train_loss is not None:
             event_body["train_loss"] = round(float(self.train_loss), 6)
