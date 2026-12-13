@@ -13,6 +13,7 @@ from app.utils.glossary import TERMS
 from app.utils.i18n import t
 from app.utils.ui import card_header
 from core.autotune import tune_model_hyperparams
+from core.registry import VersionCompatibilityError, list_versions, rollback_model
 from core.train import available_devices, train_model
 
 
@@ -384,4 +385,52 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     t("studio.train_err_body", exc=exc),
                     title=t("studio.train_err_title"),
                 )
+
+        versions = list_versions(model_dir)
+        if versions:
+            active_ver = next((v["version_id"] for v in versions if v.get("is_active")), "-")
+            with st.expander(
+                t("studio.versions_expander", active=active_ver, count=len(versions)),
+                expanded=False,
+                icon=":material/history:",
+            ):
+                ver_df = pd.DataFrame(
+                    [
+                        {
+                            "version_id": v.get("version_id"),
+                            "active": "✓" if v.get("is_active") else "",
+                            "val_mse": v.get("best_val_loss"),
+                            "rnn_type": v.get("rnn_type"),
+                            "hidden_dim": v.get("hidden_dim"),
+                            "created_at": str(v.get("created_at", ""))[:19].replace("T", " "),
+                        }
+                        for v in versions
+                    ]
+                )
+                st.dataframe(ver_df, hide_index=True, width="stretch")
+
+                inactive_ids = [v["version_id"] for v in versions if not v.get("is_active")]
+                if inactive_ids:
+                    v_col1, v_col2 = st.columns([3, 1], vertical_alignment="bottom")
+                    with v_col1:
+                        target_ver = st.selectbox(
+                            t("studio.rollback_select_label"),
+                            options=inactive_ids,
+                            key=f"rollback_target_{model_dir}",
+                        )
+                    with v_col2:
+                        do_rollback = st.button(
+                            t("studio.rollback_btn"),
+                            icon=":material/restore:",
+                            width="stretch",
+                            key=f"rollback_btn_{model_dir}",
+                        )
+                    if do_rollback and target_ver:
+                        try:
+                            rollback_model(model_dir, version_id=target_ver, data_dir=processed_dir)
+                            clear_artifact_caches()
+                            st.success(t("studio.rollback_done", version=target_ver))
+                            st.rerun()
+                        except (VersionCompatibilityError, ValueError, FileNotFoundError) as exc:
+                            st.error(t("studio.rollback_err", exc=exc))
 
