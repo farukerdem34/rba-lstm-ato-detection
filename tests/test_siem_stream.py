@@ -770,4 +770,150 @@ def test_auto_soc_analyst_tags_fp_and_fn_during_replay(
     assert tp_alert.analyst_tag == "default"
 
 
+def test_stability_guardrails_anchor_clamp_contamination_ttl_and_sampling(
+    siem_user_workspace: dict[str, str],
+) -> None:
+    """Verify frozen anchor, adaptive clamping, delayed FN contamination purge, FN TTL, feedback LR, and replay sampling."""
+    siem_meta = load_siem_meta(siem_user_workspace["siem_dir"])
+    parquet_path = siem_user_workspace["parquet"]
+
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    detector = StreamingDetector(
+        siem_meta,
+        hidden_dim=16,
+        num_layers=1,
+        dropout=0.0,
+        lr=0.01,
+        seed=42,
+        sigma=3.0,
+        adaptive_threshold=True,
+        threshold_clamp_min=0.8,
+        threshold_clamp_max=1.5,
+        fn_ttl=2,
+        feedback_lr_scale=0.25,
+    )
+    sink = InMemorySink()
+    engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
+
+    # Warmup + several monitoring events so sliding windows overlap
+    engine.run_all(max_events=siem_meta["warmup_events"] + 12)
+    anchor_before = detector._calibrated_mse_errors.copy()
+    anchor_alert_thr = detector.static_alert_threshold
+    assert len(anchor_before) >= 5 and anchor_alert_thr > 0.0
+
+    # 1. Adaptive threshold clamping: force extreme adaptive buffer values and verify clamping to anchor band
+    saved_buf = list(detector._adaptive_mse_buffer)
+    detector._adaptive_mse_buffer.clear()
+    detector._adaptive_mse_buffer.extend([1e-6] * 10)
+    assert detector.tier_thresholds["ALERT"] == pytest.approx(anchor_alert_thr * 0.8)
+    detector._adaptive_mse_buffer.clear()
+    detector._adaptive_mse_buffer.extend([1e4] * 10)
+    assert detector.tier_thresholds["ALERT"] == pytest.approx(anchor_alert_thr * 1.5)
+    detector._adaptive_mse_buffer.clear()
+    detector._adaptive_mse_buffer.extend(saved_buf)
+
+    # 2. Delayed FN contamination purge: pick an earlier ALLOW event that appears in subsequent windows
+    allow_events = [a.event_index for a in sink.alerts if a.phase == "MONITORING" and a.tier == "ALLOW"]
+    assert len(allow_events) >= 4
+    delayed_fn_idx = allow_events[0]
+    contaminated_before = [w[0] for w in detector._replay_windows if delayed_fn_idx in w[3]]
+    assert len(contaminated_before) >= 2, "Expected delayed event to contaminate multiple subsequent windows"
+
+    buf_len_before = len(detector._adaptive_mse_buffer)
+    engine.tag_event(delayed_fn_idx, "false_negative")
+
+    # Static anchor must remain frozen after feedback; contaminated windows must be purged from replay & adaptive buffers
+    np.testing.assert_array_equal(detector._calibrated_mse_errors, anchor_before)
+    assert not any(delayed_fn_idx in w[3] for w in detector._replay_windows)
+    assert not any(delayed_fn_idx in ids for ids in detector._adaptive_mse_ids)
+    assert len(detector._adaptive_mse_buffer) < buf_len_before
+    # Base optimizer LR must be restored after feedback_lr_scale
+    assert detector.optimizer.param_groups[0]["lr"] == pytest.approx(0.01)
+
+    # 3. FN TTL expiry: fn_ttl=2 expires after 2 normal online training steps
+    assert any(w[0] == delayed_fn_idx for w in detector._attack_windows)
+    normal_steps = 0
+    for _ in range(15):
+        al = engine.step()
+        if al is None:
+            break
+        if al.model_updated:
+            normal_steps += 1
+        if normal_steps >= 2:
+            break
+    assert normal_steps >= 2
+    assert not any(w[0] == delayed_fn_idx for w in detector._attack_windows)
+
+    # 4. Random replay sampling draws from earlier than the tail batch_size
+    assert len(detector._replay_windows) > detector.batch_size
+    tail_ids = {w[0] for w in list(detector._replay_windows)[-detector.batch_size :]}
+    sampled_ids: set[int] = set()
+    for _ in range(10):
+        sampled_ids.update(w[0] for w in detector._sample_replay_batch(focus_latest=True))
+    assert len(sampled_ids - tail_ids) > 0, "Expected random replay sampling to include older windows"
+
+
+def test_cli_simulate_guardrail_flags_and_validation(
+    siem_user_workspace: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    """CLI simulate accepts valid guardrail flags and rejects invalid bounds."""
+    out_file = tmp_path / "guardrails.jsonl"
+    cli_main(
+        [
+            "simulate",
+            "--parquet",
+            siem_user_workspace["parquet"],
+            "--warmup-events",
+            "10",
+            "--max-events",
+            "15",
+            "--threshold-clamp-min",
+            "0.6",
+            "--threshold-clamp-max",
+            "2.5",
+            "--fn-ttl",
+            "10",
+            "--feedback-lr-scale",
+            "0.4",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert len([ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]) == 15
+
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "simulate",
+                "--parquet",
+                siem_user_workspace["parquet"],
+                "--threshold-clamp-min",
+                "2.0",
+                "--threshold-clamp-max",
+                "1.0",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "simulate",
+                "--parquet",
+                siem_user_workspace["parquet"],
+                "--fn-ttl",
+                "-1",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "simulate",
+                "--parquet",
+                siem_user_workspace["parquet"],
+                "--feedback-lr-scale",
+                "0",
+            ]
+        )
+
+
 
