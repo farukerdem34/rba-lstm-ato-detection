@@ -36,6 +36,11 @@ from core.siem import (
 # ---------------------------------------------------------------------------
 
 
+def _clear_tag_keys() -> None:
+    for key in [k for k in st.session_state if k.startswith("siem_analyst_tag_")]:
+        st.session_state.pop(key, None)
+
+
 def _clear_siem_state() -> None:
     for key in (
         "siem_engine",
@@ -43,8 +48,10 @@ def _clear_siem_state() -> None:
         "siem_context_key",
         "siem_running",
         "siem_selected_idx",
+        "siem_last_feedback",
     ):
         st.session_state.pop(key, None)
+    _clear_tag_keys()
 
 
 def _ensure_engine(
@@ -102,6 +109,14 @@ def _ensure_engine(
     return engine, sink
 
 
+def _format_tag_short(tag: str) -> str:
+    if tag == "false_positive":
+        return t("siem.tag_short_fp")
+    if tag == "false_negative":
+        return t("siem.tag_short_fn")
+    return t("siem.tag_short_default")
+
+
 def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
     rows = []
     for a in alerts:
@@ -128,6 +143,7 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
                 "threshold": round(a.threshold, 6),
                 "percentile_pct": round(a.percentile * 100.0, 1),
                 "model_updated": a.model_updated,
+                "analyst_tag": _format_tag_short(a.analyst_tag),
                 "escalated": a.escalated,
                 "latency_ms": round(a.inference_ms, 2),
                 "reasons": summary,
@@ -371,6 +387,8 @@ with st.container(border=True):
                 sink.clear()
                 engine.reset()
                 st.session_state.siem_selected_idx = None
+                st.session_state.pop("siem_last_feedback", None)
+                _clear_tag_keys()
                 st.rerun()
 
     with inject_col:
@@ -607,6 +625,7 @@ def _render_live_soc_dashboard() -> None:
                     "timestamp",
                     "phase",
                     "tier_label",
+                    "analyst_tag",
                     "source",
                     "country",
                     "asn",
@@ -626,6 +645,7 @@ def _render_live_soc_dashboard() -> None:
                     "timestamp": st.column_config.TextColumn(t("siem.col_time")),
                     "phase": st.column_config.TextColumn(t("siem.col_phase"), width="small"),
                     "tier_label": st.column_config.TextColumn(t("siem.col_tier")),
+                    "analyst_tag": st.column_config.TextColumn(t("siem.col_tag"), width="small"),
                     "source": st.column_config.TextColumn(t("siem.col_source"), width="small"),
                     "country": st.column_config.TextColumn(t("siem.col_country"), width="small"),
                     "asn": st.column_config.TextColumn("ASN", width="small"),
@@ -657,10 +677,76 @@ def _render_live_soc_dashboard() -> None:
                 t("siem.inspect_event_label"),
                 options=list(reversed(alert_indices)),
                 index=0,
-                format_func=lambda idx: f"#{idx} · {alerts_by_idx[idx].tier} · {alerts_by_idx[idx].event.country} ({alerts_by_idx[idx].event.ip_address})",
+                format_func=lambda idx: (
+                    f"#{idx} · {alerts_by_idx[idx].tier} · {_format_tag_short(alerts_by_idx[idx].analyst_tag)} · "
+                    f"{alerts_by_idx[idx].event.country} ({alerts_by_idx[idx].event.ip_address})"
+                ),
                 key="siem_inspect_event_select",
             )
             inspected = alerts_by_idx[int(chosen_idx)]
+
+            # SOC Analyst Feedback Tagging (TP/TN Default, False Positive, False Negative)
+            tag_labels = {
+                "default": t("siem.tag_default"),
+                "false_positive": t("siem.tag_fp"),
+                "false_negative": t("siem.tag_fn"),
+            }
+            selected_tag = st.segmented_control(
+                t("siem.analyst_tag_label"),
+                options=["default", "false_positive", "false_negative"],
+                default=inspected.analyst_tag,
+                format_func=lambda v: tag_labels[v],
+                key=f"siem_analyst_tag_{int(chosen_idx)}",
+                width="stretch",
+            ) or "default"
+
+            if st.button(
+                t("siem.apply_tag_btn"),
+                icon=":material/fact_check:",
+                width="stretch",
+                key=f"siem_apply_tag_{int(chosen_idx)}",
+            ):
+                fb_res = engine.tag_event(int(chosen_idx), selected_tag)
+                st.session_state.siem_last_feedback = fb_res
+                st.rerun(scope="fragment")
+
+            last_fb = st.session_state.get("siem_last_feedback")
+            if last_fb and last_fb.get("event_index") == int(chosen_idx):
+                fb_tag = last_fb["tag"]
+                if fb_tag == "false_positive":
+                    st.success(
+                        t(
+                            "siem.feedback_fp_ok",
+                            idx=last_fb["event_index"],
+                            before=last_fb["score_before"],
+                            after=last_fb["score_after"],
+                            thr_before=last_fb["threshold_before"],
+                            thr_after=last_fb["threshold_after"],
+                        ),
+                        icon=":material/check_circle:",
+                    )
+                elif fb_tag == "false_negative":
+                    st.warning(
+                        t(
+                            "siem.feedback_fn_ok",
+                            idx=last_fb["event_index"],
+                            before=last_fb["score_before"],
+                            after=last_fb["score_after"],
+                            thr_before=last_fb["threshold_before"],
+                            thr_after=last_fb["threshold_after"],
+                        ),
+                        icon=":material/gpp_bad:",
+                    )
+                else:
+                    st.info(
+                        t(
+                            "siem.feedback_default_ok",
+                            idx=last_fb["event_index"],
+                            after=last_fb["score_after"],
+                        ),
+                        icon=":material/verified:",
+                    )
+
             payload_dict = (
                 inspected.to_ecs_dict() if siem_fmt == "ecs" else inspected.to_splunk_hec_dict()
             )
