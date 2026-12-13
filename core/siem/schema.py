@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -332,3 +334,26 @@ class SIEMAlert:
             "index": index,
             "event": event_body,
         }
+
+
+def alerts_to_jsonl(
+    alerts: Sequence[SIEMAlert],
+    siem_format: str = "ecs",
+    *,
+    splunk_index: str = "rba_alerts",
+    splunk_sourcetype: str = "rba_lstm:alert",
+) -> str:
+    """Serialize SIEMAlerts into newline-delimited JSON in ECS or Splunk HEC format."""
+    fmt = siem_format.lower()
+    if fmt not in ("ecs", "splunk", "splunk_hec"):
+        raise ValueError(f"Unsupported SIEM format: {siem_format!r}. Use 'ecs' or 'splunk'.")
+    lines = [
+        json.dumps(
+            a.to_ecs_dict()
+            if fmt == "ecs"
+            else a.to_splunk_hec_dict(index=splunk_index, sourcetype=splunk_sourcetype),
+            ensure_ascii=False,
+        )
+        for a in alerts
+    ]
+    return "\n".join(lines) + ("\n" if lines else "")

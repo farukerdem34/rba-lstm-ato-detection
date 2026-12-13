@@ -23,10 +23,12 @@ from core.siem import (
     ParquetReplaySource,
     SIEMAlert,
     SIEMSimulationEngine,
-    StreamingDetector,
     SyntheticAttackFactory,
+    alerts_to_jsonl,
+    create_siem_session,
     load_siem_meta,
     preprocess_siem_stream,
+    summarize_siem_alerts,
 )
 
 # ---------------------------------------------------------------------------
@@ -67,8 +69,10 @@ def _ensure_engine(
         or "siem_sink" not in st.session_state
     ):
         siem_meta = load_siem_meta(siem_dir)
-        detector = StreamingDetector(
+        engine, sink = create_siem_session(
+            parquet_path,
             siem_meta,
+            max_memory_events=2000,
             hidden_dim=hidden_dim,
             lr=lr,
             sigma=sigma,
@@ -78,9 +82,6 @@ def _ensure_engine(
             adaptive_threshold=adaptive_threshold,
             adaptive_window=adaptive_window,
         )
-        source = ParquetReplaySource(parquet_path, replay_all=True)
-        sink = InMemorySink(max_events=2000)
-        engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
 
         st.session_state.siem_engine = engine
         st.session_state.siem_sink = sink
@@ -133,14 +134,6 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
-
-
-def _export_jsonl(alerts: list[SIEMAlert], siem_format: str) -> str:
-    lines = []
-    for a in alerts:
-        doc = a.to_ecs_dict() if siem_format == "ecs" else a.to_splunk_hec_dict()
-        lines.append(json.dumps(doc, ensure_ascii=False))
-    return "\n".join(lines) + ("\n" if lines else "")
 
 
 # ---------------------------------------------------------------------------
@@ -518,10 +511,11 @@ def _render_live_soc_dashboard() -> None:
         )
 
     # KPI Row
-    total_proc = len(alerts)
-    n_high = sum(1 for a in alerts if a.tier in ("ALERT", "BLOCK"))
-    n_mfa = sum(1 for a in alerts if a.tier == "MFA")
-    avg_ms = (sum(a.inference_ms for a in alerts) / total_proc) if total_proc else 0.0
+    stats = summarize_siem_alerts(alerts)
+    total_proc = stats["total_processed"]
+    n_high = stats["high_alerts"]
+    n_mfa = stats["mfa_count"]
+    avg_ms = stats["avg_inference_ms"]
     cur_phase = engine.detector.current_phase
     train_steps = engine.detector.train_steps
     last_loss = engine.detector.last_train_loss
@@ -672,10 +666,9 @@ def _render_live_soc_dashboard() -> None:
             )
             st.json(payload_dict, expanded=2)
 
-            jsonl_data = _export_jsonl(alerts, siem_fmt)
             st.download_button(
                 t("siem.download_jsonl_btn", fmt="ECS" if siem_fmt == "ecs" else "Splunk HEC"),
-                data=jsonl_data,
+                data=lambda: alerts_to_jsonl(alerts, siem_fmt),
                 file_name=f"siem_alerts_{siem_fmt}.jsonl",
                 mime="application/x-ndjson",
                 icon=":material/download:",

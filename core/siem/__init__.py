@@ -11,11 +11,14 @@ from core.siem.adapters import (
 from core.siem.engine import (
     SIEMSimulationEngine,
     StreamingDetector,
+    create_siem_session,
     load_siem_meta,
     preprocess_siem_stream,
+    run_siem_simulation,
+    summarize_siem_alerts,
 )
 from core.siem.features import StreamFeatureState
-from core.siem.schema import LoginEvent, SIEMAlert, parse_timestamp
+from core.siem.schema import LoginEvent, SIEMAlert, alerts_to_jsonl, parse_timestamp
 
 __all__ = [
     "AlertSink",
@@ -29,7 +32,11 @@ __all__ = [
     "StreamFeatureState",
     "StreamingDetector",
     "SyntheticAttackFactory",
+    "alerts_to_jsonl",
+    "create_siem_session",
     "load_siem_meta",
     "parse_timestamp",
     "preprocess_siem_stream",
+    "run_siem_simulation",
+    "summarize_siem_alerts",
 ]

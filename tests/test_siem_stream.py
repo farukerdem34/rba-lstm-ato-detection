@@ -291,19 +291,20 @@ def test_cli_simulate_trains_from_scratch_and_emits_valid_jsonl(
             "--adaptive-window",
             "20",
             "--max-events",
-            "5",
+            "15",
         ]
     )
 
     lines = [ln for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(lines) == 5
-    first_doc = json.loads(lines[0])
+    assert len(lines) == 15
+    docs = [json.loads(ln) for ln in lines]
+    injected_doc = docs[10]
     if siem_format == "ecs":
-        assert first_doc["ecs"]["version"] == "8.11.0"
-        assert first_doc["rba_lstm"]["attack_scenario"] == "impossible_travel"
+        assert injected_doc["ecs"]["version"] == "8.11.0"
+        assert injected_doc["rba_lstm"]["attack_scenario"] == "impossible_travel"
     else:
-        assert first_doc["sourcetype"] == "rba_lstm:alert"
-        assert first_doc["event"]["attack_scenario"] == "impossible_travel"
+        assert injected_doc["sourcetype"] == "rba_lstm:alert"
+        assert injected_doc["event"]["attack_scenario"] == "impossible_travel"
 
 
 def test_audit_edge_cases_out_of_order_nulls_datetime_and_boundaries(tmp_path: Path) -> None:
@@ -518,4 +519,38 @@ def test_mahalanobis_activates_after_short_warmup_without_block_deadlock(
     assert len(maha_alerts) >= 15
     allow_count = sum(1 for a in maha_alerts if a.tier == "ALLOW")
     assert allow_count >= len(maha_alerts) // 2
+
+
+def test_cli_simulate_inject_runs_after_warmup_with_replay_timestamp(
+    siem_user_workspace: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    """CLI --inject must fire after warmup using the replay's real timestamp, not datetime.now()."""
+    out_file = tmp_path / "injected_ecs.jsonl"
+    cli_main(
+        [
+            "simulate",
+            "--parquet",
+            siem_user_workspace["parquet"],
+            "--warmup-events",
+            "20",
+            "--max-events",
+            "30",
+            "--inject",
+            "impossible_travel",
+            "--output",
+            str(out_file),
+        ]
+    )
+    docs = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(docs) == 30
+
+    injected_docs = [d for d in docs if d["rba_lstm"]["source"] == "injected"]
+    assert len(injected_docs) == 1
+    inj = injected_docs[0]
+    assert inj["rba_lstm"]["event_index"] == 20
+    assert inj["rba_lstm"]["phase"] == "MONITORING"
+    assert inj["rba_lstm"]["rba_tier"] in ("ALERT", "BLOCK")
+    assert inj["@timestamp"].startswith("2024-")
+
 

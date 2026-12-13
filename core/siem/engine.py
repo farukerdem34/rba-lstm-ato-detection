@@ -9,7 +9,7 @@ import time
 from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence, TextIO
 
 import numpy as np
 import polars as pl
@@ -23,7 +23,14 @@ from core.explain import explain_window
 from core.model import LSTMAutoencoder
 from core.preprocess import build_features, load_sorted_user_parquet
 from core.train import _fit_mahalanobis_stats
-from core.siem.adapters import AlertSink, EventSource, ParquetReplaySource
+from core.siem.adapters import (
+    AlertSink,
+    EventSource,
+    InMemorySink,
+    JsonlFileSink,
+    ParquetReplaySource,
+    SyntheticAttackFactory,
+)
 from core.siem.features import StreamFeatureState
 from core.siem.schema import LoginEvent, SIEMAlert
 
@@ -691,3 +698,132 @@ class SIEMSimulationEngine:
         for sink in self.sinks:
             sink.flush()
         return emitted
+
+
+def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
+    """Compute tier counts, high-severity totals, and average latency across SIEMAlerts."""
+    tier_counts = Counter(a.tier for a in alerts)
+    total = len(alerts)
+    avg_ms = (sum(a.inference_ms for a in alerts) / total) if total else 0.0
+    return {
+        "total_processed": total,
+        "tier_counts": dict(tier_counts),
+        "high_alerts": tier_counts.get("ALERT", 0) + tier_counts.get("BLOCK", 0),
+        "mfa_count": tier_counts.get("MFA", 0),
+        "avg_inference_ms": round(avg_ms, 3),
+    }
+
+
+def create_siem_session(
+    parquet_path: str,
+    siem_meta: dict,
+    *,
+    extra_sinks: Sequence[AlertSink] = (),
+    max_memory_events: int | None = None,
+    **detector_kwargs: Any,
+) -> tuple[SIEMSimulationEngine, InMemorySink]:
+    """Wire a fresh StreamingDetector, ParquetReplaySource, InMemorySink, and SIEMSimulationEngine."""
+    detector = StreamingDetector(siem_meta, **detector_kwargs)
+    source = ParquetReplaySource(parquet_path, replay_all=True)
+    mem_sink = InMemorySink(max_events=max_memory_events)
+    engine = SIEMSimulationEngine(
+        source=source,
+        detector=detector,
+        sinks=[mem_sink, *extra_sinks],
+    )
+    return engine, mem_sink
+
+
+def run_siem_simulation(
+    parquet_path: str,
+    *,
+    siem_dir: str | None = None,
+    seq_len: int = 10,
+    warmup_events: int = 30,
+    hidden_dim: int = 32,
+    num_layers: int = 2,
+    rnn_type: str = "lstm",
+    lr: float = 0.005,
+    seed: int = 42,
+    siem_format: str = "ecs",
+    output: str | TextIO = "-",
+    sigma: float = 3.0,
+    scoring_mode: str = "mse",
+    decision_mode: str = "sigma",
+    enable_rule_escalation: bool = True,
+    adaptive_threshold: bool = True,
+    adaptive_window: int = 100,
+    speed: float = 0.0,
+    inject: str | None = None,
+    max_events: int | None = None,
+    splunk_index: str = "rba_alerts",
+) -> dict[str, Any]:
+    """Run an end-to-end from-scratch SIEM replay, injecting attacks only after warmup."""
+    if adaptive_window < 10:
+        raise ValueError("adaptive_window must be >= 10.")
+    if not os.path.isfile(parquet_path):
+        raise FileNotFoundError(f"Parquet file not found: {parquet_path!r}.")
+
+    siem_meta = preprocess_siem_stream(
+        parquet_path,
+        output_dir=siem_dir,
+        seq_len=seq_len,
+        warmup_events=warmup_events,
+    )
+    jsonl_sink = JsonlFileSink(
+        output,
+        siem_format=siem_format,
+        splunk_index=splunk_index,
+    )
+    engine, mem_sink = create_siem_session(
+        parquet_path,
+        siem_meta,
+        extra_sinks=[jsonl_sink],
+        hidden_dim=hidden_dim,
+        num_layers=num_layers,
+        rnn_type=rnn_type,
+        lr=lr,
+        seed=seed,
+        sigma=sigma,
+        scoring_mode=scoring_mode,
+        decision_mode=decision_mode,
+        enable_rule_escalation=enable_rule_escalation,
+        adaptive_threshold=adaptive_threshold,
+        adaptive_window=adaptive_window,
+    )
+
+    delay_sec = (1.0 / speed) if speed and speed > 0 else 0.0
+    try:
+        if inject:
+            factory_fn = getattr(SyntheticAttackFactory, inject)
+            pre_budget = (
+                min(engine.detector.warmup_events, max_events)
+                if max_events is not None
+                else engine.detector.warmup_events
+            )
+            emitted = engine.run_all(delay_sec=delay_sec, max_events=pre_budget)
+            remaining_budget = None if max_events is None else max(0, max_events - emitted)
+            if remaining_budget is None or remaining_budget > 0:
+                injected = factory_fn(
+                    user_id=engine.source.user_id,
+                    last_timestamp=engine.detector.last_timestamp,
+                    home_country=engine.detector.home_country,
+                )
+                engine.inject(injected)
+                emitted += engine.run_all(delay_sec=delay_sec, max_events=remaining_budget)
+        else:
+            emitted = engine.run_all(delay_sec=delay_sec, max_events=max_events)
+    finally:
+        jsonl_sink.close()
+
+    stats = summarize_siem_alerts(mem_sink.alerts)
+    return {
+        "user_id": engine.source.user_id,
+        "warmup_events": engine.detector.warmup_events,
+        "train_steps": engine.detector.train_steps,
+        "emitted_events": emitted,
+        "tier_counts": stats["tier_counts"],
+        "avg_inference_ms": stats["avg_inference_ms"],
+        "format": siem_format,
+        "output": output if isinstance(output, str) else "<stream>",
+    }
