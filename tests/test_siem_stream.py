@@ -290,6 +290,9 @@ def test_cli_simulate_emits_valid_jsonl(
             str(out_file),
             "--inject",
             "impossible_travel",
+            "--adaptive-threshold",
+            "--adaptive-window",
+            "20",
             "--max-events",
             "5",
         ]
@@ -403,3 +406,105 @@ def test_audit_edge_cases_out_of_order_nulls_datetime_and_boundaries(tmp_path: P
         config=DecisionConfig.from_sigma(3.0, mode="sigma", enable_rule_escalation=False),
     )
     assert dec["tier"] == "ALLOW"
+
+
+def test_adaptive_threshold_updates_on_allow_and_ignores_attacks(
+    trained_user_workspace: dict[str, str],
+) -> None:
+    """Adaptive threshold buffer appends ALLOW scores and never lets ALERT/BLOCK spikes poison it."""
+    proc_dir = trained_user_workspace["processed"]
+    model_dir = trained_user_workspace["model"]
+    parquet_path = trained_user_workspace["parquet"]
+
+    with open(Path(proc_dir) / "meta.json", "r", encoding="utf-8") as f:
+        meta = json.load(f)
+
+    source = ParquetReplaySource(parquet_path, val_end_idx=int(meta["splits"]["val_end_idx"]))
+    detector = StreamingDetector(
+        data_dir=proc_dir,
+        model_dir=model_dir,
+        sigma=3.0,
+        adaptive_threshold=True,
+        adaptive_window=20,
+    )
+    sink = InMemorySink()
+    engine = SIEMSimulationEngine(source=source, detector=detector, sinks=[sink])
+    engine.warmup()
+
+    # Step until an ALLOW event occurs and assert it is appended to _adaptive_buffer
+    allow_alert = None
+    for _ in range(15):
+        candidate = engine.step()
+        if candidate is None:
+            break
+        if candidate.tier == "ALLOW":
+            allow_alert = candidate
+            break
+    assert allow_alert is not None, "Expected at least one ALLOW event in replay stream"
+    assert detector._adaptive_buffer[-1] == pytest.approx(allow_alert.score)
+
+    # Inject an impossible-travel attack -> must be ALERT/BLOCK and NOT appended to _adaptive_buffer
+    buf_before = list(detector._adaptive_buffer)
+    engine.inject(
+        SyntheticAttackFactory.impossible_travel(
+            user_id=source.user_id,
+            last_timestamp=detector.last_timestamp,
+            home_country=detector.home_country,
+        )
+    )
+    attack_alert = engine.step()
+    assert attack_alert is not None
+    assert attack_alert.tier in ("ALERT", "BLOCK")
+    assert list(detector._adaptive_buffer) == buf_before
+
+
+def test_cli_rejects_invalid_adaptive_window_and_chart_log_adaptive(
+    trained_user_workspace: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI rejects --adaptive-window < 10 and live chart handles log scale + 0.0 scores + adaptive line."""
+    import pandas as pd
+
+    from app.utils import charts
+
+    with pytest.raises(SystemExit):
+        cli_main(
+            [
+                "simulate",
+                "--data-dir",
+                trained_user_workspace["processed"],
+                "--model-dir",
+                trained_user_workspace["model"],
+                "--adaptive-threshold",
+                "--adaptive-window",
+                "5",
+            ]
+        )
+
+    captured: dict = {}
+
+    def _fake_echarts(option: dict, **_kwargs) -> None:
+        captured["option"] = option
+
+    monkeypatch.setattr(charts.st, "echarts_chart", _fake_echarts)
+    df = pd.DataFrame(
+        {
+            "event_idx": [0, 1, 2],
+            "score": [0.0, 0.25, 120.0],
+            "threshold": [0.0, 0.5, 0.55],
+            "tier": ["ALLOW", "ALLOW", "BLOCK"],
+            "source": ["replay", "replay", "injected"],
+        }
+    )
+    charts.render_siem_live_timeline(
+        df,
+        thresholds={"MFA": 0.2, "ALERT": 0.55, "BLOCK": 0.9},
+        scoring_mode="mahalanobis",
+        adaptive_threshold=True,
+        log_scale=True,
+    )
+    opt = captured["option"]
+    assert opt["yAxis"]["type"] == "log"
+    assert len(opt["series"]) == 2
+    assert (opt["dataset"]["source"]["score"] >= 1e-6).all()
+    assert (opt["dataset"]["source"]["threshold"] >= 1e-6).all()

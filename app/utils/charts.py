@@ -285,6 +285,9 @@ def render_siem_live_timeline(
     stream_df: pd.DataFrame,
     thresholds: dict[str, float],
     scoring_mode: str = "mse",
+    *,
+    adaptive_threshold: bool = False,
+    log_scale: bool = False,
     height: int = 340,
     key: str = "siem_live_timeline",
 ) -> None:
@@ -293,8 +296,18 @@ def render_siem_live_timeline(
     series_name = t("charts.mahalanobis_distance") if is_maha else t("charts.reconstruction_mse")
     y_axis_name = "Mahalanobis" if is_maha else "MSE"
 
-    chart_df = stream_df[["event_idx", "score", "tier", "source"]].copy()
+    cols = ["event_idx", "score", "tier", "source"]
+    has_thr_col = adaptive_threshold and "threshold" in stream_df.columns
+    if has_thr_col:
+        cols.append("threshold")
+    chart_df = stream_df[cols].copy()
     chart_df["event_label"] = chart_df["event_idx"].astype(str)
+
+    floor = 1e-6
+    if log_scale:
+        chart_df["score"] = chart_df["score"].clip(lower=floor)
+        if has_thr_col:
+            chart_df["threshold"] = chart_df["threshold"].clip(lower=floor)
 
     mark_lines: list[dict] = []
     tier_styles = [
@@ -303,11 +316,14 @@ def render_siem_live_timeline(
         ("BLOCK", "#7C2D12"),
     ]
     for tier_name, color in tier_styles:
+        if has_thr_col and tier_name == "ALERT":
+            continue  # Drawn as an evolving dashed series instead of a flat line
         val = thresholds.get(tier_name)
         if val is not None and np.isfinite(val):
+            y_val = max(floor, float(val)) if log_scale else float(val)
             mark_lines.append(
                 {
-                    "yAxis": round(float(val), 6),
+                    "yAxis": round(y_val, 6),
                     "lineStyle": {"type": "dashed", "width": 1.5, "color": color},
                     "label": {"formatter": f"{tier_name} ({val:.4f})", "color": color},
                 }
@@ -349,6 +365,19 @@ def render_siem_live_timeline(
             "data": mark_points,
         }
 
+    series_list: list[dict] = [series_item]
+    if has_thr_col:
+        series_list.append(
+            {
+                "type": "line",
+                "name": t("siem.adaptive_threshold_series"),
+                "showSymbol": False,
+                "lineStyle": {"type": "dashed", "width": 2, "color": "#DC2626"},
+                "itemStyle": {"color": "#DC2626"},
+                "encode": {"x": "event_label", "y": "threshold"},
+            }
+        )
+
     option = {
         "animation": False,
         "tooltip": {"trigger": "axis"},
@@ -360,8 +389,11 @@ def render_siem_live_timeline(
             "nameLocation": "middle",
             "nameGap": 26,
         },
-        "yAxis": {"type": "value", "name": y_axis_name},
-        "series": [series_item],
+        "yAxis": {
+            "type": "log" if log_scale else "value",
+            "name": f"{y_axis_name} (log)" if log_scale else y_axis_name,
+        },
+        "series": series_list,
     }
 
     st.echarts_chart(

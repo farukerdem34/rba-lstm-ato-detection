@@ -57,6 +57,8 @@ def _ensure_engine(
     scoring_mode: str,
     decision_mode: str,
     enable_rule_escalation: bool,
+    adaptive_threshold: bool,
+    adaptive_window: int,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
     meta_path = os.path.join(processed_dir, "meta.json")
     model_path = os.path.join(model_dir, "best_model.pt")
@@ -79,6 +81,8 @@ def _ensure_engine(
             scoring_mode=scoring_mode,
             decision_mode=decision_mode,
             enable_rule_escalation=enable_rule_escalation,
+            adaptive_threshold=adaptive_threshold,
+            adaptive_window=adaptive_window,
         )
         source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
         sink = InMemorySink(max_events=2000)
@@ -98,6 +102,8 @@ def _ensure_engine(
             scoring_mode=scoring_mode,
             decision_mode=decision_mode,
             enable_rule_escalation=enable_rule_escalation,
+            adaptive_threshold=adaptive_threshold,
+            adaptive_window=adaptive_window,
         )
     return engine, sink
 
@@ -124,6 +130,7 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
                 "device": ev.device_type,
                 "login_ok": ev.login_successful,
                 "score": round(a.score, 6),
+                "threshold": round(a.threshold, 6),
                 "percentile_pct": round(a.percentile * 100.0, 1),
                 "escalated": a.escalated,
                 "latency_ms": round(a.inference_ms, 2),
@@ -198,20 +205,40 @@ with st.container(border=True):
                 key="siem_sigma_input",
             )
         with c4:
-            speed_eps = st.selectbox(
-                t("siem.speed_label"),
-                options=[0.5, 1.0, 2.0, 5.0],
-                index=1,
-                format_func=lambda v: f"{v:g} ev/s",
-                key="siem_speed_eps",
+            speed_eps = int(
+                st.number_input(
+                    t("siem.speed_label"),
+                    min_value=1,
+                    value=2,
+                    step=1,
+                    key="siem_speed_eps",
+                )
             )
 
-    rule_col, info_col = st.columns([1.2, 2.0], vertical_alignment="center")
+    rule_col, adapt_col, win_col, info_col = st.columns([1.05, 0.95, 0.75, 1.45], vertical_alignment="bottom")
     with rule_col:
         enable_rules = st.toggle(
             t("siem.rule_escalation_label"),
             value=True,
             key="siem_rule_escalation",
+        )
+    with adapt_col:
+        adaptive_threshold = st.toggle(
+            t("siem.adaptive_threshold_label"),
+            value=False,
+            key="siem_adaptive_threshold",
+        )
+    with win_col:
+        adaptive_window = int(
+            st.number_input(
+                t("siem.adaptive_window_label"),
+                min_value=10,
+                max_value=2000,
+                value=100,
+                step=10,
+                disabled=not adaptive_threshold,
+                key="siem_adaptive_window",
+            )
         )
 
     engine, sink = _ensure_engine(
@@ -222,6 +249,8 @@ with st.container(border=True):
         scoring_mode=scoring_mode,
         decision_mode=decision_mode,
         enable_rule_escalation=enable_rules,
+        adaptive_threshold=adaptive_threshold,
+        adaptive_window=adaptive_window,
     )
 
     with info_col:
@@ -394,16 +423,21 @@ with st.container(border=True):
 # Live auto-refreshing SOC Dashboard fragment
 # ---------------------------------------------------------------------------
 
-run_interval = (1.0 / float(speed_eps)) if st.session_state.get("siem_running", False) else None
+# Batch multiple events per 200ms UI tick when speed_eps > 5 so unbounded ev/s stays smooth
+tick_sec = max(0.2, 1.0 / float(speed_eps))
+events_per_tick = max(1, round(float(speed_eps) * tick_sec))
+run_interval = tick_sec if st.session_state.get("siem_running", False) else None
 
 
 @st.fragment(run_every=run_interval)
 def _render_live_soc_dashboard() -> None:
     if st.session_state.get("siem_running", False):
-        alert = engine.step()
-        if alert is None:
-            st.session_state.siem_running = False
-            st.rerun()
+        for _ in range(events_per_tick):
+            alert = engine.step()
+            if alert is None:
+                st.session_state.siem_running = False
+                st.rerun(scope="app")
+                break
 
     alerts = sink.alerts
     total_replay_n = (
@@ -446,14 +480,45 @@ def _render_live_soc_dashboard() -> None:
 
     # Live Anomaly Timeline Chart
     with st.container(border=True):
-        card_header(
-            t("siem.chart_title"),
-            caption=t("siem.chart_caption", mode=engine.detector.scoring_mode.upper()),
+        hdr_col, win_ctrl_col, unlim_col, log_col = st.columns(
+            [2.2, 0.85, 0.65, 0.65], vertical_alignment="bottom"
         )
+        with hdr_col:
+            card_header(
+                t("siem.chart_title"),
+                caption=t("siem.chart_caption", mode=engine.detector.scoring_mode.upper()),
+            )
+        with unlim_col:
+            chart_unlimited = st.toggle(
+                t("siem.chart_unlimited_label"),
+                value=False,
+                key="siem_chart_unlimited",
+            )
+        with win_ctrl_col:
+            chart_window = int(
+                st.number_input(
+                    t("siem.chart_window_label"),
+                    min_value=10,
+                    value=50,
+                    step=10,
+                    disabled=chart_unlimited,
+                    key="siem_chart_window",
+                )
+            )
+        with log_col:
+            chart_log_scale = st.toggle(
+                t("siem.chart_log_scale_label"),
+                value=False,
+                key="siem_chart_log_scale",
+            )
+
+        plot_df = stream_df if chart_unlimited else stream_df.tail(chart_window)
         render_siem_live_timeline(
-            stream_df,
+            plot_df,
             thresholds=engine.detector.tier_thresholds,
             scoring_mode=engine.detector.scoring_mode,
+            adaptive_threshold=engine.detector.adaptive_threshold,
+            log_scale=chart_log_scale,
             key="siem_live_timeline_chart",
         )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections import Counter, deque
@@ -33,6 +34,8 @@ class StreamingDetector:
         scoring_mode: str = "mse",
         decision_mode: str = "sigma",
         enable_rule_escalation: bool = True,
+        adaptive_threshold: bool = False,
+        adaptive_window: int = 100,
     ) -> None:
         self.data_dir = data_dir
         self.model_dir = model_dir
@@ -85,12 +88,18 @@ class StreamingDetector:
         self.scoring_mode: str = "mse"
         self.decision_mode: str = "sigma"
         self.enable_rule_escalation: bool = bool(enable_rule_escalation)
+        self.adaptive_threshold: bool = bool(adaptive_threshold)
+        self.adaptive_window: int = max(10, int(adaptive_window))
+        self._adaptive_buffer: deque[float] = deque(maxlen=self.adaptive_window)
         self.configure(
             sigma=sigma,
             scoring_mode=scoring_mode,
             decision_mode=decision_mode,
             enable_rule_escalation=enable_rule_escalation,
+            adaptive_threshold=adaptive_threshold,
+            adaptive_window=adaptive_window,
         )
+        self._seed_adaptive_buffer()
 
         self.feature_state = StreamFeatureState(
             fail_window=self.fail_window,
@@ -102,6 +111,18 @@ class StreamingDetector:
         self._last_timestamp: datetime | None = None
         self._country_counts: Counter[str] = Counter()
 
+    def _static_val_errors(self) -> np.ndarray:
+        if self.scoring_mode == "mahalanobis" and self._val_maha_errors is not None:
+            return self._val_maha_errors
+        return self.val_mse_errors
+
+    def _seed_adaptive_buffer(self) -> None:
+        base = self._static_val_errors()
+        self._adaptive_buffer = deque(
+            (float(v) for v in base[-self.adaptive_window:]),
+            maxlen=self.adaptive_window,
+        )
+
     def configure(
         self,
         *,
@@ -109,8 +130,11 @@ class StreamingDetector:
         scoring_mode: str | None = None,
         decision_mode: str | None = None,
         enable_rule_escalation: bool | None = None,
+        adaptive_threshold: bool | None = None,
+        adaptive_window: int | None = None,
     ) -> None:
         """Update scoring/decision parameters without reloading PyTorch weights."""
+        reseed = False
         if sigma is not None:
             self.sigma = float(sigma)
         if scoring_mode is not None:
@@ -119,6 +143,8 @@ class StreamingDetector:
                 raise ValueError(f"Unsupported scoring_mode: {scoring_mode!r}")
             if mode == "mahalanobis" and not self.has_mahalanobis_stats:
                 mode = "mse"
+            if mode != self.scoring_mode:
+                reseed = True
             self.scoring_mode = mode
         if decision_mode is not None:
             if decision_mode not in ("sigma", "percentile"):
@@ -126,12 +152,21 @@ class StreamingDetector:
             self.decision_mode = decision_mode
         if enable_rule_escalation is not None:
             self.enable_rule_escalation = bool(enable_rule_escalation)
+        if adaptive_threshold is not None:
+            self.adaptive_threshold = bool(adaptive_threshold)
+        if adaptive_window is not None:
+            new_win = max(10, int(adaptive_window))
+            if new_win != self.adaptive_window:
+                self.adaptive_window = new_win
+                self._adaptive_buffer = deque(self._adaptive_buffer, maxlen=new_win)
+        if reseed:
+            self._seed_adaptive_buffer()
 
     @property
     def active_val_errors(self) -> np.ndarray:
-        if self.scoring_mode == "mahalanobis" and self._val_maha_errors is not None:
-            return self._val_maha_errors
-        return self.val_mse_errors
+        if self.adaptive_threshold and len(self._adaptive_buffer) >= 5:
+            return np.asarray(self._adaptive_buffer, dtype=np.float64)
+        return self._static_val_errors()
 
     @property
     def decision_config(self) -> DecisionConfig:
@@ -177,6 +212,7 @@ class StreamingDetector:
         self._event_counter = 0
         self._last_timestamp = None
         self._country_counts.clear()
+        self._seed_adaptive_buffer()
 
     def _encode_event(self, event: LoginEvent) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
         raw_feats, cat_vals = self.feature_state.update_and_extract(event)
@@ -258,6 +294,9 @@ class StreamingDetector:
         )
         reasons = explain_window(last_sq_err, self.num_cols, raw_values_row=raw_num, top_k=3)
         threshold = self.tier_thresholds["ALERT"]
+        # Only feed finite normal (ALLOW) scores into the adaptive baseline so spikes/NaNs never poison thresholds
+        if self.adaptive_threshold and decision["tier"] == "ALLOW" and math.isfinite(score):
+            self._adaptive_buffer.append(score)
         inference_ms = (time.perf_counter() - t0) * 1000.0
 
         alert = SIEMAlert(

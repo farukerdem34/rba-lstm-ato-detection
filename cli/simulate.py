@@ -74,6 +74,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Disable post-inference deterministic rule escalation",
     )
     parser.add_argument(
+        "--adaptive-threshold",
+        action="store_true",
+        help="Enable ALLOW-only rolling adaptive thresholding",
+    )
+    parser.add_argument(
+        "--adaptive-window",
+        type=int,
+        default=100,
+        help="Rolling baseline window size when --adaptive-threshold is enabled (default: 100)",
+    )
+    parser.add_argument(
         "--speed",
         type=float,
         default=0.0,
@@ -101,6 +112,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> dict:
+    if args.adaptive_window < 10:
+        raise SystemExit("--adaptive-window must be >= 10.")
+
     meta_path = os.path.join(args.data_dir, "meta.json")
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
@@ -121,6 +135,8 @@ def run(args: argparse.Namespace) -> dict:
         scoring_mode=args.scoring_mode,
         decision_mode=args.decision_mode,
         enable_rule_escalation=not args.no_rule_escalation,
+        adaptive_threshold=args.adaptive_threshold,
+        adaptive_window=args.adaptive_window,
     )
     source = ParquetReplaySource(parquet_path, val_end_idx=val_end_idx)
     mem_sink = InMemorySink()
