@@ -159,7 +159,7 @@ class StreamingDetector:
         self.replay_buffer_size = max(8, int(replay_buffer_size))
         self.batch_size = max(1, int(batch_size))
         self.warmup_grad_steps = max(1, int(warmup_grad_steps))
-        self.online_grad_steps = max(1, int(online_grad_steps))
+        self.online_grad_steps = max(0, int(online_grad_steps))
 
         self.sigma: float = float(sigma)
         self.scoring_mode: str = "mse"
@@ -522,8 +522,9 @@ class StreamingDetector:
         if should_train:
             self._replay_windows.append((num_seq.copy(), cat_seq.copy()))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
-            train_loss = self._online_train_step(steps=grad_steps)
-            model_updated = True
+            if grad_steps > 0:
+                train_loss = self._online_train_step(steps=grad_steps)
+                model_updated = True
 
             if phase == "WARMUP":
                 if math.isfinite(mse_score):
