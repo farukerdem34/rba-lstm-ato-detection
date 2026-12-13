@@ -132,6 +132,21 @@ def _format_tag_short(tag: str) -> str:
     return t("siem.tag_short_default")
 
 
+def _outcome_for_alert(a: SIEMAlert) -> str:
+    if a.analyst_tag == "false_positive":
+        return "FP"
+    if a.analyst_tag == "false_negative":
+        return "FN"
+    ev = a.event
+    has_gt = ev.ground_truth_ato is not None or ev.is_attack_ip is not None or ev.source == "injected"
+    is_attack = bool(ev.ground_truth_ato) or bool(ev.is_attack_ip) or ev.source == "injected"
+    if a.tier in ("ALERT", "BLOCK"):
+        return "FP" if (has_gt and not is_attack) else "TP"
+    if has_gt and is_attack and a.tier == "ALLOW":
+        return "FN"
+    return ""
+
+
 def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
     rows = []
     for a in alerts:
@@ -159,6 +174,7 @@ def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
                 "percentile_pct": round(a.percentile * 100.0, 1),
                 "model_updated": a.model_updated,
                 "analyst_tag": _format_tag_short(a.analyst_tag),
+                "outcome": _outcome_for_alert(a),
                 "escalated": a.escalated,
                 "latency_ms": round(a.inference_ms, 2),
                 "reasons": summary,

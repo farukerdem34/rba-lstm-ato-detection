@@ -916,4 +916,38 @@ def test_cli_simulate_guardrail_flags_and_validation(
         )
 
 
+def test_siem_live_timeline_distinguishes_tp_fp_fn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """render_siem_live_timeline renders distinct TP, FP, and FN scatter series when outcome column is present."""
+    import pandas as pd
+
+    from app.utils import charts
+
+    captured: dict = {}
+    monkeypatch.setattr(charts.st, "echarts_chart", lambda option, **_kw: captured.__setitem__("option", option))
+
+    df = pd.DataFrame(
+        {
+            "event_idx": [0, 1, 2, 3],
+            "score": [0.1, 2.5, 1.8, 0.2],
+            "threshold": [0.5, 0.5, 0.5, 0.5],
+            "tier": ["ALLOW", "BLOCK", "ALERT", "ALLOW"],
+            "source": ["replay", "injected", "replay", "replay"],
+            "outcome": ["", "TP", "FP", "FN"],
+        }
+    )
+    charts.render_siem_live_timeline(
+        df,
+        thresholds={"MFA": 0.3, "ALERT": 0.5, "BLOCK": 0.8},
+        scoring_mode="mse",
+        adaptive_threshold=True,
+    )
+    series_by_name = {s["name"]: s for s in captured["option"]["series"]}
+    assert {"TP", "FP", "FN"} <= set(series_by_name)
+    assert series_by_name["TP"]["data"] == [["1", 2.5]]
+    assert series_by_name["FP"]["data"] == [["2", 1.8]]
+    assert series_by_name["FN"]["data"] == [["3", 0.2]]
+    assert len({series_by_name[k]["symbol"] for k in ("TP", "FP", "FN")}) == 3
+    assert len({series_by_name[k]["itemStyle"]["color"] for k in ("TP", "FP", "FN")}) == 3
+
+
 

@@ -298,8 +298,11 @@ def render_siem_live_timeline(
 
     cols = ["event_idx", "score", "tier", "source"]
     has_thr_col = adaptive_threshold and "threshold" in stream_df.columns
+    has_outcome_col = "outcome" in stream_df.columns
     if has_thr_col:
         cols.append("threshold")
+    if has_outcome_col:
+        cols.append("outcome")
     chart_df = stream_df[cols].copy()
     chart_df["event_label"] = chart_df["event_idx"].astype(str)
 
@@ -330,17 +333,22 @@ def render_siem_live_timeline(
             )
 
     mark_points: list[dict] = []
-    high_rows = chart_df[chart_df["tier"].isin(["ALERT", "BLOCK"])]
-    for _, row in high_rows.tail(25).iterrows():
-        color = "#7C2D12" if row["tier"] == "BLOCK" else "#DC2626"
-        mark_points.append(
-            {
-                "name": str(row["tier"]),
-                "coord": [str(row["event_label"]), float(row["score"])],
-                "value": str(row["tier"]),
-                "itemStyle": {"color": color},
-            }
-        )
+    if not has_outcome_col:
+        high_rows = chart_df[chart_df["tier"].isin(["ALERT", "BLOCK"])]
+        for _, row in high_rows.tail(25).iterrows():
+            color = "#7C2D12" if row["tier"] == "BLOCK" else "#DC2626"
+            mark_points.append(
+                {
+                    "name": str(row["tier"]),
+                    "coord": [str(row["event_label"]), float(row["score"])],
+                    "value": str(row["tier"]),
+                    "itemStyle": {"color": color},
+                }
+            )
+
+    tooltip_fields = ["event_idx", "score", "tier", "source"]
+    if has_outcome_col:
+        tooltip_fields.append("outcome")
 
     series_item: dict = {
         "type": "line",
@@ -350,7 +358,7 @@ def render_siem_live_timeline(
         "encode": {
             "x": "event_label",
             "y": "score",
-            "tooltip": ["event_idx", "score", "tier", "source"],
+            "tooltip": tooltip_fields,
         },
         "markLine": {
             "symbol": ["none", "none"],
@@ -378,6 +386,27 @@ def render_siem_live_timeline(
                 "encode": {"x": "event_label", "y": "threshold"},
             }
         )
+    if has_outcome_col:
+        for code, color, symbol, size in (
+            ("TP", "#16A34A", "diamond", 11),
+            ("FP", "#F59E0B", "triangle", 11),
+            ("FN", "#9333EA", "rect", 10),
+        ):
+            subset = chart_df[chart_df["outcome"] == code]
+            series_list.append(
+                {
+                    "type": "scatter",
+                    "name": code,
+                    "symbol": symbol,
+                    "symbolSize": size,
+                    "z": 5,
+                    "itemStyle": {"color": color, "borderColor": "#FFFFFF", "borderWidth": 1},
+                    "data": [
+                        [str(r["event_label"]), float(r["score"])]
+                        for _, r in subset.iterrows()
+                    ],
+                }
+            )
 
     option = {
         "animation": False,
