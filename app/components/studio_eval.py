@@ -460,11 +460,10 @@ def render_evaluation_section(
                     key="studio_tier_pills",
                 )
 
-            filtered_df = window_df.copy()
-            if selected_statuses:
-                filtered_df = filtered_df[filtered_df["status"].isin(selected_statuses)]
-            if selected_tiers:
-                filtered_df = filtered_df[filtered_df["rba_tier"].isin(selected_tiers)]
+            filtered_df = window_df[
+                window_df["status"].isin(selected_statuses)
+                & window_df["rba_tier"].isin(selected_tiers)
+            ]
 
             if sort_mode == "score_desc":
                 filtered_df = filtered_df.sort_values("score", ascending=False)
