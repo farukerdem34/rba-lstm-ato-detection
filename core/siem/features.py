@@ -64,6 +64,45 @@ class StreamFeatureState:
         self._cum_cos: float = 0.0
         self._hour_count: int = 0
 
+    def to_state_dict(self) -> dict:
+        """Return a JSON-serialisable snapshot of the full causal state (no pickle)."""
+        return {
+            "fail_window": self.fail_window,
+            "fast_switch_sec": self.fast_switch_sec,
+            "total_seen": self.total_seen,
+            "prev_timestamp": self.prev_timestamp.isoformat() if self.prev_timestamp else None,
+            "prev_country": self.prev_country,
+            "prev_asn": self.prev_asn,
+            "prev_device": self.prev_device,
+            "prev_login_successful": self.prev_login_successful,
+            "counts": {col: dict(c) for col, c in self._counts.items()},
+            "recent_fails": list(self._recent_fails),
+            "window_24h": [[ts.isoformat(), f, ip, c] for ts, f, ip, c in self._window_24h],
+            "cum_sin": self._cum_sin,
+            "cum_cos": self._cum_cos,
+            "hour_count": self._hour_count,
+        }
+
+    @classmethod
+    def from_state_dict(cls, data: dict) -> "StreamFeatureState":
+        """Rebuild a StreamFeatureState from :meth:`to_state_dict` output."""
+        st = cls(fail_window=int(data["fail_window"]), fast_switch_sec=int(data["fast_switch_sec"]))
+        st.total_seen = int(data["total_seen"])
+        ts = data["prev_timestamp"]
+        st.prev_timestamp = datetime.fromisoformat(ts) if ts else None
+        st.prev_country = data["prev_country"]
+        st.prev_asn = data["prev_asn"]
+        st.prev_device = data["prev_device"]
+        st.prev_login_successful = data["prev_login_successful"]
+        for col, c in data["counts"].items():
+            st._counts[col] = Counter(c)
+        st._recent_fails.extend(int(x) for x in data["recent_fails"])
+        st._window_24h.extend((datetime.fromisoformat(t), int(f), ip, c) for t, f, ip, c in data["window_24h"])
+        st._cum_sin = float(data["cum_sin"])
+        st._cum_cos = float(data["cum_cos"])
+        st._hour_count = int(data["hour_count"])
+        return st
+
     def _compute_hour_zscore(self, hour: int) -> float:
         if self._hour_count < 2:
             return 0.0

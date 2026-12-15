@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -119,6 +120,14 @@ def _scaler_from_meta(meta: dict) -> StandardScaler:
     return scaler
 
 
+STATE_SCHEMA_VERSION = 1
+_CONFIG_KEYS = (
+    "hidden_dim", "num_layers", "dropout", "rnn_type", "lr", "seed", "sigma", "scoring_mode",
+    "decision_mode", "enable_rule_escalation", "adaptive_threshold", "adaptive_window",
+    "replay_buffer_size", "batch_size", "warmup_grad_steps", "online_grad_steps", "feedback_grad_steps",
+    "fn_margin_weight", "threshold_clamp_min", "threshold_clamp_max", "fn_ttl", "feedback_lr_scale",
+    "max_event_history", "max_cat_vocab",
+)
 _FITTED_META_KEYS = ("cat_dims", "vocab", "scaler_mean", "scaler_scale", "scaler_var")
 
 
@@ -252,6 +261,158 @@ class StreamingDetector:
         if not self.is_initialized:
             raise RuntimeError("Detector is not initialized yet; warmup buffer has not been fitted.")
         return json.loads(json.dumps(self.meta))
+
+    # ------------------------------------------------------------------ checkpointing (P0.4)
+    def save_state(self) -> bytes:
+        """Serialise the full detector (WARMUP or MONITORING) to a versioned, pickle-free bytes envelope.
+
+        Layout: ``torch.save({"schema_version", "state_json", "tensors"})`` where ``state_json`` holds all
+        scalar/structural state as JSON and ``tensors`` holds only plain tensors / lists / dicts of tensors,
+        so it round-trips through ``torch.load(..., weights_only=True)``.
+        """
+        def t(arr: np.ndarray) -> torch.Tensor:
+            return torch.from_numpy(np.ascontiguousarray(arr)).clone()
+
+        records = [self._event_records[i] for i in self._event_record_order if i in self._event_records]
+        state = {
+            "config": {k: getattr(self, k) for k in _CONFIG_KEYS},
+            "meta": self.meta,
+            "cold_start": self._cold_start,
+            "initialized": self.is_initialized,
+            "event_counter": self._event_counter,
+            "train_steps": self.train_steps,
+            "last_train_loss": self.last_train_loss,
+            "normal_updates_since_maha": self._normal_updates_since_maha,
+            "last_timestamp": self._last_timestamp.isoformat() if self._last_timestamp else None,
+            "country_counts": dict(self._country_counts),
+            "feedback_tags": [[k, v] for k, v in self._feedback_tags.items()],
+            "rng_state": self._rng.bit_generator.state,
+            "feature_state": self.feature_state.to_state_dict(),
+            "window_ids": list(self._window_ids),
+            "replay_meta": [[w[0], list(w[3])] for w in self._replay_windows],
+            "attack_meta": [[w[0], w[3]] for w in self._attack_windows],
+            "adaptive_mse_buffer": list(self._adaptive_mse_buffer),
+            "adaptive_mse_ids": [list(x) for x in self._adaptive_mse_ids],
+            "adaptive_maha_buffer": list(self._adaptive_maha_buffer),
+            "adaptive_maha_ids": [list(x) for x in self._adaptive_maha_ids],
+            "res_ids": [list(x) for x in self._res_ids],
+            "cold_meta": [[eid, cats] for eid, _, cats in self._cold_buffer],
+            "records_meta": [
+                [r["event_index"], list(r["window_ids"]), r["tier"], bool(r["trained_as_normal"])] for r in records
+            ],
+        }
+        tensors: dict[str, Any] = {
+            "window_num": [t(x) for x in self._window_num],
+            "window_cat": [t(x) for x in self._window_cat],
+            "replay_num": [t(w[1]) for w in self._replay_windows],
+            "replay_cat": [t(w[2]) for w in self._replay_windows],
+            "attack_num": [t(w[1]) for w in self._attack_windows],
+            "attack_cat": [t(w[2]) for w in self._attack_windows],
+            "res_buffer": [t(x) for x in self._res_buffer],
+            "calibrated_mse": t(self._calibrated_mse_errors),
+            "calibrated_maha": t(self._calibrated_maha_errors),
+            "maha_mu": None if self._maha_mu is None else t(self._maha_mu),
+            "maha_precision": None if self._maha_precision is None else t(self._maha_precision),
+            "cold_raw": [t(raw) for _, raw, _ in self._cold_buffer],
+            "record_num": [t(r["num_seq"]) for r in records],
+            "record_cat": [t(r["cat_seq"]) for r in records],
+        }
+        if self.model is not None:
+            tensors["model"] = self.model.state_dict()
+            tensors["optimizer"] = self.optimizer.state_dict()
+        buf = io.BytesIO()
+        torch.save(
+            {"schema_version": STATE_SCHEMA_VERSION, "state_json": json.dumps(state), "tensors": tensors},
+            buf,
+            _use_new_zipfile_serialization=True,
+        )
+        return buf.getvalue()
+
+    @classmethod
+    def from_state(cls, payload: bytes) -> "StreamingDetector":
+        """Restore a detector produced by :meth:`save_state` (``weights_only=True``; never unpickles code)."""
+        try:
+            env = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+        except Exception as exc:  # corrupt / foreign payload
+            raise ValueError(f"Invalid detector state payload: {exc}") from exc
+        if not isinstance(env, dict) or env.get("schema_version") != STATE_SCHEMA_VERSION:
+            got = env.get("schema_version") if isinstance(env, dict) else None
+            raise ValueError(f"Unsupported detector state schema_version {got!r}; expected {STATE_SCHEMA_VERSION}.")
+        try:
+            state = json.loads(env["state_json"])
+            tens = env["tensors"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed detector state payload: {exc}") from exc
+
+        meta = state["meta"]
+        cfg = state["config"]
+        if state["initialized"]:
+            det = cls(meta, **cfg)
+        else:
+            det = cls(
+                None,
+                seq_len=meta["seq_len"],
+                warmup_events=meta["warmup_events"],
+                fail_window=meta["fail_window"],
+                fast_switch_sec=meta["fast_switch_sec"],
+                **cfg,
+            )
+        det._cold_start = bool(state["cold_start"])
+
+        def a(x: torch.Tensor) -> np.ndarray:
+            return x.numpy().copy()
+
+        if det.model is not None:
+            det.model.load_state_dict(tens["model"])
+            det.optimizer.load_state_dict(tens["optimizer"])
+            det.model.eval()
+
+        det._event_counter = int(state["event_counter"])
+        det.train_steps = int(state["train_steps"])
+        det.last_train_loss = state["last_train_loss"]
+        det._normal_updates_since_maha = int(state["normal_updates_since_maha"])
+        ts = state["last_timestamp"]
+        det._last_timestamp = datetime.fromisoformat(ts) if ts else None
+        det._country_counts = Counter(state["country_counts"])
+        det._feedback_tags = {int(k): v for k, v in state["feedback_tags"]}
+        det._rng.bit_generator.state = state["rng_state"]
+        det.feature_state = StreamFeatureState.from_state_dict(state["feature_state"])
+
+        det._window_num.extend(a(x) for x in tens["window_num"])
+        det._window_cat.extend(a(x) for x in tens["window_cat"])
+        det._window_ids.extend(int(i) for i in state["window_ids"])
+        det._replay_windows.extend(
+            (int(eid), a(n), a(c), tuple(ids))
+            for (eid, ids), n, c in zip(state["replay_meta"], tens["replay_num"], tens["replay_cat"])
+        )
+        det._attack_windows.extend(
+            (int(eid), a(n), a(c), int(ttl))
+            for (eid, ttl), n, c in zip(state["attack_meta"], tens["attack_num"], tens["attack_cat"])
+        )
+        det._adaptive_mse_buffer.extend(state["adaptive_mse_buffer"])
+        det._adaptive_mse_ids.extend(tuple(x) for x in state["adaptive_mse_ids"])
+        det._adaptive_maha_buffer.extend(state["adaptive_maha_buffer"])
+        det._adaptive_maha_ids.extend(tuple(x) for x in state["adaptive_maha_ids"])
+        det._res_buffer.extend(a(x) for x in tens["res_buffer"])
+        det._res_ids.extend(tuple(x) for x in state["res_ids"])
+        det._calibrated_mse_errors = a(tens["calibrated_mse"])
+        det._calibrated_maha_errors = a(tens["calibrated_maha"])
+        det._maha_mu = None if tens["maha_mu"] is None else a(tens["maha_mu"])
+        det._maha_precision = None if tens["maha_precision"] is None else a(tens["maha_precision"])
+        det._cold_buffer = [
+            (int(eid), a(raw), dict(cats)) for (eid, cats), raw in zip(state["cold_meta"], tens["cold_raw"])
+        ]
+        for (idx, ids, tier, trained), n, c in zip(state["records_meta"], tens["record_num"], tens["record_cat"]):
+            det._event_records[int(idx)] = {
+                "event_index": int(idx),
+                "num_seq": a(n),
+                "cat_seq": a(c),
+                "window_ids": tuple(ids),
+                "tier": tier,
+                "trained_as_normal": trained,
+            }
+            det._event_record_order.append(int(idx))
+        return det
 
     def _build_model(self) -> None:
         torch.manual_seed(self.seed)
