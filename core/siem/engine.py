@@ -261,7 +261,11 @@ class StreamingDetector:
         self.last_train_loss: float | None = None
         self._normal_updates_since_maha: int = 0
         self._last_timestamp: datetime | None = None
-        self._last_baseline_fields: dict[str, Any] | None = None
+        self._country_counts: Counter[str] = Counter()
+        self._drift_ewma: float | None = None
+        self._drift_ewma_var: float = 0.0
+        self._drift_detected_count: int = 0
+        self._in_drift_recovery: int = 0
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -503,6 +507,21 @@ class StreamingDetector:
         idxs = self._rng.choice(n, size=self.batch_size, replace=False)
         return [buf[int(i)] for i in idxs]
 
+    def _update_drift_detector(self, score: float) -> bool:
+        """EWMA drift detector to boost plasticity on concept drift (SCL, arXiv:2603.01677)."""
+        alpha = 0.05
+        if self._drift_ewma is None:
+            self._drift_ewma = score
+            return False
+        diff = score - self._drift_ewma
+        drifted = self._drift_ewma_var > 0.0 and diff > 3.0 * float(np.sqrt(self._drift_ewma_var))
+        self._drift_ewma = (1.0 - alpha) * self._drift_ewma + alpha * score
+        self._drift_ewma_var = (1.0 - alpha) * self._drift_ewma_var + alpha * (diff * diff)
+        if drifted:
+            self._drift_detected_count += 1
+            self._in_drift_recovery = 5
+        return drifted
+
     def _tick_attack_ttl(self) -> None:
         if not self._attack_windows:
             return
@@ -546,9 +565,15 @@ class StreamingDetector:
                 maha_margin = self._maha_margin_target()
 
         orig_lrs = [pg["lr"] for pg in self.optimizer.param_groups]
+        lr_scale = 1.0
         if is_feedback and self.feedback_lr_scale != 1.0:
+            lr_scale = self.feedback_lr_scale
+        elif not is_feedback and self._in_drift_recovery > 0:
+            lr_scale = 1.5
+            self._in_drift_recovery -= 1
+        if lr_scale != 1.0:
             for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
-                pg["lr"] = base_lr * self.feedback_lr_scale
+                pg["lr"] = base_lr * lr_scale
 
         self.model.train()
         loss_val = 0.0
@@ -577,7 +602,7 @@ class StreamingDetector:
                 self.optimizer.step()
                 loss_val = float(loss.item())
         finally:
-            if is_feedback and self.feedback_lr_scale != 1.0:
+            if lr_scale != 1.0:
                 for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
                     pg["lr"] = base_lr
             self.model.eval()
@@ -980,7 +1005,8 @@ class StreamingDetector:
             )
         )
         if should_train:
-            self._last_baseline_fields = dict(event.fields)
+            if phase == "MONITORING":
+                self._update_drift_detector(float(score))
             self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy(), window_ids))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
             if grad_steps > 0:
