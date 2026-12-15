@@ -113,3 +113,45 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
     assert not at.exception
     assert at.session_state["_siem_streaming"] is True
     assert at.session_state["_siem_engine"].processed_count == paused_count + 3
+
+
+def test_siem_unlabeled_stream_never_marks_fp_and_stops_cleanly_at_end(tmp_path: Path) -> None:
+    from core.presets import ecs_auth_profile
+
+    root = str(tmp_path / "artifacts")
+    mgr = PipelineManager(root_dir=root)
+    prof = replace(ecs_auth_profile(), metadata={"profile_confirmed": True})
+    mgr.save_profile(prof)
+    ws = mgr.workspace(prof.profile_id, "alice")
+    generate_synthetic_entity(
+        prof,
+        num_events=30,
+        scenario="impossible_travel",
+        entity_id="alice",
+        seed=42,
+        output_path=ws.events_path,
+        synthesizer="heuristic",
+    )
+
+    at = AppTest.from_file(APP_MAIN, default_timeout=25)
+    at.session_state["artifacts_root"] = root
+    at.session_state["selected_dataset_id"] = prof.profile_id
+    at.session_state["selected_entity_slug"] = ws.entity_slug
+    at.run()
+    at.switch_page("app_pages/siem_simulation.py")
+    at.run()
+
+    at.number_input(key="siem_seq_len").set_value(4)
+    at.number_input(key="siem_warmup").set_value(10)
+    at.select_slider(key="siem_events_per_tick").set_value(20)
+    at.button(key="siem_btn_init").click()
+    at.run()
+    assert not at.exception
+    # Finish the remaining events so the stream exhausts and stops cleanly
+    at.run()
+    assert not at.exception
+    assert at.session_state["_siem_engine"].is_exhausted is True
+    assert at.session_state["_siem_streaming"] is False
+    # Unlabeled replay events must not be labeled FP or TN in the alert table
+    table_df = at.dataframe[0].value
+    assert set(table_df["outcome"].unique()).issubset({""})

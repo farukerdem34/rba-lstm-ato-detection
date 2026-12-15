@@ -298,7 +298,7 @@ def render_siem_live_timeline(
 
     cols = ["event_idx", "score", "tier", "source"]
     has_thr_col = adaptive_threshold and "threshold" in stream_df.columns
-    has_outcome_col = "outcome" in stream_df.columns
+    has_outcome_col = "outcome" in stream_df.columns and bool((stream_df["outcome"] != "").any())
     if has_thr_col:
         cols.append("threshold")
     if has_outcome_col:

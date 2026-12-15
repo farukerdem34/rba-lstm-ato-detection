@@ -240,6 +240,7 @@ with st.container(border=True):
                     enable_rule_escalation=bool(enable_rule_escalation),
                     adaptive_threshold=bool(adaptive_threshold),
                     auto_soc_analyst=bool(auto_soc),
+                    max_memory_events=5000,
                     force_preprocess=True,
                     lang=get_lang(),
                 )
@@ -458,6 +459,7 @@ def _live_siem_stream_fragment() -> None:
             eng.step()
         if eng.is_exhausted:
             st.session_state["_siem_streaming"] = False
+            st.rerun(scope="app")
 
     alerts = sink.alerts
     stats = summarize_siem_alerts(alerts)
@@ -521,17 +523,24 @@ def _live_siem_stream_fragment() -> None:
         st.info(t("siem.empty_stream_info"), icon=":material/info:")
         return
 
+    display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
+    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
     rows = []
     ctx_cols = profile.effective_context_cols()
-    for a in alerts:
-        is_gt = bool(a.event.ground_truth_anomaly) or a.event.source == "injected"
-        outcome = "TN"
-        if is_gt and a.tier in ("ALERT", "BLOCK", "MFA"):
-            outcome = "TP"
-        elif is_gt and a.tier == "ALLOW":
-            outcome = "FN"
-        elif (not is_gt) and a.tier in ("ALERT", "BLOCK"):
-            outcome = "FP"
+    for a in visible_alerts:
+        has_label = a.event.ground_truth_anomaly is not None or a.event.source == "injected"
+        if not has_label:
+            outcome = ""
+        else:
+            is_gt = bool(a.event.ground_truth_anomaly) or a.event.source == "injected"
+            if is_gt and a.tier in ("ALERT", "BLOCK", "MFA"):
+                outcome = "TP"
+            elif is_gt and a.tier == "ALLOW":
+                outcome = "FN"
+            elif (not is_gt) and a.tier in ("ALERT", "BLOCK"):
+                outcome = "FP"
+            else:
+                outcome = "TN"
         rec = {
             "event_idx": a.event_index,
             "timestamp": a.event.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
@@ -719,7 +728,7 @@ def _live_siem_stream_fragment() -> None:
         with ex_c1:
             st.download_button(
                 t("siem.export_ecs_btn"),
-                data=alerts_to_jsonl(alerts, "ecs", profile=profile).encode("utf-8"),
+                data=lambda: alerts_to_jsonl(sink.alerts, "ecs", profile=profile).encode("utf-8"),
                 file_name=f"{ds_id}_{ent_slug}_ecs.jsonl",
                 mime="application/x-ndjson",
                 icon=":material/download:",
@@ -729,7 +738,7 @@ def _live_siem_stream_fragment() -> None:
         with ex_c2:
             st.download_button(
                 t("siem.export_splunk_btn"),
-                data=alerts_to_jsonl(alerts, "splunk", profile=profile).encode("utf-8"),
+                data=lambda: alerts_to_jsonl(sink.alerts, "splunk", profile=profile).encode("utf-8"),
                 file_name=f"{ds_id}_{ent_slug}_splunk_hec.jsonl",
                 mime="application/x-ndjson",
                 icon=":material/download:",
