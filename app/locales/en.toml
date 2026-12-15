@@ -680,6 +680,14 @@ init_success = "Stream initialized for '{entity}': {total} events ready (seq_len
 init_err_title = "Failed to initialize stream"
 click_init_first = "Configure parameters above and click 'Initialize stream' to prepare the online detector."
 run_warmup_btn = "Run warmup"
+init_start_btn = "Initialize & start stream"
+resume_btn = "Resume stream"
+stream_live_badge = "Live streaming"
+stream_paused_badge = "Paused"
+stream_completed_badge = "Completed"
+speed_events_label = "Events per tick"
+speed_interval_label = "Tick interval"
+stream_progress_text = "Streaming progress: {processed} / {total} events ({phase})"
 
 [workspace]
 dataset_select_label = "Registered dataset"

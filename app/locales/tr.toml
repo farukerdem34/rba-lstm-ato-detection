@@ -680,6 +680,14 @@ init_success = "'{entity}' için akış başlatıldı: {total} olay hazır (seq_
 init_err_title = "Akış başlatılamadı"
 click_init_first = "Yukarıdaki parametreleri ayarlayın ve çevrimiçi dedektörü hazırlamak için 'Akışı başlat' düğmesine tıklayın."
 run_warmup_btn = "Isınmayı çalıştır"
+init_start_btn = "Akışı başlat"
+resume_btn = "Devam et"
+stream_live_badge = "Canlı akıyor"
+stream_paused_badge = "Duraklatıldı"
+stream_completed_badge = "Tamamlandı"
+speed_events_label = "Adım başına olay"
+speed_interval_label = "Akış aralığı"
+stream_progress_text = "Akış ilerlemesi: {processed} / {total} olay ({phase})"
 
 [workspace]
 dataset_select_label = "Kayıtlı veri seti"

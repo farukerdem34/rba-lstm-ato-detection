@@ -1,4 +1,4 @@
-"""Step 6B — Real-Time SIEM Simulation: profile-driven prequential online learning and SOC feedback."""
+"""Step 6B — Real-Time SIEM Simulation: automatic live streaming, prequential online learning, and SOC feedback."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ if st.session_state.get("_siem_sig") != session_sig:
     st.session_state.pop("_siem_sink", None)
     st.session_state.pop("_siem_meta", None)
     st.session_state.pop("_siem_init_notice", None)
+    st.session_state["_siem_streaming"] = False
 
 with st.container(border=True):
     ctrl = card_header(
@@ -46,19 +47,25 @@ with st.container(border=True):
         badge=f":green-badge[:material/check_circle: {profile.schema_hash()}]",
     )
     if ctrl.button(t("workflow.change_data_btn"), icon=":material/arrow_back:", key="siem_back_data"):
+        st.session_state["_siem_streaming"] = False
         st.switch_page("app_pages/data_explorer.py")
 
 is_initialized = "_siem_engine" in st.session_state and "_siem_sink" in st.session_state
 
 # ------------------------------------------------------------------
-# Stream & Online Detector Configuration + Explicit Initialization
+# Stream & Online Detector Configuration + Auto-Stream Controls
 # ------------------------------------------------------------------
 with st.container(border=True):
-    init_badge = (
-        f":green-badge[:material/check_circle: {t('siem.stream_ready_badge')}]"
-        if is_initialized
-        else f":orange-badge[:material/radio_button_unchecked: {t('siem.stream_not_init_badge')}]"
-    )
+    if is_initialized:
+        eng_preview = st.session_state["_siem_engine"]
+        if eng_preview.is_exhausted:
+            init_badge = f":green-badge[:material/task_alt: {t('siem.stream_completed_badge')}]"
+        elif st.session_state.get("_siem_streaming", False):
+            init_badge = f":green-badge[:material/sensors: {t('siem.stream_live_badge')}]"
+        else:
+            init_badge = f":blue-badge[:material/pause_circle: {t('siem.stream_paused_badge')}]"
+    else:
+        init_badge = f":orange-badge[:material/radio_button_unchecked: {t('siem.stream_not_init_badge')}]"
     card_header(t("siem.config_title"), t("siem.config_caption"), badge=init_badge)
 
     c1, c2, c3, c4 = st.columns(4)
@@ -84,13 +91,30 @@ with st.container(border=True):
             key="siem_scoring",
         )
     with c4:
+        events_per_tick = st.select_slider(
+            t("siem.speed_events_label"),
+            options=[1, 2, 3, 5, 10, 20],
+            value=3,
+            key="siem_events_per_tick",
+        )
+        tick_interval = st.select_slider(
+            t("siem.speed_interval_label"),
+            options=[0.25, 0.5, 1.0, 2.0],
+            value=0.5,
+            format_func=lambda s: f"{s}s",
+            key="siem_tick_interval",
+        )
+
+    opt_c1, opt_c2 = st.columns(2)
+    with opt_c1:
         adaptive_threshold = st.toggle("Adaptive threshold", value=True, key="siem_adaptive")
+    with opt_c2:
         auto_soc = st.toggle("Auto SOC feedback", value=False, key="siem_auto_soc")
 
-    btn_c1, btn_c2, btn_c3, btn_c4, btn_c5 = st.columns(5)
+    btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
     with btn_c1:
         init_clicked = st.button(
-            t("siem.init_btn"),
+            t("siem.init_start_btn"),
             type="primary",
             icon=":material/play_circle:",
             width="stretch",
@@ -118,6 +142,7 @@ with st.container(border=True):
             st.session_state["_siem_engine"] = engine
             st.session_state["_siem_sink"] = mem_sink
             st.session_state["_siem_meta"] = siem_meta
+            st.session_state["_siem_streaming"] = True
             st.session_state["_siem_init_notice"] = t(
                 "siem.init_success",
                 entity=ent_slug,
@@ -135,12 +160,10 @@ with st.container(border=True):
 
     if not is_initialized:
         with btn_c2:
-            st.button(t("siem.run_warmup_btn"), icon=":material/bolt:", width="stretch", disabled=True, key="siem_warmup_dis")
+            st.button(t("siem.pause_btn"), icon=":material/pause:", width="stretch", disabled=True, key="siem_pause_dis")
         with btn_c3:
             st.button(t("siem.step_1_btn"), icon=":material/skip_next:", width="stretch", disabled=True, key="siem_step1_dis")
         with btn_c4:
-            st.button(t("siem.step_25_btn"), icon=":material/fast_forward:", width="stretch", disabled=True, key="siem_step25_dis")
-        with btn_c5:
             st.button(t("siem.reset_btn"), icon=":material/restart_alt:", width="stretch", disabled=True, key="siem_reset_dis")
         st.info(t("siem.click_init_first"), icon=":material/info:")
         st.stop()
@@ -154,47 +177,38 @@ with st.container(border=True):
     )
     engine.auto_soc_analyst = bool(auto_soc)
 
+    is_streaming = bool(st.session_state.get("_siem_streaming", False)) and not engine.is_exhausted
+
     with btn_c2:
-        if st.button(
-            t("siem.run_warmup_btn"),
-            icon=":material/bolt:",
-            width="stretch",
-            disabled=engine.detector.current_phase == "MONITORING" or engine.is_exhausted,
-            key="siem_btn_run_warmup",
-        ):
-            remaining_warmup = max(0, engine.detector.warmup_events - engine.processed_count)
-            for _ in range(remaining_warmup):
-                if engine.is_exhausted:
-                    break
-                engine.step()
-            st.rerun()
+        if is_streaming:
+            if st.button(t("siem.pause_btn"), icon=":material/pause:", width="stretch", key="siem_btn_pause"):
+                st.session_state["_siem_streaming"] = False
+                st.rerun()
+        else:
+            if st.button(
+                t("siem.resume_btn"),
+                icon=":material/play_arrow:",
+                width="stretch",
+                disabled=engine.is_exhausted,
+                key="siem_btn_resume",
+            ):
+                st.session_state["_siem_streaming"] = True
+                st.rerun()
     with btn_c3:
         if st.button(
             t("siem.step_1_btn"),
             icon=":material/skip_next:",
             width="stretch",
-            disabled=engine.is_exhausted,
+            disabled=engine.is_exhausted or is_streaming,
             key="siem_step_1",
         ):
             engine.step()
             st.rerun()
     with btn_c4:
-        if st.button(
-            t("siem.step_25_btn"),
-            icon=":material/fast_forward:",
-            width="stretch",
-            disabled=engine.is_exhausted,
-            key="siem_step_25",
-        ):
-            for _ in range(25):
-                if engine.is_exhausted:
-                    break
-                engine.step()
-            st.rerun()
-    with btn_c5:
         if st.button(t("siem.reset_btn"), icon=":material/restart_alt:", width="stretch", key="siem_reset"):
             engine.reset()
             mem_sink.clear()
+            st.session_state["_siem_streaming"] = False
             st.rerun()
 
 # ------------------------------------------------------------------
@@ -256,26 +270,57 @@ with st.container(border=True):
                     st.error(str(exc))
 
 # ------------------------------------------------------------------
-# Live Metrics, ECharts Timeline, SOC Feedback & SIEM Export
+# Automatic Live Streaming Fragment (ticks without full page reload)
 # ------------------------------------------------------------------
-alerts = mem_sink.alerts
-stats = summarize_siem_alerts(alerts)
-remaining = engine.remaining_source_events
+run_every = float(tick_interval) if is_streaming else None
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric(
-    t("siem.metric_processed"),
-    f"{stats['total_processed']} / {stats['total_processed'] + (remaining or 0)}",
-    delta=engine.detector.current_phase,
-    delta_color="off",
-    border=True,
-    height="stretch",
-)
-k2.metric(t("siem.metric_high_alerts"), str(stats["high_alerts"]), border=True, height="stretch")
-k3.metric(t("siem.metric_train_steps"), str(engine.detector.train_steps), border=True, height="stretch")
-k4.metric(t("siem.metric_latency"), f"{stats['avg_inference_ms']:.2f} ms", border=True, height="stretch")
 
-if alerts:
+@st.fragment(run_every=run_every)
+def _live_siem_stream_fragment() -> None:
+    eng = st.session_state["_siem_engine"]
+    sink = st.session_state["_siem_sink"]
+
+    if st.session_state.get("_siem_streaming", False) and not eng.is_exhausted:
+        for _ in range(int(events_per_tick)):
+            if eng.is_exhausted:
+                break
+            eng.step()
+        if eng.is_exhausted:
+            st.session_state["_siem_streaming"] = False
+
+    alerts = sink.alerts
+    stats = summarize_siem_alerts(alerts)
+    remaining = eng.remaining_source_events or 0
+    total_expected = stats["total_processed"] + remaining
+
+    if total_expected > 0:
+        st.progress(
+            min(1.0, stats["total_processed"] / total_expected),
+            text=t(
+                "siem.stream_progress_text",
+                processed=stats["total_processed"],
+                total=total_expected,
+                phase=eng.detector.current_phase,
+            ),
+        )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        t("siem.metric_processed"),
+        f"{stats['total_processed']} / {total_expected}",
+        delta=eng.detector.current_phase,
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    k2.metric(t("siem.metric_high_alerts"), str(stats["high_alerts"]), border=True, height="stretch")
+    k3.metric(t("siem.metric_train_steps"), str(eng.detector.train_steps), border=True, height="stretch")
+    k4.metric(t("siem.metric_latency"), f"{stats['avg_inference_ms']:.2f} ms", border=True, height="stretch")
+
+    if not alerts:
+        st.info(t("siem.empty_stream_info"), icon=":material/info:")
+        return
+
     rows = []
     ctx_cols = profile.effective_context_cols()
     for a in alerts:
@@ -312,7 +357,7 @@ if alerts:
         card_header(t("siem.timeline_title"), t("siem.timeline_caption"))
         render_siem_live_timeline(
             stream_df,
-            thresholds=engine.detector.tier_thresholds,
+            thresholds=eng.detector.tier_thresholds,
             scoring_mode=str(scoring_mode),
             adaptive_threshold=bool(adaptive_threshold),
             key="siem_live_chart",
@@ -324,7 +369,7 @@ if alerts:
             stream_df.iloc[::-1].head(200),
             hide_index=True,
             height=340,
-            alt="Scored real-time stream alerts with dynamic entity context and reasons",
+            alt="Live auto-streaming scored SIEM alerts with dynamic entity context and reasons",
         )
 
         fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
@@ -344,9 +389,8 @@ if alerts:
             )
         with fb_c3:
             if st.button(t("siem.feedback_apply_btn"), type="primary", width="stretch", key="siem_fb_apply"):
-                res = engine.tag_event(int(fb_idx), str(fb_tag))
+                res = eng.tag_event(int(fb_idx), str(fb_tag))
                 st.success(f"Event #{res['event_index']} -> {res['action']}")
-                st.rerun()
 
         ex_c1, ex_c2 = st.columns(2)
         with ex_c1:
@@ -367,5 +411,6 @@ if alerts:
                 icon=":material/download:",
                 width="stretch",
             )
-else:
-    st.info(t("siem.empty_stream_info"), icon=":material/info:")
+
+
+_live_siem_stream_fragment()

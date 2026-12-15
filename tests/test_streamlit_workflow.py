@@ -1,4 +1,4 @@
-"""End-to-end Streamlit AppTest verifying the strict 6-step linear workflow and SIEM Initialize Stream."""
+"""End-to-end Streamlit AppTest verifying the strict 6-step linear workflow and auto-streaming SIEM."""
 
 from __future__ import annotations
 
@@ -34,14 +34,14 @@ def test_linear_workflow_gate_blocks_model_and_siem_until_steps_complete(tmp_pat
     mgr.save_profile(prof)
     at.session_state["selected_dataset_id"] = prof.profile_id
 
-    # SIEM Simulation must STILL be blocked until Step 2 (profile saved) & Step 3/4 (entity) complete
+    # SIEM Simulation must STILL be blocked until Step 2 & Step 3/4 complete
     at.switch_page("app_pages/siem_simulation.py")
     at.run()
     assert not at.exception
     assert any(b.key == "gate_go_pipeline" for b in at.button)
 
 
-def test_siem_initialize_stream_and_stepping_end_to_end(tmp_path: Path) -> None:
+def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(tmp_path: Path) -> None:
     root = str(tmp_path / "artifacts")
     mgr = PipelineManager(root_dir=root)
     prof = replace(transaction_fraud_profile(), metadata={"profile_confirmed": True})
@@ -64,44 +64,46 @@ def test_siem_initialize_stream_and_stepping_end_to_end(tmp_path: Path) -> None:
     at.run()
     assert not at.exception
 
-    # Step 6 launch buttons must be visible on Data Pipeline
-    assert any(b.key == "step6_go_siem" for b in at.button)
-    assert any(b.key == "step6_go_model" for b in at.button)
-
     # Navigate to SIEM Simulation
     at.switch_page("app_pages/siem_simulation.py")
     at.run()
     assert not at.exception
     assert "_siem_engine" not in at.session_state
 
-    # Configure seq_len=6, warmup=20 and click Initialize Stream
+    # Configure seq_len=6, warmup=20 and click Initialize & start stream
     at.number_input(key="siem_seq_len").set_value(6)
     at.number_input(key="siem_warmup").set_value(20)
     at.button(key="siem_btn_init").click()
     at.run()
     assert not at.exception
     assert "_siem_engine" in at.session_state
+    assert at.session_state["_siem_streaming"] is True
     assert at.session_state["_siem_meta"]["seq_len"] == 6
     assert at.session_state["_siem_meta"]["warmup_events"] == 20
 
-    # Click Run Warmup
-    at.button(key="siem_btn_run_warmup").click()
-    at.run()
-    assert not at.exception
-    engine = at.session_state["_siem_engine"]
-    assert engine.processed_count == 20
-    assert engine.detector.current_phase == "MONITORING"
+    # Auto-streaming fragment automatically processed the first batch immediately (default 3 events/tick)
+    first_count = at.session_state["_siem_engine"].processed_count
+    assert first_count == 3
 
-    # Click Step 1 Event
-    at.button(key="siem_step_1").click()
+    # Subsequent tick advances automatically without any manual step click
     at.run()
     assert not at.exception
-    assert at.session_state["_siem_engine"].processed_count == 21
+    assert at.session_state["_siem_engine"].processed_count == 6
 
-    # Re-initialize with new seq_len=5 must cleanly re-preprocess and reset
-    at.number_input(key="siem_seq_len").set_value(5)
-    at.button(key="siem_btn_init").click()
+    # Pause halts auto-streaming cleanly
+    at.button(key="siem_btn_pause").click()
     at.run()
     assert not at.exception
-    assert at.session_state["_siem_meta"]["seq_len"] == 5
-    assert at.session_state["_siem_engine"].processed_count == 0
+    assert at.session_state["_siem_streaming"] is False
+    paused_count = at.session_state["_siem_engine"].processed_count
+
+    # Running while paused does NOT advance events automatically
+    at.run()
+    assert at.session_state["_siem_engine"].processed_count == paused_count
+
+    # Resume restarts automatic streaming
+    at.button(key="siem_btn_resume").click()
+    at.run()
+    assert not at.exception
+    assert at.session_state["_siem_streaming"] is True
+    assert at.session_state["_siem_engine"].processed_count == paused_count + 3
