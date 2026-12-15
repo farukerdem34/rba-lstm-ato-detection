@@ -157,3 +157,60 @@ def test_cli_synthetic_and_simulate_on_transactions_preset(tmp_path: Path, capsy
     assert len(lines) >= 70
     parsed = json.loads(lines[-1])
     assert parsed["anomaly_engine"]["dataset_id"] == "transactions"
+
+
+def test_cli_pipeline_autotune_applies_tuned_params_and_evaluate_no_plot(
+    tmp_path: Path, capsys
+) -> None:
+    csv_path = _write_sample_csv(tmp_path / "tx_auto.csv")
+    root = tmp_path / "artifacts"
+    cli_main(
+        [
+            "pipeline",
+            "register",
+            "--source",
+            str(csv_path),
+            "--dataset-id",
+            "tx_auto",
+            "--artifacts-root",
+            str(root),
+        ]
+    )
+    capsys.readouterr()
+
+    cli_main(
+        [
+            "pipeline",
+            "run",
+            "--dataset-id",
+            "tx_auto",
+            "--entity-id",
+            "acct_cli",
+            "--autotune-preprocess",
+            "--epochs",
+            "1",
+            "--hidden-dim",
+            "8",
+            "--artifacts-root",
+            str(root),
+        ]
+    )
+    capsys.readouterr()
+    meta_path = root / "datasets" / "tx_auto" / "entities" / "acct_cli" / "processed" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    # Auto-tuned values for 95 rows differ from the old hardcoded 10 / 30 defaults
+    assert (meta["seq_len"], meta["test_buffer"]) != (10, 30)
+
+    cli_main(
+        [
+            "evaluate",
+            "--data-dir",
+            str(meta_path.parent),
+            "--model-dir",
+            str(meta_path.parent.parent / "model"),
+            "--no-plot",
+        ]
+    )
+    eval_out = capsys.readouterr().out
+    assert "Plot saved" not in eval_out
+    assert "Scoring Mode" in eval_out

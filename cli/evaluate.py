@@ -25,6 +25,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--decision-mode", type=str, default="sigma", choices=["sigma", "percentile"])
     parser.add_argument("--no-rule-escalation", action="store_true")
     parser.add_argument("--plot-path", type=str, default="artifacts/anomaly_scores.png")
+    parser.add_argument("--no-plot", action="store_true", help="Skip saving a static matplotlib plot")
     parser.add_argument("--no-show", action="store_true")
 
 
@@ -88,14 +89,15 @@ def run(args: argparse.Namespace) -> None:
                 f"| pct={row['percentile'] * 100:.1f}% | flagged={row['flagged']}"
             )
 
-    plot_path = save_anomaly_plot(
-        test_errors,
-        metrics,
-        plot_path=args.plot_path,
-        show=not args.no_show,
-        scoring_mode=eval_bundle["scoring_mode"],
-    )
-    print(f"\nPlot saved -> {plot_path}")
+    if not args.no_plot and args.plot_path:
+        plot_path = save_anomaly_plot(
+            test_errors,
+            metrics,
+            plot_path=args.plot_path,
+            show=not args.no_show,
+            scoring_mode=eval_bundle["scoring_mode"],
+        )
+        print(f"\nPlot saved -> {plot_path}")
 
 
 def main(argv: Sequence[str] | None = None) -> None:

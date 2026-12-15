@@ -56,8 +56,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     p_run.add_argument("--autotune-preprocess", action="store_true")
     p_run.add_argument("--force", action="store_true")
-    p_run.add_argument("--seq-len", type=int, default=10)
-    p_run.add_argument("--test-buffer", type=int, default=30)
+    p_run.add_argument("--seq-len", type=int, default=None)
+    p_run.add_argument("--test-buffer", type=int, default=None)
     p_run.add_argument("--epochs", type=int, default=30)
     p_run.add_argument("--hidden-dim", type=int, default=32)
     p_run.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
@@ -116,13 +116,18 @@ def run(args: argparse.Namespace) -> None:
         return
 
     if act == "run":
+        preprocess_kwargs: dict[str, int] = {}
+        if args.seq_len is not None:
+            preprocess_kwargs["seq_len"] = args.seq_len
+        if args.test_buffer is not None:
+            preprocess_kwargs["test_buffer"] = args.test_buffer
         res = mgr.run_pipeline(
             args.dataset_id,
             args.entity_id,
             stages=args.stages,
             autotune_preprocess=args.autotune_preprocess,
             force=args.force,
-            preprocess_kwargs={"seq_len": args.seq_len, "test_buffer": args.test_buffer},
+            preprocess_kwargs=preprocess_kwargs or None,
             train_kwargs={
                 "epochs": args.epochs,
                 "hidden_dim": args.hidden_dim,
