@@ -1241,10 +1241,27 @@ class SIEMSimulationEngine:
 
 
 def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
+    """Compute tier counts, high-severity totals, latency, and SCL plasticity/stability metrics."""
     tier_counts = Counter(a.tier for a in alerts)
     total = len(alerts)
     avg_ms = (sum(a.inference_ms for a in alerts) / total) if total else 0.0
-    escalated = sum(1 for a in alerts if a.escalated)
+    mon_alerts = [a for a in alerts if a.phase == "MONITORING"]
+    mon_allow_rate = (sum(1 for a in mon_alerts if a.tier == "ALLOW") / len(mon_alerts)) if mon_alerts else 0.0
+    recovery_runs: list[int] = []
+    in_spike = False
+    spike_len = 0
+    for a in mon_alerts:
+        if a.tier in ("ALERT", "BLOCK"):
+            in_spike = True
+            spike_len += 1
+        elif in_spike:
+            if a.tier == "ALLOW":
+                recovery_runs.append(spike_len)
+                in_spike = False
+                spike_len = 0
+            else:
+                spike_len += 1
+    mean_recovery = (sum(recovery_runs) / len(recovery_runs)) if recovery_runs else 0.0
     return {
         "total_processed": total,
         "tier_counts": dict(tier_counts),
@@ -1252,6 +1269,8 @@ def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
         "mfa_count": tier_counts.get("MFA", 0),
         "escalated_count": escalated,
         "avg_inference_ms": round(avg_ms, 3),
+        "monitoring_allow_rate": round(mon_allow_rate, 4),
+        "mean_recovery_events": round(mean_recovery, 2),
     }
 
 
