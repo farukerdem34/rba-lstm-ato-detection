@@ -7,7 +7,7 @@ import re
 from collections import Counter, deque
 from datetime import datetime, timedelta
 
-from core.preprocess import _AUTO_UA_REGEX, _LEGACY_OS_REGEX
+from core.constants import _AUTO_UA_REGEX, _LEGACY_OS_REGEX
 from core.siem.schema import LoginEvent
 
 _LEGACY_OS_RE = re.compile(_LEGACY_OS_REGEX)

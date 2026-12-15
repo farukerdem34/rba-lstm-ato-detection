@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence, TextIO
 
 import numpy as np
-import polars as pl
 import torch
 import torch.nn as nn
 from sklearn.preprocessing import StandardScaler
@@ -22,7 +21,6 @@ from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
 from core.explain import explain_window
 from core.model import LSTMAutoencoder
-from core.preprocess import build_features, get_feature_columns, load_sorted_user_parquet
 from core.train import _fit_mahalanobis_stats
 from core.siem.adapters import (
     AlertSink,
@@ -49,6 +47,10 @@ def preprocess_siem_stream(
         raise ValueError(f"seq_len must be >= 2, got {seq_len}")
     if warmup_events < 2:
         raise ValueError(f"warmup_events must be >= 2, got {warmup_events}")
+
+    import polars as pl  # lazy: research extra
+
+    from core.preprocess import build_features, get_feature_columns, load_sorted_user_parquet
 
     raw_df = load_sorted_user_parquet(parquet_path)
     total_rows = raw_df.height

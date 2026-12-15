@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
 
-from core.preprocess import load_sorted_user_parquet
 from core.siem.schema import LoginEvent, SIEMAlert, parse_timestamp
 
 
@@ -58,6 +57,8 @@ class ParquetReplaySource:
         replay_all: bool = False,
     ) -> None:
         self.parquet_path = parquet_path
+        from core.preprocess import load_sorted_user_parquet  # lazy: polars is a research extra
+
         df = load_sorted_user_parquet(parquet_path)
         uid = str(df["User ID"][0]) if "User ID" in df.columns and df.height > 0 else Path(parquet_path).stem
         self.user_id = uid

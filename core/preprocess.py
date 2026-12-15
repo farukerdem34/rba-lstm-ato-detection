@@ -11,37 +11,7 @@ import torch
 from sklearn.preprocessing import StandardScaler
 
 
-_LEGACY_OS_REGEX = r"(?i)(windows\s*(xp|vista|7|nt\s*5\.|nt\s*6\.[01])|android\s*[1-5]\.|ios\s*[1-9]\.)"
-_AUTO_UA_REGEX = (
-    r"(?i)(curl/|python-requests|python-urllib|wget|headless|phantomjs|"
-    r"selenium|playwright|puppeteer|scrapy|go-http-client|httpie|libwww-perl)"
-)
-
-BASE_NUM_COLS: tuple[str, ...] = (
-    "is_private_ip",
-    "Login Successful",
-    "hour_sin",
-    "hour_cos",
-    "weekday_sin",
-    "weekday_cos",
-    "is_weekend",
-    "causal_hour_zscore",
-    "log_time_delta",
-    "country_changed",
-    "asn_changed",
-    "device_changed",
-    "prev_login_failed",
-    "fast_country_switch",
-    "recent_fail_rate_5",
-    "is_legacy_or_auto_ua",
-    "log_login_count_1h",
-    "log_login_count_24h",
-    "log_failed_count_1h",
-    "log_failed_count_24h",
-    "log_distinct_ip_24h",
-    "log_distinct_country_24h",
-)
-CAT_COLS: tuple[str, ...] = ("Country", "ASN", "Device Type", "browser_family", "os_family")
+from core.constants import _AUTO_UA_REGEX, _LEGACY_OS_REGEX, BASE_NUM_COLS, CAT_COLS  # noqa: F401
 
 
 def get_feature_columns(df: pl.DataFrame) -> tuple[list[str], list[str]]:

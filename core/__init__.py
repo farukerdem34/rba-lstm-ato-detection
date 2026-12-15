@@ -1,29 +1,50 @@
-"""Core ML and data processing package for RBA-LSTM Account Takeover detection."""
+"""Core ML and data processing package for RBA-LSTM Account Takeover detection.
 
-from core.autotune import (
-    find_optimal_sigma,
-    suggest_preprocess_params,
-    tune_model_hyperparams,
-)
-from core.evaluate import (
-    compute_test_errors,
-    evaluate_predictions,
-    save_anomaly_plot,
-)
-from core.extract import (
-    extract_user_sessions,
-    list_candidate_users,
-    resolve_csv_path,
-)
-from core.model import LSTMAutoencoder, RBADataset
-from core.preprocess import (
-    build_features,
-    compute_split_indices,
-    create_windows,
-    run_preprocessing,
-)
-from core.synthetic import SCENARIO_CHOICES, generate_synthetic_user
-from core.train import available_devices, resolve_device, train_model
+Public names are resolved lazily (PEP 562) so lightweight subpackages such as
+``core.siem`` can be imported without the heavy research extras (polars, sdv, ...).
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "find_optimal_sigma": "core.autotune",
+    "suggest_preprocess_params": "core.autotune",
+    "tune_model_hyperparams": "core.autotune",
+    "compute_test_errors": "core.evaluate",
+    "evaluate_predictions": "core.evaluate",
+    "save_anomaly_plot": "core.evaluate",
+    "extract_user_sessions": "core.extract",
+    "list_candidate_users": "core.extract",
+    "resolve_csv_path": "core.extract",
+    "LSTMAutoencoder": "core.model",
+    "RBADataset": "core.model",
+    "build_features": "core.preprocess",
+    "compute_split_indices": "core.preprocess",
+    "create_windows": "core.preprocess",
+    "run_preprocessing": "core.preprocess",
+    "SCENARIO_CHOICES": "core.synthetic",
+    "generate_synthetic_user": "core.synthetic",
+    "available_devices": "core.train",
+    "resolve_device": "core.train",
+    "train_model": "core.train",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module 'core' has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
 
 __all__ = [
     "LSTMAutoencoder",
