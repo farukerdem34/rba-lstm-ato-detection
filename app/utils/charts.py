@@ -13,12 +13,12 @@ def render_anomaly_timeline(
     window_df: pd.DataFrame,
     threshold: float,
     sigma: float,
-    ato_idx: int | None = None,
+    anomaly_idx: int | None = None,
     scoring_mode: str = "mse",
     height: int = 380,
     key: str = "anomaly_timeline",
 ) -> None:
-    """Render test-set anomaly scores with threshold and ATO highlight."""
+    """Render test-set anomaly scores with threshold and top labeled anomaly highlight."""
     score_col = "score" if "score" in window_df.columns else "mse"
     is_maha = scoring_mode.lower() == "mahalanobis"
     series_name = t("charts.mahalanobis_distance") if is_maha else t("charts.reconstruction_mse")
@@ -44,17 +44,17 @@ def render_anomaly_timeline(
         },
     }
 
-    if ato_idx is not None and 0 <= ato_idx < len(chart_df):
-        ato_val = float(chart_df.loc[chart_df["window_idx"] == ato_idx, score_col].iloc[0])
+    if anomaly_idx is not None and 0 <= anomaly_idx < len(chart_df):
+        anom_val = float(chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col].iloc[0])
         series_item["markPoint"] = {
             "symbol": "pin",
             "symbolSize": 46,
             "itemStyle": {"color": "#DC2626"},
             "data": [
                 {
-                    "name": "ATO",
-                    "coord": [str(ato_idx), ato_val],
-                    "value": "ATO",
+                    "name": "Anomaly",
+                    "coord": [str(anomaly_idx), anom_val],
+                    "value": "ANOM",
                 }
             ],
         }
@@ -71,7 +71,7 @@ def render_anomaly_timeline(
     }
 
     takeaway = t("charts.timeline_alt", series_name=series_name, sigma=sigma, threshold=threshold) + (
-        t("charts.timeline_alt_ato", ato_idx=ato_idx) if ato_idx is not None else ""
+        t("charts.timeline_alt_ato", ato_idx=anomaly_idx) if anomaly_idx is not None else ""
     )
     st.echarts_chart(option, height=height, key=key, alt=takeaway)
 

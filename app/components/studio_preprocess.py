@@ -18,10 +18,12 @@ from app.utils.i18n import t
 from app.utils.ui import card_header
 from core.autotune import suggest_preprocess_params
 from core.preprocess import run_preprocessing
+from core.schema import DatasetProfile
 
 
 def render_preprocess_card(
     selected_parquet: str,
+    profile: DatasetProfile,
     processed_dir: str,
     model_dir: str,
 ) -> None:
@@ -74,6 +76,7 @@ def render_preprocess_card(
             try:
                 suggested, _ = suggest_preprocess_params(
                     selected_parquet,
+                    profile,
                     seq_len_min=int(b_seq[0]),
                     seq_len_max=int(b_seq[1]),
                     buffer_min=int(b_buf[0]),
@@ -175,6 +178,7 @@ def render_preprocess_card(
                     with st.spinner(t("studio.prep_spinner")):
                         meta = run_preprocessing(
                             input_parquet=selected_parquet,
+                            profile=profile,
                             output_dir=processed_dir,
                             seq_len=int(seq_len),
                             train_ratio=float(train_ratio),
@@ -218,6 +222,7 @@ def render_preprocess_card(
                 pd.DataFrame(
                     [
                         (t("studio.row_source_parquet"), src_name),
+                        ("Profile / Strategy", f"{meta.get('profile_id', '—')} ({meta.get('splits', {}).get('strategy', '—')})"),
                         (t("studio.row_seq_len"), str(meta.get("seq_len", "—"))),
                         (
                             t("studio.row_num_cat_features"),
