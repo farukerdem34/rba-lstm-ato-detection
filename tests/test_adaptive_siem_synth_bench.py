@@ -296,3 +296,48 @@ def test_siem_auto_soc_recovers_from_sudden_legitimate_drift() -> None:
         assert soc["post_drift_far_pct"] < adaptive["post_drift_far_pct"] * 0.5
         assert soc["post_drift_anomaly_detected"] is True
 
+
+def test_siem_auto_soc_ignores_benign_attack_ip_flag(tmp_path: Path) -> None:
+    """Auto SOC must rely strictly on ground-truth anomaly labels / injections, never benign Is Attack IP flags."""
+    profile = rba_dataset_profile()
+    base = datetime(2025, 1, 15, 9, 0, 0)
+    rows = []
+    for i in range(60):
+        rows.append(
+            {
+                "Login Timestamp": base + timedelta(seconds=60 * i),
+                "User ID": "u_vpn",
+                "IP Address": "198.51.100.7",
+                "Country": "US",
+                "Region": "CA",
+                "City": "San Jose",
+                "ASN": "15169",
+                "User Agent String": "Mozilla/5.0 Chrome/120.0",
+                "Browser Name and Version": "Chrome 120.0",
+                "OS Name and Version": "Windows 11",
+                "Device Type": "desktop",
+                "Login Successful": True,
+                "Is Attack IP": (i >= 25),  # Benign VPN/shared IP flagged as Attack IP, but ATO == 0
+                "Is Account Takeover": 0,
+            }
+        )
+    df = pl.DataFrame(rows)
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(profile=profile)
+    mgr.import_entity_dataframe(profile.profile_id, "u_vpn", df)
+
+    eng, sink, _ = mgr.create_stream_session(
+        profile.profile_id,
+        "u_vpn",
+        seq_len=6,
+        warmup_events=20,
+        hidden_dim=16,
+        num_layers=1,
+        sigma=3.0,
+        auto_soc_analyst=True,
+    )
+    eng.run_all()
+    fn_tags = [a for a in sink.alerts if a.analyst_tag == "false_negative"]
+    assert len(fn_tags) == 0
+
+

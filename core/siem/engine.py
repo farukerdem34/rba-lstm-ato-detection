@@ -1099,11 +1099,10 @@ class SIEMSimulationEngine:
     @staticmethod
     def _simulate_soc_verdict(alert: SIEMAlert) -> str:
         ev = alert.event
-        is_atk_ip = ev.metadata.get("is_attack_ip")
-        has_label = ev.ground_truth_anomaly is not None or is_atk_ip is not None or ev.source == "injected"
+        has_label = ev.ground_truth_anomaly is not None or ev.source == "injected"
         if not has_label:
             return "default"
-        is_anom = bool(ev.ground_truth_anomaly) or bool(is_atk_ip) or ev.source == "injected"
+        is_anom = bool(ev.ground_truth_anomaly) or ev.source == "injected"
         if is_anom and alert.tier == "ALLOW":
             return "false_negative"
         if (not is_anom) and alert.tier in ("ALERT", "BLOCK"):
