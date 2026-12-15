@@ -479,10 +479,24 @@ class StreamingDetector:
         *,
         focus_latest: bool = False,
     ) -> list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]]:
+        """Sample a recency- and diversity-balanced mini-batch from replay windows (SCL, arXiv:2603.01677)."""
         buf = list(self._replay_windows)
         n = len(buf)
         if n <= self.batch_size:
             return buf
+        if focus_latest and n >= self.batch_size * 2:
+            recent_k = max(2, self.batch_size // 4)
+            recent_start = max(0, n - max(recent_k * 2, self.batch_size))
+            recent_pool = np.arange(recent_start, n - 1)
+            if len(recent_pool) >= recent_k - 1 and recent_k > 1:
+                recent_idxs = list(self._rng.choice(recent_pool, size=recent_k - 1, replace=False)) + [n - 1]
+            else:
+                recent_idxs = [n - 1]
+            recent_set = set(int(i) for i in recent_idxs)
+            older_pool = np.array([i for i in range(n) if i not in recent_set])
+            diverse_k = self.batch_size - len(recent_idxs)
+            older_idxs = self._rng.choice(older_pool, size=diverse_k, replace=False)
+            return [buf[int(i)] for i in older_idxs] + [buf[int(i)] for i in recent_idxs]
         if focus_latest:
             idxs = self._rng.choice(n - 1, size=self.batch_size - 1, replace=False)
             return [buf[int(i)] for i in idxs] + [buf[-1]]
