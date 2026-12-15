@@ -651,6 +651,7 @@ def _live_siem_stream_fragment() -> None:
             alt="Live auto-streaming scored SIEM alerts with dynamic entity context and reasons",
         )
 
+        fb_result: dict | None = None
         fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
         with fb_c1:
             fb_idx = st.selectbox(
@@ -676,8 +677,43 @@ def _live_siem_stream_fragment() -> None:
                 width="stretch",
                 key="siem_fb_apply",
             ):
-                res = eng.tag_event(int(fb_idx), str(fb_tag))
-                st.success(f"Event #{res['event_index']} -> {res['action']}")
+                fb_result = eng.tag_event(int(fb_idx), str(fb_tag))
+
+        if fb_result is not None:
+            tag_applied = fb_result["tag"]
+            if tag_applied == "false_positive":
+                st.success(
+                    t(
+                        "siem.feedback_fp_ok",
+                        idx=fb_result["event_index"],
+                        before=fb_result["score_before"],
+                        after=fb_result["score_after"],
+                        thr_before=fb_result["threshold_before"],
+                        thr_after=fb_result["threshold_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
+            elif tag_applied == "false_negative":
+                st.success(
+                    t(
+                        "siem.feedback_fn_ok",
+                        idx=fb_result["event_index"],
+                        before=fb_result["score_before"],
+                        after=fb_result["score_after"],
+                        thr_before=fb_result["threshold_before"],
+                        thr_after=fb_result["threshold_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
+            else:
+                st.success(
+                    t(
+                        "siem.feedback_default_ok",
+                        idx=fb_result["event_index"],
+                        after=fb_result["score_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
 
         ex_c1, ex_c2 = st.columns(2)
         with ex_c1:
