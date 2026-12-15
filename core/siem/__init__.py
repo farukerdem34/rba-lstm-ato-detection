@@ -18,11 +18,13 @@ from core.siem.engine import (
     summarize_siem_alerts,
 )
 from core.siem.features import StreamFeatureState
+from core.siem.manager import DetectorManager
 from core.siem.schema import ANALYST_TAGS, LoginEvent, SIEMAlert, alerts_to_jsonl, parse_timestamp
 
 __all__ = [
     "ANALYST_TAGS",
     "AlertSink",
+    "DetectorManager",
     "EventSource",
     "InMemorySink",
     "JsonlFileSink",
