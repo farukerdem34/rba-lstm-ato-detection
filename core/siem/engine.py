@@ -872,7 +872,11 @@ class StreamingDetector:
         train_loss: float | None = None
         should_train = math.isfinite(score) and (
             (phase == "WARMUP" and decision["tier"] not in ("ALERT", "BLOCK"))
-            or (phase == "MONITORING" and decision["tier"] == "ALLOW")
+            or (
+                phase == "MONITORING"
+                and decision["ml_tier"] == "ALLOW"
+                and decision["tier"] not in ("ALERT", "BLOCK")
+            )
         )
         if should_train:
             self._last_baseline_fields = dict(event.fields)
@@ -1078,11 +1082,13 @@ def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
     tier_counts = Counter(a.tier for a in alerts)
     total = len(alerts)
     avg_ms = (sum(a.inference_ms for a in alerts) / total) if total else 0.0
+    escalated = sum(1 for a in alerts if a.escalated)
     return {
         "total_processed": total,
         "tier_counts": dict(tier_counts),
         "high_alerts": tier_counts.get("ALERT", 0) + tier_counts.get("BLOCK", 0),
         "mfa_count": tier_counts.get("MFA", 0),
+        "escalated_count": escalated,
         "avg_inference_ms": round(avg_ms, 3),
     }
 

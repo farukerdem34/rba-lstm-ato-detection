@@ -170,3 +170,50 @@ def test_dataset_agnostic_benchmarks_on_transactions() -> None:
     md = format_markdown_report({"profile_id": profile.profile_id, "latency": lat, "scenarios": scen, "drift": drift})
     assert "Latency & Throughput" in md
     assert "Behavioral Drift Study" in md
+
+
+def test_siem_mfa_rule_escalation_does_not_starve_online_training(tmp_path: Path) -> None:
+    """Post-inference MFA rule escalation (e.g. high_fail_rate) must not freeze ML online learning."""
+    profile = rba_dataset_profile()
+    base = datetime(2025, 1, 15, 9, 0, 0)
+    rows = []
+    for i in range(60):
+        rows.append(
+            {
+                "Login Timestamp": base + timedelta(seconds=50 * i),
+                "User ID": "u_noisy",
+                "IP Address": "10.0.0.1",
+                "Country": "US",
+                "Region": "TX",
+                "City": "Austin",
+                "ASN": "15169",
+                "User Agent String": "Mozilla/5.0 Chrome/120.0",
+                "Browser Name and Version": "Chrome 120.0",
+                "OS Name and Version": "Windows 11",
+                "Device Type": "desktop",
+                "Login Successful": (i % 4 != 0),  # 25% failures -> triggers high_fail_rate (MFA)
+                "Is Attack IP": False,
+                "Is Account Takeover": 0,
+            }
+        )
+    df = pl.DataFrame(rows)
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(profile=profile)
+    mgr.import_entity_dataframe(profile.profile_id, "u_noisy", df)
+
+    eng, sink, _ = mgr.create_stream_session(
+        profile.profile_id,
+        "u_noisy",
+        seq_len=6,
+        warmup_events=20,
+        hidden_dim=16,
+        num_layers=1,
+        sigma=4.0,
+        enable_rule_escalation=True,
+    )
+    eng.run_all()
+    mon_alerts = [a for a in sink.alerts if a.phase == "MONITORING"]
+    mfa_escalated = [a for a in mon_alerts if a.ml_tier == "ALLOW" and a.tier == "MFA" and a.escalated]
+    assert len(mfa_escalated) > 0
+    assert all(a.model_updated for a in mfa_escalated)
+    assert eng.detector.train_steps > 35

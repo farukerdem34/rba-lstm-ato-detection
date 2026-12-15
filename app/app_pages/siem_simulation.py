@@ -105,10 +105,16 @@ with st.container(border=True):
             key="siem_tick_interval",
         )
 
-    opt_c1, opt_c2 = st.columns(2)
+    opt_c1, opt_c2, opt_c3 = st.columns(3)
     with opt_c1:
         adaptive_threshold = st.toggle("Adaptive threshold", value=True, key="siem_adaptive")
     with opt_c2:
+        enable_rule_escalation = st.toggle(
+            t("studio.rule_escalation_label"),
+            value=True,
+            key="siem_rule_escalation",
+        )
+    with opt_c3:
         auto_soc = st.toggle("Auto SOC feedback", value=False, key="siem_auto_soc")
 
     btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
@@ -134,6 +140,7 @@ with st.container(border=True):
                     rnn_type=str(rnn_type),
                     sigma=float(sigma),
                     scoring_mode=str(scoring_mode),
+                    enable_rule_escalation=bool(enable_rule_escalation),
                     adaptive_threshold=bool(adaptive_threshold),
                     auto_soc_analyst=bool(auto_soc),
                     force_preprocess=True,
@@ -173,6 +180,7 @@ with st.container(border=True):
     engine.detector.configure(
         sigma=float(sigma),
         scoring_mode=str(scoring_mode),
+        enable_rule_escalation=bool(enable_rule_escalation),
         adaptive_threshold=bool(adaptive_threshold),
     )
     engine.auto_soc_analyst = bool(auto_soc)
@@ -316,6 +324,15 @@ def _live_siem_stream_fragment() -> None:
     k2.metric(t("siem.metric_high_alerts"), str(stats["high_alerts"]), border=True, height="stretch")
     k3.metric(t("siem.metric_train_steps"), str(eng.detector.train_steps), border=True, height="stretch")
     k4.metric(t("siem.metric_latency"), f"{stats['avg_inference_ms']:.2f} ms", border=True, height="stretch")
+
+    tc = stats["tier_counts"]
+    st.markdown(
+        f":green-badge[ALLOW: {tc.get('ALLOW', 0)}] "
+        f":blue-badge[MFA: {tc.get('MFA', 0)}] "
+        f":orange-badge[ALERT: {tc.get('ALERT', 0)}] "
+        f":red-badge[BLOCK: {tc.get('BLOCK', 0)}] "
+        f":gray-badge[{t('studio.rba_rule_escalated_badge', count=stats['escalated_count'])}]"
+    )
 
     if not alerts:
         st.info(t("siem.empty_stream_info"), icon=":material/info:")
