@@ -26,7 +26,11 @@ def _estimate_acf_lag(df: pl.DataFrame, min_lag: int, max_lag: int) -> int | Non
     if upper < min_lag or n < 12:
         return None
 
-    cols = [c for c in ("log_time_delta", "hour_sin", "hour_cos", "log_login_count_24h") if c in df.columns]
+    cols = [
+        c
+        for c in ("log_time_delta", "hour_sin", "hour_cos", "log_event_count_24h")
+        if c in df.columns
+    ]
     series_list: list[np.ndarray] = []
     for col in cols:
         arr = df[col].fill_null(0.0).to_numpy().astype(np.float64)
@@ -72,6 +76,7 @@ def _p90_failure_streak(login_success: np.ndarray) -> float:
 
 def suggest_preprocess_params(
     input_parquet: str,
+    profile,
     *,
     seq_len_min: int = 5,
     seq_len_max: int = 20,
@@ -87,28 +92,43 @@ def suggest_preprocess_params(
 ) -> tuple[dict, str]:
     """Recommend leakage-free preprocessing parameters using train-prefix cadence, ACF, and split budgets."""
     if seq_len_min > seq_len_max:
-        raise ValueError("seq_len alt sınırı üst sınırdan büyük olamaz.")
+        raise ValueError("seq_len_min cannot exceed seq_len_max.")
     if buffer_min > buffer_max:
-        raise ValueError("test_buffer alt sınırı üst sınırdan büyük olamaz.")
+        raise ValueError("buffer_min cannot exceed buffer_max.")
     if train_ratio_min > train_ratio_max:
-        raise ValueError("train_ratio alt sınırı üst sınırdan büyük olamaz.")
+        raise ValueError("train_ratio_min cannot exceed train_ratio_max.")
     if fail_window_min > fail_window_max:
-        raise ValueError("fail_window alt sınırı üst sınırdan büyük olamaz.")
+        raise ValueError("fail_window_min cannot exceed fail_window_max.")
     if fast_switch_min > fast_switch_max:
-        raise ValueError("fast_switch_sec alt sınırı üst sınırdan büyük olamaz.")
+        raise ValueError("fast_switch_min cannot exceed fast_switch_max.")
 
     raw_df = pl.read_parquet(input_parquet)
-    feat_df = build_features(raw_df, fail_window=5, fast_switch_sec=7200)
-    ato_rows = feat_df.with_row_index().filter(pl.col("Is Account Takeover") == 1)["index"].to_list()
-    ato_idx = int(ato_rows[0]) if ato_rows else None
-    anchor_idx = ato_idx if ato_idx is not None else len(feat_df)
+    feat_df, _, _ = build_features(raw_df, profile, fail_window=5, fast_switch_sec=7200)
+    base_splits = compute_split_indices(
+        feat_df,
+        profile,
+        seq_len=seq_len_min,
+        train_ratio=train_ratio_max,
+        test_buffer=max(buffer_min, seq_len_min),
+    )
+    first_anom = base_splits.get("first_anomaly_idx")
+    strategy = base_splits.get("strategy", "chronological_tail")
+    anchor_idx = (
+        int(first_anom)
+        if (strategy == "pre_anomaly_anchor" and first_anom is not None)
+        else feat_df.height
+    )
 
     # Strictly causal train-only probe prefix for cadence/ACF estimation (never touches Val or Test)
     probe_len = max(1, int(anchor_idx * train_ratio_min))
     probe_df = feat_df.slice(0, probe_len)
-    probe_deltas = probe_df["time_since_last_login_sec"].drop_nulls().to_numpy()
+    probe_deltas = (
+        probe_df["_time_delta_sec"].drop_nulls().to_numpy()
+        if "_time_delta_sec" in probe_df.columns
+        else np.array([], dtype=np.float64)
+    )
 
-    # 1. Choose seq_len from temporal autocorrelation + session burst cadence, capped by data budget
+    # 1. Choose seq_len from temporal autocorrelation + burst cadence, capped by data budget
     acf_lag = _estimate_acf_lag(probe_df, seq_len_min, seq_len_max)
     burst_len = _estimate_burst_length(probe_deltas)
     signals = [v for v in (acf_lag, burst_len) if v is not None]
@@ -116,7 +136,7 @@ def suggest_preprocess_params(
     budget_seq_cap = max(seq_len_min, (anchor_idx - min_val_windows) // 6)
     seq_len = int(np.clip(min(behavioral_seq, budget_seq_cap), seq_len_min, seq_len_max))
 
-    # 2. Choose test_buffer for reliable FAR resolution (~15-40 normal test windows) without starving Train/Val
+    # 2. Choose test_buffer for reliable FAR resolution (~15-40 normal test windows)
     target_normal_test_win = int(np.clip(round(anchor_idx * 0.15), 15, 40))
     target_buf = seq_len + target_normal_test_win - 1
     max_safe_buffer = max(seq_len, anchor_idx - max(seq_len * 3, min_val_windows + seq_len * 2))
@@ -130,37 +150,53 @@ def suggest_preprocess_params(
     target_val_windows = max(min_val_windows, min(60, int(round(0.22 * avail_windows))))
     needed_val_rows = target_val_windows + seq_len - 1
     raw_ratio = float(np.clip(1.0 - (needed_val_rows / max(1, val_end_idx)), train_ratio_min, train_ratio_max))
-    train_ratio = round(raw_ratio * 20) / 20.0  # snap to 0.05 slider increments
+    train_ratio = round(raw_ratio * 20) / 20.0
     train_ratio = float(np.clip(train_ratio, train_ratio_min, train_ratio_max))
 
-    # Inspect only the exact Train split for fail_window and fast_switch_sec (leakage-free)
-    splits = compute_split_indices(feat_df, seq_len=seq_len, train_ratio=train_ratio, test_buffer=test_buffer)
-    train_prefix = feat_df.slice(0, max(1, splits["train_end_idx"]))
-
-    # 4. Choose fail_window: wider to smooth noisy/streaky users, sharper for clean users
-    login_ok = train_prefix["Login Successful"].fill_null(1).to_numpy()
-    fail_rate = float(1.0 - np.mean(login_ok)) if len(login_ok) > 0 else 0.0
-    if fail_rate <= 1e-6:
-        target_fail_win = 4
-    else:
-        p90_streak = _p90_failure_streak(login_ok)
-        noise_win = int(round(3.0 + 35.0 * fail_rate))
-        target_fail_win = max(int(math.ceil(p90_streak)) + 2, noise_win)
-    fail_window = int(np.clip(target_fail_win, fail_window_min, fail_window_max))
-
-    # 5. Choose fast_switch_sec: stay below legitimate cross-country transitions when observed in Train
-    deltas = train_prefix["time_since_last_login_sec"].drop_nulls().to_numpy()
-    switch_deltas = (
-        train_prefix.filter(
-            (pl.col("country_changed") == 1) & (pl.col("time_since_last_login_sec") > 0)
-        )["time_since_last_login_sec"]
-        .drop_nulls()
-        .to_numpy()
+    # Inspect only the exact Train split for outcome/geo parameters (leakage-free)
+    splits = compute_split_indices(
+        feat_df,
+        profile,
+        seq_len=seq_len,
+        train_ratio=train_ratio,
+        test_buffer=test_buffer,
     )
+    train_prefix = feat_df.slice(0, max(1, int(splits["train_end_idx"])))
+
+    # 4. Choose fail_window when outcome role is active
+    if "outcome" in train_prefix.columns:
+        outcome_ok = train_prefix["outcome"].fill_null(1).to_numpy()
+        fail_rate = float(1.0 - np.mean(outcome_ok)) if len(outcome_ok) > 0 else 0.0
+        if fail_rate <= 1e-6:
+            target_fail_win = 4
+        else:
+            p90_streak = _p90_failure_streak(outcome_ok)
+            noise_win = int(round(3.0 + 35.0 * fail_rate))
+            target_fail_win = max(int(math.ceil(p90_streak)) + 2, noise_win)
+        fail_window = int(np.clip(target_fail_win, fail_window_min, fail_window_max))
+    else:
+        fail_window = int(np.clip(5, fail_window_min, fail_window_max))
+
+    # 5. Choose fast_switch_sec when geo/country role is active
+    deltas = (
+        train_prefix["_time_delta_sec"].drop_nulls().to_numpy()
+        if "_time_delta_sec" in train_prefix.columns
+        else np.array([], dtype=np.float64)
+    )
+    if "country_changed" in train_prefix.columns and "_time_delta_sec" in train_prefix.columns:
+        switch_deltas = (
+            train_prefix.filter(
+                (pl.col("country_changed") == 1) & (pl.col("_time_delta_sec") > 0)
+            )["_time_delta_sec"]
+            .drop_nulls()
+            .to_numpy()
+        )
+    else:
+        switch_deltas = np.array([], dtype=np.float64)
+
     if len(switch_deltas) > 0:
         raw_fast = 0.5 * float(np.quantile(switch_deltas, 0.10))
     elif len(deltas) > 5:
-        # Single-country user: keep a realistic 2h-4h impossible-travel horizon instead of collapsing on bursty deltas
         raw_fast = float(np.clip(np.median(deltas), 7200.0, 14400.0))
     else:
         raw_fast = 7200.0
@@ -175,15 +211,15 @@ def suggest_preprocess_params(
         "fast_switch_sec": fast_switch_sec,
     }
     basis_note = (
-        f"ATO öncesi **{ato_idx}** normal oturuma göre"
-        if ato_idx is not None
-        else f"ATO içermeyen **{anchor_idx}** kronolojik oturuma göre"
+        f"Based on {anchor_idx} normal prefix events ({strategy})"
+        if first_anom is not None
+        else f"Based on {anchor_idx} unlabeled chronological events ({strategy})"
     )
-    adapted_note = " (kısa geçmiş nedeniyle uyarlamalı bölünme/dolgu uygulanacak)" if splits.get("adapted") else ""
+    adapted_note = " (adaptive short-history split/padding enabled)" if splits.get("adapted") else ""
     summary = (
-        f"{basis_note} (otokorelasyon/oturum ritmi ve seyahat profili analiz edilerek) önerildi: "
-        f"`seq_len={seq_len}`, `test_buffer={test_buffer}`, `train_ratio={train_ratio:.2f}`, "
-        f"`fail_window={fail_window}`, `fast_switch_sec={fast_switch_sec} sn`{adapted_note}."
+        f"{basis_note}: seq_len={seq_len}, test_buffer={test_buffer}, "
+        f"train_ratio={train_ratio:.2f}, fail_window={fail_window}, "
+        f"fast_switch_sec={fast_switch_sec}s{adapted_note}."
     )
     return params, summary
 

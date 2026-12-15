@@ -61,9 +61,12 @@ class LSTMAutoencoder(nn.Module):
         self.reconstruct_num = nn.Linear(hidden_dim, num_dim)
 
     def forward(self, x_num: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
-        emb_out = [emb(x_cat[:, :, i]) for i, emb in enumerate(self.embeddings)]
-        x_emb = torch.cat(emb_out, dim=-1)
-        x = torch.cat([x_num, x_emb], dim=-1)
+        if len(self.embeddings) > 0:
+            emb_out = [emb(x_cat[:, :, i]) for i, emb in enumerate(self.embeddings)]
+            x_emb = torch.cat(emb_out, dim=-1)
+            x = torch.cat([x_num, x_emb], dim=-1)
+        else:
+            x = x_num
 
         if self.rnn_type == "lstm":
             _, (hn, _) = self.encoder(x)

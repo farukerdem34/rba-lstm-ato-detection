@@ -24,6 +24,7 @@ class VersionCompatibilityError(ValueError):
 def compute_meta_hash(meta: dict[str, Any]) -> str:
     """Return a stable short SHA-256 hash of schema-defining dataset metadata."""
     payload = {
+        "profile_hash": meta.get("profile_hash"),
         "num_cols": list(meta.get("num_cols", [])),
         "cat_dims": [int(d) for d in meta.get("cat_dims", [])],
         "seq_len": meta.get("seq_len"),

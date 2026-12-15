@@ -238,6 +238,8 @@ def train_model(
     train_config = {
         "version_id": version_id,
         "data_meta_hash": data_meta_hash,
+        "profile_id": meta.get("profile_id"),
+        "profile_hash": meta.get("profile_hash"),
         "hidden_dim": hidden_dim,
         "num_layers": num_layers,
         "dropout": dropout,

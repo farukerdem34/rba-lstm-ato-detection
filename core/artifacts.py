@@ -1,68 +1,117 @@
-"""Workspace discovery, per-user artifact path layout, and stale checkpoint cleanup."""
+"""Workspace directory layout, dataset/entity artifact discovery, and stale checkpoint cleanup."""
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_DATA_DIR = "data"
-DEFAULT_PROCESSED_DIR = "artifacts/processed"
-DEFAULT_MODEL_DIR = "artifacts/model"
-DEFAULT_LOCAL_CSV = "rba-data/rba-dataset.csv"
+from core.extract import sanitize_entity_slug
+
+DEFAULT_ARTIFACTS_ROOT = "artifacts"
+DATASETS_DIRNAME = "datasets"
+ENTITIES_DIRNAME = "entities"
+PROFILE_FILENAME = "profile.json"
+EVENTS_FILENAME = "events.parquet"
 
 
-def detect_local_csv() -> str | None:
-    """Return the local RBA CSV path if present."""
-    return DEFAULT_LOCAL_CSV if os.path.isfile(DEFAULT_LOCAL_CSV) else None
+@dataclass(frozen=True)
+class EntityWorkspace:
+    """Isolated artifact directories for a single (dataset_id, entity_id) pair."""
+
+    root_dir: str
+    dataset_id: str
+    entity_id: str
+    entity_slug: str
+    dataset_dir: str
+    profile_path: str
+    entity_dir: str
+    events_path: str
+    processed_dir: str
+    model_dir: str
+    siem_dir: str
+    eval_dir: str
 
 
-def discover_parquet_files(data_dir: str = DEFAULT_DATA_DIR) -> list[str]:
-    """List extracted single-user Parquet files sorted by name."""
-    base = Path(data_dir)
+def dataset_dir(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> str:
+    return os.path.join(root_dir, DATASETS_DIRNAME, dataset_id)
+
+
+def dataset_profile_path(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> str:
+    return os.path.join(dataset_dir(dataset_id, root_dir), PROFILE_FILENAME)
+
+
+def entity_workspace(
+    dataset_id: str,
+    entity_id: str,
+    *,
+    root_dir: str = DEFAULT_ARTIFACTS_ROOT,
+) -> EntityWorkspace:
+    d_dir = dataset_dir(dataset_id, root_dir)
+    slug = sanitize_entity_slug(entity_id)
+    e_dir = os.path.join(d_dir, ENTITIES_DIRNAME, slug)
+    return EntityWorkspace(
+        root_dir=root_dir,
+        dataset_id=dataset_id,
+        entity_id=str(entity_id),
+        entity_slug=slug,
+        dataset_dir=d_dir,
+        profile_path=os.path.join(d_dir, PROFILE_FILENAME),
+        entity_dir=e_dir,
+        events_path=os.path.join(e_dir, EVENTS_FILENAME),
+        processed_dir=os.path.join(e_dir, "processed"),
+        model_dir=os.path.join(e_dir, "model"),
+        siem_dir=os.path.join(e_dir, "siem"),
+        eval_dir=os.path.join(e_dir, "eval"),
+    )
+
+
+def discover_dataset_ids(root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> list[str]:
+    """List registered dataset IDs that have a profile.json under root_dir/datasets/."""
+    base = Path(root_dir) / DATASETS_DIRNAME
     if not base.is_dir():
         return []
-    return sorted(str(p) for p in base.glob("*.parquet"))
+    return sorted(
+        p.name for p in base.iterdir() if p.is_dir() and (p / PROFILE_FILENAME).is_file()
+    )
 
 
-def artifact_dirs_for_parquet(parquet_path: str | None) -> tuple[str | None, str | None]:
-    """Return isolated (processed_dir, model_dir) paths scoped to a specific Parquet file."""
-    if not parquet_path:
-        return None, None
-    stem = Path(parquet_path).stem
-    base = os.path.join("artifacts", stem)
-    return os.path.join(base, "processed"), os.path.join(base, "model")
+def discover_entity_slugs(
+    dataset_id: str,
+    root_dir: str = DEFAULT_ARTIFACTS_ROOT,
+) -> list[str]:
+    """List extracted entity slugs for a given dataset_id."""
+    base = Path(dataset_dir(dataset_id, root_dir)) / ENTITIES_DIRNAME
+    if not base.is_dir():
+        return []
+    return sorted(
+        p.name for p in base.iterdir() if p.is_dir() and (p / EVENTS_FILENAME).is_file()
+    )
 
 
-def siem_dir_for_parquet(parquet_path: str | None) -> str | None:
-    """Return isolated SIEM-only directory for a Parquet file, separate from Model & Analysis."""
-    if not parquet_path:
-        return None
-    return os.path.join("artifacts", "siem", Path(parquet_path).stem)
+def has_processed_artifacts(processed_dir: str | None) -> bool:
+    if not processed_dir:
+        return False
+    return all(
+        os.path.isfile(os.path.join(processed_dir, name))
+        for name in ("meta.json", "train.pt", "val.pt", "test.pt")
+    )
+
+
+def has_model_artifacts(model_dir: str | None) -> bool:
+    if not model_dir:
+        return False
+    return all(
+        os.path.isfile(os.path.join(model_dir, name))
+        for name in ("best_model.pt", "model_config.json", "val_errors.npy")
+    )
 
 
 def has_siem_artifacts(siem_dir: str | None) -> bool:
-    """Check whether SIEM-only preprocessing metadata exists."""
     return bool(siem_dir and os.path.isfile(os.path.join(siem_dir, "siem_meta.json")))
 
 
-def has_processed_artifacts(processed_dir: str | None = DEFAULT_PROCESSED_DIR) -> bool:
-    """Check whether required preprocessed tensor and metadata files exist."""
-    if not processed_dir:
-        return False
-    required = ("meta.json", "train.pt", "val.pt", "test.pt")
-    return all(os.path.isfile(os.path.join(processed_dir, name)) for name in required)
-
-
-def has_model_artifacts(model_dir: str | None = DEFAULT_MODEL_DIR) -> bool:
-    """Check whether trained model weights, config, and validation errors exist."""
-    if not model_dir:
-        return False
-    required = ("best_model.pt", "model_config.json", "val_errors.npy")
-    return all(os.path.isfile(os.path.join(model_dir, name)) for name in required)
-
-
 def clear_model_artifacts(model_dir: str | None) -> bool:
-    """Remove stale model artifacts from model_dir when preprocessing is re-run."""
     if not model_dir or not os.path.isdir(model_dir):
         return False
     removed = False
