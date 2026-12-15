@@ -357,3 +357,29 @@ def test_synthetic_timestamps_monotonic_and_anomaly_at_tail(tmp_path: Path) -> N
     assert int(df[profile.label_col][-1]) == 1
 
 
+def test_siem_streaming_mahalanobis_scoring_mode(tmp_path: Path) -> None:
+    profile = transaction_fraud_profile()
+    df, _, _ = generate_synthetic_entity(
+        profile, num_events=70, scenario="numeric_spike", entity_id="acct_maha", seed=42, output_dir=str(tmp_path)
+    )
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(profile=profile)
+    mgr.import_entity_dataframe(profile.profile_id, "acct_maha", df)
+
+    eng, sink, _ = mgr.create_stream_session(
+        profile.profile_id,
+        "acct_maha",
+        seq_len=5,
+        warmup_events=25,
+        hidden_dim=12,
+        num_layers=1,
+        scoring_mode="mahalanobis",
+    )
+    eng.run_all()
+    mon = [a for a in sink.alerts if a.phase == "MONITORING"]
+    assert len(mon) > 0
+    assert eng.detector.has_mahalanobis_stats is True
+    assert any(a.scoring_mode == "mahalanobis" for a in mon)
+    assert all(np.isfinite(a.score) for a in mon)
+
+

@@ -175,9 +175,17 @@ def render_evaluation_section(
                     icon=":material/tune:",
                     help=TERMS["threshold_bounds_popover"],
                 ):
+                    has_test_labels = any(int(v) >= 0 for v in eval_bundle["y_test"])
+                    sigma_methods = (
+                        ["validation_quantile", "test_far_constrained"]
+                        if has_test_labels
+                        else ["validation_quantile"]
+                    )
+                    if st.session_state.get("bound_sigma_method") not in sigma_methods:
+                        st.session_state["bound_sigma_method"] = "validation_quantile"
                     s_method = st.segmented_control(
                         t("studio.sigma_method_label"),
-                        options=["validation_quantile", "test_far_constrained"],
+                        options=sigma_methods,
                         default="validation_quantile",
                         format_func=lambda k: (
                             t("studio.sigma_method_val")

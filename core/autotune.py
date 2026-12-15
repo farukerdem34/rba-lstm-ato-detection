@@ -527,6 +527,10 @@ def find_optimal_sigma(
 
         test_arr = np.asarray(test_errors, dtype=np.float64)
         y_arr = np.asarray(y_test, dtype=np.int8)
+        if not np.any(y_arr >= 0):
+            raise ValueError(
+                "test_far_constrained requires labeled test data; use 'validation_quantile' for unlabeled datasets."
+            )
         normal_scores = np.sort(test_arr[y_arr == 0])
         n_normal = len(normal_scores)
         false_alarms = n_normal - np.searchsorted(normal_scores, thresholds, side="right")

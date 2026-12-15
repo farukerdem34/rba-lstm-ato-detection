@@ -240,3 +240,62 @@ def test_create_windows_rejects_all_anomalous_when_filtering() -> None:
     y = np.array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], dtype=np.int64)
     with pytest.raises(ValueError, match="No anomaly-free windows"):
         create_windows(x_num, x_cat, y, seq_len=4, exclude_any_positive=True)
+
+
+def test_mahalanobis_scoring_and_autotune_sigma_and_hyperparams(tmp_path: Path) -> None:
+    import pytest
+
+    from core.autotune import find_optimal_sigma, tune_model_hyperparams
+    from core.evaluate import compute_test_errors, evaluate_predictions
+
+    csv_path = _make_transactions_csv(tmp_path / "tx_maha.csv")
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(str(csv_path), dataset_id="tx_maha")
+    res = mgr.run_pipeline(
+        "tx_maha",
+        "acct_alpha",
+        preprocess_kwargs={"seq_len": 5, "test_buffer": 18},
+        train_kwargs={"epochs": 2, "hidden_dim": 12, "num_layers": 1, "device_arg": "cpu"},
+        eval_kwargs={"sigma": 2.5, "scoring_mode": "mahalanobis"},
+    )
+    ws = res["workspace"]
+    maha_bundle = compute_test_errors(ws.processed_dir, ws.model_dir, scoring_mode="mahalanobis")
+    assert maha_bundle["scoring_mode"] == "mahalanobis"
+    assert maha_bundle["has_mahalanobis_stats"] is True
+    assert np.all(np.isfinite(maha_bundle["test_errors"]))
+    maha_metrics = evaluate_predictions(
+        maha_bundle["test_errors"], maha_bundle["val_errors"], maha_bundle["y_test"], sigma=2.5
+    )
+    assert maha_metrics["supervised"] is True
+
+    # Auto-sigma works on labeled data and rejects test_far_constrained on unlabeled (-1) data
+    sig_val, _ = find_optimal_sigma(
+        maha_bundle["val_errors"], maha_bundle["test_errors"], maha_bundle["y_test"], method="validation_quantile"
+    )
+    sig_test, _ = find_optimal_sigma(
+        maha_bundle["val_errors"], maha_bundle["test_errors"], maha_bundle["y_test"], method="test_far_constrained"
+    )
+    assert 1.0 <= sig_val <= 5.0
+    assert 1.0 <= sig_test <= 5.0
+    with pytest.raises(ValueError, match="unlabeled"):
+        find_optimal_sigma(
+            maha_bundle["val_errors"],
+            maha_bundle["test_errors"],
+            np.full_like(maha_bundle["y_test"], -1),
+            method="test_far_constrained",
+        )
+
+    # 2-trial Bayesian hyperparameter search completes on CPU
+    best_hp, trials = tune_model_hyperparams(
+        ws.processed_dir,
+        hidden_dims=[8, 12],
+        num_layers_options=[1],
+        lr_options=[1e-3],
+        batch_sizes=[16],
+        max_trials=2,
+        tune_epochs=2,
+        patience=2,
+        device_arg="cpu",
+    )
+    assert len(trials) == 2
+    assert best_hp["hidden_dim"] in (8, 12)
