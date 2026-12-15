@@ -574,6 +574,81 @@ class StreamingDetector:
         self.last_train_loss = loss_val
         return loss_val
 
+    def _train_fp_window(
+        self,
+        event_index: int,
+        num_seq: np.ndarray,
+        cat_seq: np.ndarray,
+    ) -> float:
+        """Focused normal-reconstruction update for a confirmed False Positive window.
+
+        Mixes the FP window (65% loss weight) with a replay anchor batch (35%) so the model
+        adapts rapidly to legitimate regime shifts without forgetting prior normal behavior,
+        stopping early once the FP reconstruction error drops comfortably below the ALERT threshold.
+        """
+        fp_num = torch.from_numpy(num_seq).unsqueeze(0).float()
+        fp_cat = torch.from_numpy(cat_seq).unsqueeze(0).long()
+
+        other_windows = [w for w in self._replay_windows if w[0] != event_index]
+        has_anchor = len(other_windows) > 0
+        if has_anchor:
+            k = min(len(other_windows), max(1, self.batch_size - 1))
+            if len(other_windows) <= k:
+                anchor_batch = other_windows
+            else:
+                idxs = self._rng.choice(len(other_windows), size=k, replace=False)
+                anchor_batch = [other_windows[int(i)] for i in idxs]
+            an_num = torch.from_numpy(np.stack([w[1] for w in anchor_batch], axis=0)).float()
+            an_cat = torch.from_numpy(np.stack([w[2] for w in anchor_batch], axis=0)).long()
+
+        mse_ref = (
+            np.asarray(self._adaptive_mse_buffer, dtype=np.float64)
+            if len(self._adaptive_mse_buffer) >= 5
+            else self._calibrated_mse_errors
+        )
+        alert_mse_thr = float(self._thresholds_for(mse_ref)["ALERT"]) if len(mse_ref) >= 5 else 0.0
+        target_mse = alert_mse_thr * 0.85 if alert_mse_thr > 0.0 else 0.0
+
+        max_steps = max(self.feedback_grad_steps * 3, 15)
+        lr_mult = max(float(self.feedback_lr_scale), 1.0)
+        orig_lrs = [pg["lr"] for pg in self.optimizer.param_groups]
+        if lr_mult != 1.0:
+            for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
+                pg["lr"] = base_lr * lr_mult
+
+        self.model.train()
+        loss_val = 0.0
+        try:
+            for step_idx in range(max_steps):
+                self.optimizer.zero_grad()
+                fp_recon = self.model(fp_num, fp_cat)
+                fp_loss = self._criterion(fp_recon, fp_num)
+                if has_anchor:
+                    an_recon = self.model(an_num, an_cat)
+                    an_loss = self._criterion(an_recon, an_num)
+                    loss = 0.65 * fp_loss + 0.35 * an_loss
+                else:
+                    loss = fp_loss
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                self.optimizer.step()
+                loss_val = float(loss.item())
+                if (
+                    target_mse > 0.0
+                    and step_idx + 1 >= self.feedback_grad_steps
+                    and float(fp_loss.item()) <= target_mse
+                ):
+                    break
+        finally:
+            if lr_mult != 1.0:
+                for pg, base_lr in zip(self.optimizer.param_groups, orig_lrs):
+                    pg["lr"] = base_lr
+            self.model.eval()
+
+        self.train_steps += 1
+        self.last_train_loss = loss_val
+        return loss_val
+
     def _clear_all_baselines(self) -> None:
         self._adaptive_mse_buffer.clear()
         self._adaptive_mse_ids.clear()
@@ -721,12 +796,15 @@ class StreamingDetector:
             self._purge_from_attacks(event_index)
             self._purge_from_normal(event_index, include_contaminated=False)
             self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy(), win_ids))
-            train_loss = self._online_train_step(
-                steps=self.feedback_grad_steps,
-                is_feedback=True,
-                focus_normal=True,
-                include_attacks=False,
-            )
+            if rec.get("popped_from_window") and event_index == self._event_counter - 1:
+                self._window_num.append(rec["scaled_num"].copy())
+                self._window_cat.append(rec["cat_vec"].copy())
+                self._window_ids.append(event_index)
+                rec["popped_from_window"] = False
+            if event_index == self._event_counter - 1 and rec.get("event_fields"):
+                self._last_baseline_fields = dict(rec["event_fields"])
+            train_loss = self._train_fp_window(event_index, num_seq, cat_seq)
+            self._recalibrate_baseline()
             self._feedback_tags[event_index] = norm_tag
             action = "trained_fp_as_normal"
         else:
@@ -736,8 +814,15 @@ class StreamingDetector:
                     self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy(), win_ids))
             elif prev_tag == "false_positive" and not rec["trained_as_normal"]:
                 self._purge_from_normal(event_index, include_contaminated=False)
+                if self._window_ids and self._window_ids[-1] == event_index:
+                    self._window_num.pop()
+                    self._window_cat.pop()
+                    self._window_ids.pop()
+                    rec["popped_from_window"] = True
             if not self._replay_windows:
                 self._clear_all_baselines()
+            elif prev_tag == "false_positive":
+                self._recalibrate_baseline()
             else:
                 self._update_mahalanobis_stats()
             self._feedback_tags.pop(event_index, None)
@@ -863,10 +948,12 @@ class StreamingDetector:
         threshold = self.tier_thresholds["ALERT"] if len(val_errs) >= 5 else 0.0
 
         # 2. TRAIN SECOND (attacks never poison weights or sliding window)
+        popped_from_window = False
         if decision["tier"] in ("ALERT", "BLOCK") and len(self._window_num) > 0:
             self._window_num.pop()
             self._window_cat.pop()
             self._window_ids.pop()
+            popped_from_window = True
 
         model_updated = False
         train_loss: float | None = None
@@ -913,6 +1000,10 @@ class StreamingDetector:
             "event_index": self._event_counter,
             "num_seq": num_seq.copy(),
             "cat_seq": cat_seq.copy(),
+            "scaled_num": scaled_num.copy(),
+            "cat_vec": cat_vec.copy(),
+            "event_fields": dict(event.fields),
+            "popped_from_window": popped_from_window,
             "window_ids": window_ids,
             "tier": decision["tier"],
             "trained_as_normal": should_train,

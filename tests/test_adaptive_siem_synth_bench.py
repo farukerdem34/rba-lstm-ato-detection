@@ -217,3 +217,82 @@ def test_siem_mfa_rule_escalation_does_not_starve_online_training(tmp_path: Path
     assert len(mfa_escalated) > 0
     assert all(a.model_updated for a in mfa_escalated)
     assert eng.detector.train_steps > 35
+
+
+def test_siem_fp_feedback_learns_readmits_window_and_recalibrates(tmp_path: Path) -> None:
+    """Confirmed false_positive feedback must lower FP score, re-admit the popped event, and recalibrate baseline."""
+    profile = transaction_fraud_profile()
+    df, _, _ = generate_synthetic_entity(
+        profile,
+        num_events=80,
+        scenario="numeric_spike",
+        entity_id="acct_fp",
+        seed=42,
+        output_dir=str(tmp_path),
+        synthesizer="heuristic",
+    )
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(profile=profile)
+    mgr.import_entity_dataframe(profile.profile_id, "acct_fp", df)
+
+    eng, _, _ = mgr.create_stream_session(
+        profile.profile_id,
+        "acct_fp",
+        seq_len=6,
+        warmup_events=25,
+        hidden_dim=16,
+        num_layers=1,
+        sigma=3.0,
+        enable_rule_escalation=False,
+    )
+    for _ in range(30):
+        eng.step()
+
+    # Inject a high-score out-of-distribution event that gets flagged ALERT/BLOCK and popped
+    injected = AnomalyInjectorFactory.generate(
+        "numeric_spike",
+        profile=profile,
+        entity_id="acct_fp",
+        last_timestamp=eng.detector.last_timestamp,
+        baseline_fields=eng.detector.last_baseline_fields,
+    )
+    eng.inject(injected)
+    alert = eng.step()
+    assert alert is not None
+    assert alert.tier in ("ALERT", "BLOCK")
+    assert alert.event_index not in eng.detector._window_ids
+
+    # Tag as false_positive: must lower FP score, recalibrate baseline, cut excess margin, and re-admit window
+    fb = eng.tag_event(alert.event_index, "false_positive")
+    assert fb["action"] == "trained_fp_as_normal"
+    assert fb["score_after"] < fb["score_before"]
+    assert fb["threshold_after"] > fb["threshold_before"]
+    gap_before = fb["score_before"] - fb["threshold_before"]
+    gap_after = fb["score_after"] - fb["threshold_after"]
+    assert gap_after < gap_before * 0.65
+    assert eng.detector._window_ids[-1] == alert.event_index
+    assert alert.event_index in {w[0] for w in eng.detector._replay_windows}
+
+    # Reverting back to default pops the event back out cleanly
+    rev = eng.tag_event(alert.event_index, "default")
+    assert rev["action"] == "reverted_to_default"
+    assert alert.event_index not in eng.detector._window_ids
+
+
+def test_siem_auto_soc_recovers_from_sudden_legitimate_drift() -> None:
+    """With SOC FP feedback enabled, sudden legitimate drift must recover while preserving anomaly detection."""
+    for profile in (transaction_fraud_profile(), rba_dataset_profile()):
+        drift = run_drift_study(
+            profile,
+            phase_a_events=50,
+            phase_b_events=60,
+            warmup_events=25,
+            seq_len=6,
+            seed=42,
+        )
+        adaptive = drift["regimes"]["online_adaptive"]
+        soc = drift["regimes"]["online_adaptive_soc"]
+        assert soc["post_drift_far_pct"] < 30.0
+        assert soc["post_drift_far_pct"] < adaptive["post_drift_far_pct"] * 0.5
+        assert soc["post_drift_anomaly_detected"] is True
+
