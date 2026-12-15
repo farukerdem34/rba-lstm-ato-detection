@@ -199,3 +199,38 @@ def test_out_of_order_timestamps_sorted_before_causality() -> None:
     a = engine.transform_batch(df_ordered).select(engine.num_cols).to_numpy()
     b = engine.transform_batch(df_shuffled).select(engine.num_cols).to_numpy()
     np.testing.assert_allclose(a, b, atol=1e-12)
+
+
+def test_parity_tied_timestamps_and_legacy_os_in_ua_only_schema() -> None:
+    base = datetime(2025, 10, 1, 10, 0, 0)
+    # Includes tied timestamps (t+0, t+0, t+30m, t+30m, t+90m, t+26h) and UA-only schema (no OS column)
+    offsets_min = [0, 0, 30, 30, 90, 1560]
+    df = pl.DataFrame(
+        {
+            "ts": [base + timedelta(minutes=m) for m in offsets_min],
+            "ip": ["10.0.0.1", "10.0.0.2", "10.0.0.1", "10.0.0.3", "10.0.0.4", "10.0.0.5"],
+            "ua": [
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0",
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0",
+                "Mozilla/5.0 (Windows NT 6.1; Win64) Chrome/90.0",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Safari/17.0",
+                "Mozilla/5.0 (Android 4.4; Mobile) Chrome/80.0",
+                "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0",
+            ],
+        }
+    )
+    profile = DatasetProfile(
+        profile_id="ua_only",
+        name="UA Only",
+        timestamp_col="ts",
+        feature_packs=("temporal", "numeric", "categorical_novelty", "ip", "user_agent"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("ip", dtype="categorical", role="ip", track_novelty=True, distinct_24h=True),
+            ColumnSpec("ua", dtype="categorical", role="user_agent", track_novelty=True),
+        ),
+    )
+    _assert_batch_stream_parity(df, profile)
+
+    out = FeatureEngine(profile).transform_batch(df)
+    assert out["is_legacy_or_auto_ua"].to_list() == [0.0, 0.0, 1.0, 0.0, 1.0, 0.0]

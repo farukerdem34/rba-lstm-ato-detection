@@ -300,10 +300,17 @@ class CausalStreamState:
             novelty_keys.extend(["browser_family", "os_family"])
         self._counts: dict[str, Counter[str]] = {k: Counter() for k in novelty_keys}
 
-        # Rolling failure window & 24h time window deque
+        # Rolling failure window & O(1) amortized 1h/24h sliding windows
         self._recent_fails: deque[int] = deque(maxlen=self.fail_window)
-        # Each entry: (ts, is_failed, distinct_values_tuple)
+        # Committed entries strictly earlier than current timestamp: (ts, is_failed, distinct_tuple)
         self._window_24h: deque[tuple[datetime, int, tuple[str, ...]]] = deque()
+        self._window_1h: deque[tuple[datetime, int]] = deque()
+        self._failed_24h: int = 0
+        self._failed_1h: int = 0
+        self._distinct_24h_counts: list[Counter[str]] = [Counter() for _ in self.plan.distinct_24h_cols]
+        # Buffer events at the current timestamp so tied timestamps match Polars closed="left" (< ts)
+        self._pending_ts: datetime | None = None
+        self._pending_events: list[tuple[datetime, int, tuple[str, ...]]] = []
 
         # Circular hour running sums
         self._cum_sin: float = 0.0
@@ -355,28 +362,38 @@ class CausalStreamState:
 
         features: dict[str, float] = {}
 
-        # --- 24h / 1h sliding window (strictly causal: prev_ts < ts) ---
+        # --- 24h / 1h sliding window (strictly causal O(1) amortized: prev_ts < ts) ---
+        if self._pending_ts is not None and ts > self._pending_ts:
+            for p_ts, p_fail, p_vals in self._pending_events:
+                self._window_24h.append((p_ts, p_fail, p_vals))
+                self._failed_24h += p_fail
+                for idx, v in enumerate(p_vals):
+                    self._distinct_24h_counts[idx][v] += 1
+                self._window_1h.append((p_ts, p_fail))
+                self._failed_1h += p_fail
+            self._pending_events.clear()
+            self._pending_ts = None
+
         cutoff_24h = ts - timedelta(hours=24)
         cutoff_1h = ts - timedelta(hours=1)
         while self._window_24h and self._window_24h[0][0] < cutoff_24h:
-            self._window_24h.popleft()
+            _, old_fail, old_vals = self._window_24h.popleft()
+            self._failed_24h -= old_fail
+            for idx, v in enumerate(old_vals):
+                c = self._distinct_24h_counts[idx]
+                rem = c[v] - 1
+                if rem <= 0:
+                    del c[v]
+                else:
+                    c[v] = rem
+        while self._window_1h and self._window_1h[0][0] < cutoff_1h:
+            _, old_fail = self._window_1h.popleft()
+            self._failed_1h -= old_fail
 
-        event_count_1h = 0
-        event_count_24h = 0
-        failed_count_1h = 0
-        failed_count_24h = 0
-        n_distinct_cols = len(plan.distinct_24h_cols)
-        distinct_sets: list[set[str]] = [set() for _ in range(n_distinct_cols)]
-
-        for prev_ts, prev_failed_flag, prev_vals in self._window_24h:
-            if prev_ts < ts:
-                event_count_24h += 1
-                failed_count_24h += prev_failed_flag
-                for idx in range(n_distinct_cols):
-                    distinct_sets[idx].add(prev_vals[idx])
-                if prev_ts >= cutoff_1h:
-                    event_count_1h += 1
-                    failed_count_1h += prev_failed_flag
+        event_count_1h = len(self._window_1h)
+        event_count_24h = len(self._window_24h)
+        failed_count_1h = self._failed_1h
+        failed_count_24h = self._failed_24h
 
         # --- 1. Temporal pack ---
         hour_angle = 2.0 * math.pi * hour / 24.0
@@ -491,7 +508,11 @@ class CausalStreamState:
 
             features["is_legacy_or_auto_ua"] = (
                 1.0
-                if (bool(LEGACY_OS_RE.search(os_raw or "")) or bool(AUTO_UA_RE.search(ua_raw)))
+                if (
+                    bool(LEGACY_OS_RE.search(os_raw or ""))
+                    or bool(LEGACY_OS_RE.search(ua_raw))
+                    or bool(AUTO_UA_RE.search(ua_raw))
+                )
                 else 0.0
             )
             for derived_key, derived_val in (("browser_family", browser_family), ("os_family", os_family)):
@@ -510,7 +531,7 @@ class CausalStreamState:
 
             for idx, col in enumerate(plan.distinct_24h_cols):
                 key = plan.col_keys[col.name]
-                cnt = len(distinct_sets[idx])
+                cnt = len(self._distinct_24h_counts[idx])
                 features[f"distinct_{key}_24h"] = float(cnt)
                 features[f"log_distinct_{key}_24h"] = math.log1p(cnt)
 
@@ -525,7 +546,9 @@ class CausalStreamState:
         # --- 5. Advance causal state ---
         distinct_tuple = tuple(cleaned_cats[c.name] for c in plan.distinct_24h_cols)
         is_failed_flag = 1 if (plan.outcome_col is not None and outcome_val == 0) else 0
-        self._window_24h.append((ts, is_failed_flag, distinct_tuple))
+        if self._pending_ts is None:
+            self._pending_ts = ts
+        self._pending_events.append((ts, is_failed_flag, distinct_tuple))
         self._cum_sin += math.sin(hour_angle)
         self._cum_cos += math.cos(hour_angle)
         self._hour_count += 1
@@ -758,7 +781,13 @@ class FeatureEngine:
             browsers = [extract_browser_family(b, u) for b, u in zip(br_list, ua_list)]
             oses = [extract_os_family(o, u) for o, u in zip(os_list, ua_list)]
             legacy_flags = [
-                1.0 if (bool(LEGACY_OS_RE.search(o or "")) or bool(AUTO_UA_RE.search(u))) else 0.0
+                1.0
+                if (
+                    bool(LEGACY_OS_RE.search(o or ""))
+                    or bool(LEGACY_OS_RE.search(u))
+                    or bool(AUTO_UA_RE.search(u))
+                )
+                else 0.0
                 for o, u in zip(os_list, ua_list)
             ]
             df = df.with_columns([
