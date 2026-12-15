@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from core.siem.engine import StreamingDetector
 from core.siem.schema import LoginEvent, SIEMAlert
+from core.siem.state_store import StateStore
 
 
 @dataclass
@@ -39,6 +40,7 @@ class DetectorManager:
         detector_kwargs: dict[str, Any] | None = None,
         detector_factory: Callable[[str], StreamingDetector] | None = None,
         on_evict: Callable[[str, StreamingDetector], None] | None = None,
+        state_store: StateStore | None = None,
     ) -> None:
         if int(max_active_users) < 1:
             raise ValueError(f"max_active_users must be >= 1, got {max_active_users}")
@@ -49,6 +51,11 @@ class DetectorManager:
         self.detector_kwargs: dict[str, Any] = dict(detector_kwargs or {})
         self._factory = detector_factory or self._default_factory
         self._on_evict = on_evict
+        self.state_store = state_store
+        # user_id -> Event set once its evicted state is durably saved (evict-vs-reload barrier)
+        self._evicting: dict[str, threading.Event] = {}
+        # user_id -> eviction generation; a candidate loaded before a newer eviction is stale and discarded
+        self._evict_gen: dict[str, int] = {}
 
         self._registry_lock = threading.Lock()
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
@@ -59,36 +66,69 @@ class DetectorManager:
     def _default_factory(self, user_id: str) -> StreamingDetector:
         return StreamingDetector.from_cold_start(**self.detector_kwargs)
 
+    def _create_detector(self, user_id: str) -> StreamingDetector:
+        if self.state_store is not None:
+            payload = self.state_store.load(user_id)
+            if payload is not None:
+                return StreamingDetector.from_state(payload)
+        return self._factory(user_id)
+
     # ------------------------------------------------------------------ internals
     def _acquire_entry(self, user_id: str) -> _Entry:
         """Return the registered entry for ``user_id`` (creating it), marking it most-recently-used."""
-        with self._registry_lock:
-            entry = self._entries.get(user_id)
-            if entry is not None:
-                self._entries.move_to_end(user_id)
-                return entry
-        # Factory may be slow (P0.4: load from disk) -> build outside the global lock.
-        candidate = _Entry(detector=self._factory(user_id))
-        victims: list[tuple[str, _Entry]] = []
-        with self._registry_lock:
-            entry = self._entries.get(user_id)
-            if entry is None:
-                entry = candidate
-                self._entries[user_id] = entry
-                while len(self._entries) > self.max_active_users:
-                    victims.append(self._entries.popitem(last=False))
-                    self._evictions_lru += 1
-            else:
-                self._entries.move_to_end(user_id)
-        self._finalize_evictions(victims)
-        return entry
+        while True:
+            with self._registry_lock:
+                entry = self._entries.get(user_id)
+                if entry is not None:
+                    self._entries.move_to_end(user_id)
+                    return entry
+                pending = self._evicting.get(user_id)
+                gen = self._evict_gen.get(user_id, 0)
+            if pending is not None:
+                pending.wait()  # never reload state that is still being written by an eviction
+                continue
+            # Load / factory may be slow (disk I/O) -> build outside the global lock.
+            candidate = _Entry(detector=self._create_detector(user_id))
+            victims: list[tuple[str, _Entry]] = []
+            with self._registry_lock:
+                entry = self._entries.get(user_id)
+                if entry is not None:
+                    self._entries.move_to_end(user_id)
+                elif self._evict_gen.get(user_id, 0) != gen:
+                    continue  # user was evicted (and re-saved) while we loaded -> our copy is stale
+                else:
+                    entry = candidate
+                    self._entries[user_id] = entry
+                    while len(self._entries) > self.max_active_users:
+                        victims.append(self._pop_for_eviction_locked())
+                        self._evictions_lru += 1
+            self._finalize_evictions(victims)
+            return entry
+
+    def _pop_for_eviction_locked(self, user_id: str | None = None) -> tuple[str, _Entry]:
+        """Remove an entry (LRU head if ``user_id`` is None) and raise its reload barrier. Registry lock held."""
+        if user_id is None:
+            uid, entry = self._entries.popitem(last=False)
+        else:
+            uid, entry = user_id, self._entries.pop(user_id)
+        self._evicting.setdefault(uid, threading.Event())
+        self._evict_gen[uid] = self._evict_gen.get(uid, 0) + 1
+        return uid, entry
 
     def _finalize_evictions(self, victims: list[tuple[str, _Entry]]) -> None:
         for uid, entry in victims:
-            with entry.lock:  # wait for any in-flight event of the victim
-                entry.evicted = True
-                if self._on_evict is not None:
-                    self._on_evict(uid, entry.detector)
+            try:
+                with entry.lock:  # wait for any in-flight event of the victim
+                    entry.evicted = True
+                    if self.state_store is not None:
+                        self.state_store.save(uid, entry.detector.save_state())
+                    if self._on_evict is not None:
+                        self._on_evict(uid, entry.detector)
+            finally:
+                with self._registry_lock:
+                    barrier = self._evicting.pop(uid, None)
+                if barrier is not None:
+                    barrier.set()
 
     # ------------------------------------------------------------------ public API
     def score_event(self, event: LoginEvent) -> SIEMAlert:
@@ -121,12 +161,33 @@ class DetectorManager:
         return None if entry is None else entry.detector
 
     def evict_user(self, user_id: str) -> bool:
+        uid = str(user_id)
         with self._registry_lock:
-            entry = self._entries.pop(str(user_id), None)
+            if uid not in self._entries:
+                return False
+            victim = self._pop_for_eviction_locked(uid)
+        self._finalize_evictions([victim])
+        return True
+
+    def flush_user(self, user_id: str) -> bool:
+        """Checkpoint one active user to the state store (no eviction). Returns False if not active."""
+        if self.state_store is None:
+            raise RuntimeError("flush_user requires a state_store.")
+        with self._registry_lock:
+            entry = self._entries.get(str(user_id))
         if entry is None:
             return False
-        self._finalize_evictions([(str(user_id), entry)])
+        with entry.lock:
+            if entry.evicted:
+                return False  # eviction already persisted it
+            self.state_store.save(str(user_id), entry.detector.save_state())
         return True
+
+    def flush_all(self) -> int:
+        """Checkpoint every active user (graceful shutdown / periodic checkpoint). Returns users written."""
+        with self._registry_lock:
+            uids = list(self._entries)
+        return sum(1 for uid in uids if self.flush_user(uid))
 
     def prune_idle(self, now: datetime | None = None) -> list[str]:
         """Evict users idle longer than ``idle_ttl_sec``.
@@ -144,7 +205,7 @@ class DetectorManager:
                 return []
             for uid, entry in list(self._entries.items()):
                 if entry.last_seen is not None and (ref - entry.last_seen).total_seconds() > self.idle_ttl_sec:
-                    victims.append((uid, self._entries.pop(uid)))
+                    victims.append(self._pop_for_eviction_locked(uid))
             self._evictions_ttl += len(victims)
         self._finalize_evictions(victims)
         return [uid for uid, _ in victims]
