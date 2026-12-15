@@ -11,7 +11,7 @@ from app.utils.artifacts import (
 )
 from app.utils.glossary import TERMS
 from app.utils.i18n import t
-from app.utils.ui import card_header
+from app.utils.ui import card_header, format_cli_command, render_cli_tip
 from core.autotune import tune_model_hyperparams
 from core.registry import VersionCompatibilityError, list_versions, rollback_model
 from core.train import available_devices, train_model
@@ -20,7 +20,7 @@ from core.train import available_devices, train_model
 def render_training_card(processed_dir: str, model_dir: str) -> None:
     """Render hyperparameter search and LSTM/GRU-Autoencoder training controls."""
     with st.container(border=True):
-        card_header(
+        train_ctrl = card_header(
             t("studio.train_title"),
             t("studio.train_caption"),
             help=TERMS["reconstruction_mse"],
@@ -34,12 +34,17 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
             return
 
         with st.container(horizontal=True, vertical_alignment="center"):
-            with st.popover(t("studio.search_bounds_btn"), icon=":material/tune:"):
+            with st.popover(
+                t("studio.search_bounds_btn"),
+                icon=":material/tune:",
+                help=TERMS["search_bounds_popover"],
+            ):
                 t_hidden = st.pills(
                     t("studio.tune_hidden_dims"),
                     options=[16, 32, 64, 128],
                     default=[16, 32, 64],
                     selection_mode="multi",
+                    help=TERMS["hidden_dim"],
                     key="tune_hidden_dims",
                 )
                 t_layers = st.pills(
@@ -47,6 +52,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     options=[1, 2, 3],
                     default=[1, 2],
                     selection_mode="multi",
+                    help=TERMS["num_layers"],
                     key="tune_num_layers",
                 )
                 t_drop = st.slider(
@@ -55,6 +61,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     max_value=0.5,
                     value=(0.1, 0.3),
                     step=0.05,
+                    help=TERMS["dropout"],
                     key="tune_dropout_range",
                 )
                 t_lrs = st.pills(
@@ -62,6 +69,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     options=[0.0005, 0.001, 0.003, 0.005],
                     default=[0.0005, 0.001, 0.003],
                     selection_mode="multi",
+                    help=TERMS["lr"],
                     key="tune_lrs",
                 )
                 t_batches = st.pills(
@@ -69,6 +77,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     options=[16, 32, 64],
                     default=[16, 32],
                     selection_mode="multi",
+                    help=TERMS["batch_size"],
                     key="tune_batches",
                 )
                 t_rnn_types = st.pills(
@@ -76,6 +85,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     options=["lstm", "gru"],
                     default=["lstm"],
                     selection_mode="multi",
+                    help=TERMS["rnn_type"],
                     key="tune_rnn_types",
                 )
                 t_noise_stds = st.pills(
@@ -83,6 +93,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     options=[0.0, 0.05, 0.1],
                     default=[0.0],
                     selection_mode="multi",
+                    help=TERMS["noise_std"],
                     key="tune_noise_stds",
                 )
                 tc1, tc2 = st.columns(2)
@@ -92,6 +103,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                         min_value=2,
                         max_value=24,
                         value=6,
+                        help=TERMS["tune_max_trials"],
                         key="tune_max_trials",
                     )
                 with tc2:
@@ -100,6 +112,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                         min_value=5,
                         max_value=50,
                         value=15,
+                        help=TERMS["tune_epochs"],
                         key="tune_epochs",
                     )
 
@@ -297,6 +310,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
 
             use_lr_scheduler = st.checkbox(
                 t("studio.lr_scheduler_label"),
+                help=TERMS["lr_scheduler"],
                 key="train_use_lr_scheduler",
             )
 
@@ -318,8 +332,53 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                 t("studio.run_train_btn"),
                 type="primary",
                 icon=":material/play_arrow:",
+                help=TERMS["run_train_btn"],
                 width="stretch",
             )
+
+        train_cmd_parts = [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "cli",
+            "train",
+            "--data-dir",
+            processed_dir,
+            "--output-dir",
+            model_dir,
+            "--rnn-type",
+            str(rnn_type),
+            "--hidden-dim",
+            str(int(hidden_dim)),
+            "--num-layers",
+            str(int(num_layers)),
+            "--dropout",
+            f"{float(dropout):.2f}",
+            "--batch-size",
+            str(int(batch_size)),
+            "--epochs",
+            str(int(epochs)),
+            "--lr",
+            f"{float(lr):g}",
+            "--patience",
+            str(int(patience)),
+            "--grad-clip",
+            f"{float(grad_clip):.2f}",
+            "--noise-std",
+            f"{float(noise_std):.2f}",
+            "--seed",
+            str(int(seed)),
+            "--device",
+            str(device_choice),
+        ]
+        if not use_lr_scheduler:
+            train_cmd_parts.append("--no-lr-scheduler")
+        render_cli_tip(
+            format_cli_command(train_cmd_parts),
+            note=t("cli_tip.train_note"),
+            container=train_ctrl,
+        )
 
         if run_train:
             progress_bar = st.progress(0.0, text=t("studio.train_starting"))
@@ -407,24 +466,60 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                         for v in versions
                     ]
                 )
-                st.dataframe(ver_df, hide_index=True, width="stretch")
+                st.dataframe(
+                    ver_df,
+                    hide_index=True,
+                    column_config={
+                        "version_id": st.column_config.TextColumn("version_id", help=TERMS["col_ver_id"]),
+                        "active": st.column_config.TextColumn("active", help=TERMS["col_ver_active"]),
+                        "val_mse": st.column_config.NumberColumn("val_mse", help=TERMS["reconstruction_mse"]),
+                        "rnn_type": st.column_config.TextColumn("rnn_type", help=TERMS["rnn_type"]),
+                        "hidden_dim": st.column_config.NumberColumn("hidden_dim", help=TERMS["hidden_dim"]),
+                    },
+                    width="stretch",
+                    alt="Saved model versions and validation MSE scores in the local model registry",
+                )
 
                 inactive_ids = [v["version_id"] for v in versions if not v.get("is_active")]
+                model_cli_lines = [
+                    format_cli_command(["uv", "run", "python", "-m", "cli", "model", "list", "--model-dir", model_dir])
+                ]
                 if inactive_ids:
                     v_col1, v_col2 = st.columns([3, 1], vertical_alignment="bottom")
                     with v_col1:
                         target_ver = st.selectbox(
                             t("studio.rollback_select_label"),
                             options=inactive_ids,
+                            help=TERMS["model_rollback"],
                             key=f"rollback_target_{model_dir}",
                         )
                     with v_col2:
                         do_rollback = st.button(
                             t("studio.rollback_btn"),
                             icon=":material/restore:",
+                            help=TERMS["model_rollback"],
                             width="stretch",
                             key=f"rollback_btn_{model_dir}",
                         )
+                    model_cli_lines.append(
+                        format_cli_command(
+                            [
+                                "uv",
+                                "run",
+                                "python",
+                                "-m",
+                                "cli",
+                                "model",
+                                "rollback",
+                                "--model-dir",
+                                model_dir,
+                                "--version",
+                                str(target_ver),
+                                "--data-dir",
+                                processed_dir,
+                            ]
+                        )
+                    )
                     if do_rollback and target_ver:
                         try:
                             rollback_model(model_dir, version_id=target_ver, data_dir=processed_dir)
@@ -433,4 +528,5 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                             st.rerun()
                         except (VersionCompatibilityError, ValueError, FileNotFoundError) as exc:
                             st.error(t("studio.rollback_err", exc=exc))
+                render_cli_tip("\n".join(model_cli_lines), note=t("cli_tip.rollback_note"))
 

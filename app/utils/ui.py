@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shlex
+from collections.abc import Sequence
 from typing import Any
 
 import streamlit as st
@@ -111,27 +113,29 @@ def compute_workflow_state(
 
 
 def render_step_progress_bar(state: dict[str, Any]) -> None:
-    """Render a compact horizontal 6-step linear workflow progress header."""
+    """Render a compact horizontal 6-step linear workflow progress header with per-step tooltips."""
     steps = [
-        (1, t("workflow.step1_short"), state["step1_done"]),
-        (2, t("workflow.step2_short"), state["step2_done"]),
-        (3, t("workflow.step3_short"), state["step3_done"]),
-        (4, t("workflow.step4_short"), state["step3_done"]),
-        (5, t("workflow.step5_short"), state["step5_done"]),
-        (6, t("workflow.step6_short"), state["step6_ready"]),
+        (1, t("workflow.step1_short"), state["step1_done"], TERMS["workflow_step1"]),
+        (2, t("workflow.step2_short"), state["step2_done"], TERMS["workflow_step2"]),
+        (3, t("workflow.step3_short"), state["step3_done"], TERMS["workflow_step3"]),
+        (4, t("workflow.step4_short"), state["step3_done"], TERMS["workflow_step4"]),
+        (5, t("workflow.step5_short"), state["step5_done"], TERMS["workflow_step5"]),
+        (6, t("workflow.step6_short"), state["step6_ready"], TERMS["workflow_step6"]),
     ]
     next_step = state["next_step"]
-    badges: list[str] = []
-    for num, label, done in steps:
-        if done:
-            badges.append(f":green-badge[:material/check_circle: {num}. {label}]")
-        elif num == next_step:
-            badges.append(f":blue-badge[:material/arrow_forward: {num}. {label}]")
-        elif num == 4 and state["step2_done"]:
-            badges.append(f":blue-badge[:material/science: {num}. {label}]")
-        else:
-            badges.append(f":gray-badge[:material/lock: {num}. {label}]")
-    st.markdown(" → ".join(badges))
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        for idx, (num, label, done, help_text) in enumerate(steps):
+            if done:
+                icon, color = ":material/check_circle:", "green"
+            elif num == next_step:
+                icon, color = ":material/arrow_forward:", "blue"
+            elif num == 4 and state["step2_done"]:
+                icon, color = ":material/science:", "blue"
+            else:
+                icon, color = ":material/lock:", "gray"
+            st.badge(f"{num}. {label}", icon=icon, color=color, help=help_text)
+            if idx < len(steps) - 1:
+                st.caption("→", width="content")
 
 
 def enforce_workflow_gate() -> tuple[str, str, DatasetProfile, EntityWorkspace]:
@@ -152,17 +156,59 @@ def enforce_workflow_gate() -> tuple[str, str, DatasetProfile, EntityWorkspace]:
             title=t("workflow.gate_title"),
             icon=":material/lock:",
         )
-        _status_row(t("workflow.step1_full"), state["step1_done"], state["step1_done"], t("sidebar.status_ready") if state["step1_done"] else t("sidebar.status_waiting"))
-        _status_row(t("workflow.step2_full"), state["step2_done"], state["step2_done"], t("sidebar.status_ready") if state["step2_done"] else t("sidebar.status_waiting"))
-        _status_row(t("workflow.step3_full"), state["step3_done"], state["step3_done"], t("sidebar.status_ready") if state["step3_done"] else t("sidebar.status_waiting"))
+        _status_row(
+            t("workflow.step1_full"),
+            state["step1_done"],
+            state["step1_done"],
+            t("sidebar.status_ready") if state["step1_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step1"],
+        )
+        _status_row(
+            t("workflow.step2_full"),
+            state["step2_done"],
+            state["step2_done"],
+            t("sidebar.status_ready") if state["step2_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step2"],
+        )
+        _status_row(
+            t("workflow.step3_full"),
+            state["step3_done"],
+            state["step3_done"],
+            t("sidebar.status_ready") if state["step3_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step3"],
+        )
         if st.button(
             t("workflow.go_to_pipeline_btn", next_step=state["next_step"]),
             type="primary",
             icon=":material/arrow_back:",
+            help=TERMS["workflow_go_pipeline"],
             key="gate_go_pipeline",
         ):
             st.switch_page("app_pages/data_explorer.py")
     st.stop()
+
+
+def format_cli_command(parts: Sequence[str]) -> str:
+    """Format a CLI argv sequence into a clean, shell-safe single-line command."""
+    return " ".join(shlex.quote(str(p)) for p in parts if str(p))
+
+
+def render_cli_tip(
+    command: str,
+    *,
+    note: str | None = None,
+    container: Any = None,
+    label: str | None = None,
+) -> None:
+    """Render a compact popover bubble displaying the live CLI equivalent with one-click copy."""
+    target = container if container is not None else st
+    with target.popover(
+        label or t("cli_tip.btn_label"),
+        icon=":material/terminal:",
+        help=t("cli_tip.btn_help"),
+    ):
+        st.caption(note or t("cli_tip.default_note"))
+        st.code(command, language="bash")
 
 
 def card_header(
@@ -209,6 +255,7 @@ def render_workspace_selector(
             t("workspace.dataset_select_label"),
             options=datasets,
             index=ds_idx,
+            help=TERMS["workspace_dataset"],
             key=f"{key_prefix}_dataset",
         )
     st.session_state.selected_dataset_id = chosen_ds
@@ -223,6 +270,7 @@ def render_workspace_selector(
                 index=None,
                 placeholder=t("workspace.no_entity_placeholder"),
                 disabled=True,
+                help=TERMS["workspace_entity"],
                 key=f"{key_prefix}_entity_empty",
             )
             st.session_state.selected_entity_slug = None
@@ -237,6 +285,7 @@ def render_workspace_selector(
             t("workspace.entity_select_label"),
             options=entities,
             index=ent_idx,
+            help=TERMS["workspace_entity"],
             key=f"{key_prefix}_entity",
         )
     st.session_state.selected_entity_slug = chosen_ent
@@ -244,7 +293,14 @@ def render_workspace_selector(
     return chosen_ds, chosen_ent, profile, ws
 
 
-def _status_row(label: str, ready: bool, fresh: bool, status_text: str) -> None:
+def _status_row(
+    label: str,
+    ready: bool,
+    fresh: bool,
+    status_text: str,
+    *,
+    help: str | None = None,
+) -> None:
     if ready and fresh:
         badge = f":green-badge[:material/check_circle: {status_text}]"
     elif ready and not fresh:
@@ -252,7 +308,7 @@ def _status_row(label: str, ready: bool, fresh: bool, status_text: str) -> None:
     else:
         badge = f":gray-badge[:material/radio_button_unchecked: {status_text}]"
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown(label)
+        st.markdown(label, help=help)
         st.markdown(badge)
 
 
@@ -264,54 +320,60 @@ def render_workspace_sidebar() -> None:
             options=list(SUPPORTED_LANGUAGES),
             format_func=language_display_name,
             required=True,
+            help=TERMS["sidebar_language"],
             key="lang",
             width="stretch",
         )
         st.divider()
-        st.subheader(t("sidebar.title"), anchor=False)
+        st.subheader(t("sidebar.title"), anchor=False, help=TERMS["sidebar_workspace"])
 
         state = compute_workflow_state()
         prof: DatasetProfile | None = state["profile"]
         if prof is not None:
             st.markdown(f"**{prof.name}** (`{prof.profile_id}`)")
             packs = ", ".join(prof.active_semantic_packs()) or "generic"
-            st.caption(f"hash: `{prof.schema_hash()}` · packs: `{packs}`")
+            st.caption(f"hash: `{prof.schema_hash()}` · packs: `{packs}`", help=TERMS["schema_hash"])
             if state["entity_slug"]:
-                st.markdown(t("sidebar.active_data", name=state["entity_slug"]))
+                st.markdown(t("sidebar.active_data", name=state["entity_slug"]), help=TERMS["workspace_entity"])
         else:
             st.caption(t("sidebar.no_active_data_none"))
 
         st.divider()
-        st.markdown(t("sidebar.pipeline_heading"))
+        st.markdown(t("sidebar.pipeline_heading"), help=TERMS["workflow_overview"])
         _status_row(
             f"1. {t('workflow.step1_short')}",
             state["step1_done"],
             state["step1_done"],
             t("sidebar.status_ready") if state["step1_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step1"],
         )
         _status_row(
             f"2. {t('workflow.step2_short')}",
             state["step2_done"],
             state["step2_done"],
             t("sidebar.status_ready") if state["step2_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step2"],
         )
         _status_row(
             f"3. {t('workflow.step3_short')}",
             state["step3_done"],
             state["step3_done"],
             t("sidebar.status_ready") if state["step3_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step3"],
         )
         _status_row(
             f"5. {t('workflow.step5_short')}",
             state["step5_done"],
             state["step5_done"],
             t("sidebar.status_ready") if state["step5_done"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step5"],
         )
         _status_row(
             f"6. {t('workflow.step6_short')}",
             state["step6_ready"],
             state["step6_ready"],
             t("sidebar.status_ready") if state["step6_ready"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step6"],
         )
 
         st.divider()
@@ -327,13 +389,20 @@ def render_kpi_metrics(metrics: dict) -> None:
         c1, c2, c3, c4 = st.columns(4)
         score_sum = metrics.get("score_summary", {})
         with c1:
-            st.metric(t("kpi.total_windows_label"), f"{metrics['total_windows']}", border=True, height="stretch")
+            st.metric(
+                t("kpi.total_windows_label"),
+                f"{metrics['total_windows']}",
+                help=TERMS["kpi_total_windows"],
+                border=True,
+                height="stretch",
+            )
         with c2:
             st.metric(
                 t("kpi.flagged_rate_label"),
                 format_pct(metrics.get("flagged_rate", 0.0) * 100.0, decimals=2),
                 delta=f"{metrics['flagged_count']} / {metrics['total_windows']}",
                 delta_color="off",
+                help=TERMS["kpi_flagged_rate"],
                 border=True,
                 height="stretch",
             )
@@ -343,6 +412,7 @@ def render_kpi_metrics(metrics: dict) -> None:
                 f"{score_sum.get('p95', 0.0):.4f}",
                 delta=f"med: {score_sum.get('median', 0.0):.4f}",
                 delta_color="off",
+                help=TERMS["kpi_p95_score"],
                 border=True,
                 height="stretch",
             )
@@ -352,6 +422,7 @@ def render_kpi_metrics(metrics: dict) -> None:
                 f"{score_sum.get('max', 0.0):.4f}",
                 delta=f"thr: {metrics['threshold']:.4f}",
                 delta_color="off",
+                help=TERMS["kpi_max_score"],
                 border=True,
                 height="stretch",
             )
@@ -424,7 +495,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             status_str,
             delta=status_delta,
             delta_color="normal" if metrics["detected"] else ("inverse" if has_anom else "off"),
-            help=TERMS["threshold_sigma"],
+            help=TERMS["ato_status"],
             border=True,
             height="stretch",
         )

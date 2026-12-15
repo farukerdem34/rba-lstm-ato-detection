@@ -30,7 +30,7 @@ from app.utils.i18n import (
     translate_rule_text,
     translate_tier_label,
 )
-from app.utils.ui import card_header, render_kpi_metrics
+from app.utils.ui import card_header, format_cli_command, render_cli_tip, render_kpi_metrics
 from core.autotune import find_optimal_sigma
 from core.evaluate import ModelCompatibilityError
 from core.schema import DatasetProfile
@@ -78,6 +78,7 @@ def render_evaluation_section(
             format_func=lambda k: t(f"studio.view_{k}"),
             required=True,
             label_visibility="collapsed",
+            help=TERMS["analysis_view"],
             key="studio_analysis_view",
         )
 
@@ -107,7 +108,7 @@ def render_evaluation_section(
                 t("studio.rule_escalation_label"),
                 value=True,
                 key="studio_rule_escalation",
-                help=TERMS["rba_decision"],
+                help=TERMS["rule_escalation"],
             )
 
         if not has_maha:
@@ -140,9 +141,40 @@ def render_evaluation_section(
                 key="studio_sigma_slider",
             )
             st.session_state.sigma = sigma
+
+        eval_cmd_parts = [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "cli",
+            "evaluate",
+            "--data-dir",
+            processed_dir,
+            "--model-dir",
+            model_dir,
+            "--sigma",
+            f"{float(sigma):.1f}",
+            "--scoring-mode",
+            str(scoring_mode),
+            "--decision-mode",
+            str(decision_mode),
+            "--no-show",
+        ]
+        if not enable_rule_escalation:
+            eval_cmd_parts.append("--no-rule-escalation")
+        render_cli_tip(
+            format_cli_command(eval_cmd_parts),
+            note=t("cli_tip.evaluate_note"),
+            container=controls,
+        )
         with btn_col:
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
-                with st.popover(t("studio.threshold_bounds_btn"), icon=":material/tune:"):
+                with st.popover(
+                    t("studio.threshold_bounds_btn"),
+                    icon=":material/tune:",
+                    help=TERMS["threshold_bounds_popover"],
+                ):
                     s_method = st.segmented_control(
                         t("studio.sigma_method_label"),
                         options=["validation_quantile", "test_far_constrained"],
@@ -153,6 +185,7 @@ def render_evaluation_section(
                             else t("studio.sigma_method_test")
                         ),
                         required=True,
+                        help=TERMS["auto_sigma"],
                         key="bound_sigma_method",
                     )
                     s_bounds = st.slider(
@@ -161,6 +194,7 @@ def render_evaluation_section(
                         max_value=20.0,
                         value=(1.0, 15.0),
                         step=0.1,
+                        help=TERMS["sigma_range"],
                         key="bound_sigma_range",
                     )
                     s_target_far = st.slider(
@@ -169,6 +203,7 @@ def render_evaluation_section(
                         max_value=20.0,
                         value=5.0,
                         step=0.5,
+                        help=TERMS["target_far"],
                         key="bound_sigma_far",
                     )
                 auto_sigma_clicked = st.button(
@@ -406,6 +441,7 @@ def render_evaluation_section(
                     format_func=lambda v: t("studio.sweep_linear") if v == "linear" else t("studio.sweep_log"),
                     required=True,
                     label_visibility="collapsed",
+                    help=TERMS["sweep_sampling"],
                     key="studio_sweep_sampling",
                 )
                 sweep_df = compute_sigma_sweep(
@@ -438,6 +474,7 @@ def render_evaluation_section(
                 ),
                 required=True,
                 label_visibility="collapsed",
+                help=TERMS["table_sort_mode"],
                 key="studio_sort_mode",
             )
             status_opts = ["Anomaly", "False alarm", "Normal"] if metrics["has_labels"] else ["Flagged", "Normal"]
@@ -477,6 +514,21 @@ def render_evaluation_section(
                 filtered_df,
                 hide_index=True,
                 height=380,
+                column_config={
+                    "window_idx": st.column_config.NumberColumn("window_idx", help=TERMS["col_window_idx"]),
+                    "score": st.column_config.NumberColumn("score", help=TERMS["col_score"]),
+                    "percentile_pct": st.column_config.NumberColumn(
+                        "percentile_pct", help=TERMS["anomaly_percentile"]
+                    ),
+                    "tier": st.column_config.TextColumn("tier", help=TERMS["rba_decision"]),
+                    "rule_escalated": st.column_config.CheckboxColumn(
+                        "rule_escalated", help=TERMS["col_rule_escalated"]
+                    ),
+                    "label": st.column_config.NumberColumn("label", help=TERMS["col_label"]),
+                    "flagged": st.column_config.NumberColumn("flagged", help=TERMS["col_flagged"]),
+                    "status": st.column_config.TextColumn("status", help=TERMS["col_status"]),
+                    "top_reasons": st.column_config.TextColumn("top_reasons", help=TERMS["explainability"]),
+                },
                 alt=t("studio.windows_table_alt"),
             )
 
@@ -487,5 +539,6 @@ def render_evaluation_section(
                 file_name=f"rba_lstm_test_windows_sigma_{sigma:.1f}.csv",
                 mime="text/csv",
                 icon=":material/download:",
+                help=TERMS["download_csv"],
             )
 

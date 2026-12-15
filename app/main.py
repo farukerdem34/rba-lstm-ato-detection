@@ -43,7 +43,13 @@ page = st.navigation(
     position="top",
 )
 
+page_help_by_title = {
+    t("nav.data_explorer_title"): t("nav.data_explorer_help"),
+    t("nav.model_studio_title"): t("nav.model_studio_help"),
+    t("nav.siem_simulation_title"): t("nav.siem_simulation_help"),
+}
+
 render_workspace_sidebar()
 
-st.title(page.title, icon=page.icon)
+st.title(page.title, icon=page.icon, help=page_help_by_title.get(page.title))
 page.run()

@@ -17,8 +17,15 @@ from app.utils.artifacts import (
     load_engineered_features,
     load_entity_parquet,
 )
+from app.utils.glossary import TERMS
 from app.utils.i18n import t
-from app.utils.ui import card_header, compute_workflow_state, render_step_progress_bar
+from app.utils.ui import (
+    card_header,
+    compute_workflow_state,
+    format_cli_command,
+    render_cli_tip,
+    render_step_progress_bar,
+)
 from core.features.parsing import normalize_binary_series
 from core.presets import list_presets
 from core.schema import (
@@ -54,11 +61,57 @@ step1_badge = (
     else f":blue-badge[:material/arrow_forward: {t('workflow.current_badge')}]"
 )
 with st.container(border=True):
-    card_header(
+    step1_ctrl = card_header(
         f"1. {t('explorer.register_title')}",
         t("explorer.register_caption"),
         badge=step1_badge,
+        help=TERMS["workflow_step1"],
     )
+    active_reg_mode = st.session_state.get("explorer_reg_mode", "preset")
+    if active_reg_mode == "preset":
+        step1_cli = "\n".join(
+            [
+                format_cli_command(["uv", "run", "python", "-m", "cli", "profile", "presets"]),
+                format_cli_command(
+                    ["uv", "run", "python", "-m", "cli", "pipeline", "register", "--preset", "rba_dataset"]
+                ),
+            ]
+        )
+    else:
+        step1_cli = "\n".join(
+            [
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "pipeline",
+                        "register",
+                        "--source",
+                        "data/events.parquet",
+                        "--dataset-id",
+                        "my_dataset",
+                    ]
+                ),
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "profile",
+                        "inspect",
+                        "--source",
+                        "data/events.parquet",
+                        "--register",
+                    ]
+                ),
+            ]
+        )
+    render_cli_tip(step1_cli, note=t("cli_tip.register_note"), container=step1_ctrl)
 
     registered_ds = discover_dataset_ids(root)
     if registered_ds:
@@ -71,6 +124,7 @@ with st.container(border=True):
             t("workspace.dataset_select_label"),
             options=registered_ds,
             index=cur_idx,
+            help=TERMS["workspace_dataset"],
             key="step1_existing_dataset",
         )
         if chosen_existing != st.session_state.selected_dataset_id:
@@ -92,6 +146,7 @@ with st.container(border=True):
                 default="preset",
                 format_func=lambda k: t(f"explorer.reg_mode_{k}"),
                 required=True,
+                help=TERMS["reg_mode"],
                 key="explorer_reg_mode",
             )
 
@@ -100,18 +155,36 @@ with st.container(border=True):
                     uploaded = st.file_uploader(
                         t("explorer.upload_file_label"),
                         type=["csv", "parquet", "jsonl", "ndjson"],
+                        help=TERMS["upload_file"],
                     )
                     u_c1, u_c2 = st.columns(2)
                     with u_c1:
-                        up_id = st.text_input(t("explorer.dataset_id_label"), value="")
-                        up_ts = st.text_input(t("explorer.override_ts_label"), value="")
+                        up_id = st.text_input(
+                            t("explorer.dataset_id_label"),
+                            value="",
+                            help=TERMS["dataset_id"],
+                        )
+                        up_ts = st.text_input(
+                            t("explorer.override_ts_label"),
+                            value="",
+                            help=TERMS["override_ts"],
+                        )
                     with u_c2:
-                        up_entity = st.text_input(t("explorer.override_entity_label"), value="")
-                        up_label = st.text_input(t("explorer.override_label_label"), value="")
+                        up_entity = st.text_input(
+                            t("explorer.override_entity_label"),
+                            value="",
+                            help=TERMS["override_entity"],
+                        )
+                        up_label = st.text_input(
+                            t("explorer.override_label_label"),
+                            value="",
+                            help=TERMS["override_label"],
+                        )
                     up_submit = st.form_submit_button(
                         t("explorer.register_btn"),
                         type="primary",
                         icon=":material/upload_file:",
+                        help=TERMS["register_btn"],
                         width="stretch",
                     )
                 if up_submit:
@@ -147,18 +220,40 @@ with st.container(border=True):
                     local_path = st.text_input(
                         t("explorer.local_path_label"),
                         placeholder="data/events.parquet or logs/*.jsonl",
+                        help=TERMS["local_path"],
                     )
                     l_c1, l_c2 = st.columns(2)
                     with l_c1:
-                        loc_id = st.text_input(t("explorer.dataset_id_label"), value="", key="loc_ds_id")
-                        loc_ts = st.text_input(t("explorer.override_ts_label"), value="", key="loc_ts")
+                        loc_id = st.text_input(
+                            t("explorer.dataset_id_label"),
+                            value="",
+                            help=TERMS["dataset_id"],
+                            key="loc_ds_id",
+                        )
+                        loc_ts = st.text_input(
+                            t("explorer.override_ts_label"),
+                            value="",
+                            help=TERMS["override_ts"],
+                            key="loc_ts",
+                        )
                     with l_c2:
-                        loc_entity = st.text_input(t("explorer.override_entity_label"), value="", key="loc_ent")
-                        loc_label = st.text_input(t("explorer.override_label_label"), value="", key="loc_lbl")
+                        loc_entity = st.text_input(
+                            t("explorer.override_entity_label"),
+                            value="",
+                            help=TERMS["override_entity"],
+                            key="loc_ent",
+                        )
+                        loc_label = st.text_input(
+                            t("explorer.override_label_label"),
+                            value="",
+                            help=TERMS["override_label"],
+                            key="loc_lbl",
+                        )
                     loc_submit = st.form_submit_button(
                         t("explorer.register_btn"),
                         type="primary",
                         icon=":material/folder_open:",
+                        help=TERMS["register_btn"],
                         width="stretch",
                     )
                 if loc_submit:
@@ -184,21 +279,28 @@ with st.container(border=True):
                 with st.form("register_preset_form"):
                     p_c1, p_c2 = st.columns(2)
                     with p_c1:
-                        preset_name = st.selectbox(t("explorer.preset_select_label"), options=list_presets())
+                        preset_name = st.selectbox(
+                            t("explorer.preset_select_label"),
+                            options=list_presets(),
+                            help=TERMS["preset_select"],
+                        )
                     with p_c2:
                         preset_id = st.text_input(
                             t("explorer.dataset_id_label"),
                             placeholder="Leave blank to use preset name",
+                            help=TERMS["dataset_id"],
                             key="preset_ds_id",
                         )
                     preset_source = st.text_input(
                         t("explorer.optional_source_label"),
                         placeholder="Optional local CSV/Parquet/JSONL path",
+                        help=TERMS["optional_source"],
                     )
                     preset_submit = st.form_submit_button(
                         t("explorer.register_btn"),
                         type="primary",
                         icon=":material/add_box:",
+                        help=TERMS["register_btn"],
                         width="stretch",
                     )
                 if preset_submit:
@@ -234,16 +336,47 @@ step2_badge = (
     )
 )
 with st.container(border=True):
-    card_header(
+    step2_ctrl = card_header(
         f"2. {t('explorer.editor_title')}",
         t("explorer.editor_caption"),
         badge=step2_badge,
+        help=TERMS["workflow_step2"],
     )
     if not wf["step1_done"] or wf["profile"] is None:
         st.info(t("workflow.locked_step2"), icon=":material/lock:")
     else:
         prof = wf["profile"]
         edit_ds = prof.profile_id
+        step2_cmds: list[str] = []
+        if prof.source is not None and prof.source.path:
+            step2_cmds.append(
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "profile",
+                        "inspect",
+                        "--source",
+                        prof.source.path,
+                        "--dataset-id",
+                        edit_ds,
+                        "--register",
+                    ]
+                )
+            )
+        elif edit_ds in list_presets():
+            step2_cmds.append(
+                format_cli_command(
+                    ["uv", "run", "python", "-m", "cli", "profile", "presets", "--show", edit_ds]
+                )
+            )
+        step2_cmds.append(
+            format_cli_command(["uv", "run", "python", "-m", "cli", "pipeline", "status", "--dataset-id", edit_ds])
+        )
+        render_cli_tip("\n".join(step2_cmds), note=t("cli_tip.profile_note"), container=step2_ctrl)
         prof_exp = st.expander(
             t("workflow.edit_profile_expander", dataset_id=edit_ds, schema_hash=prof.schema_hash()),
             expanded=not wf["step2_done"],
@@ -253,12 +386,18 @@ with st.container(border=True):
             with prof_exp:
                 meta_c1, meta_c2, meta_c3 = st.columns(3)
                 with meta_c1:
-                    new_name = st.text_input(t("explorer.profile_name_label"), value=prof.name, key=f"pname_{edit_ds}")
+                    new_name = st.text_input(
+                        t("explorer.profile_name_label"),
+                        value=prof.name,
+                        help=TERMS["profile_name"],
+                        key=f"pname_{edit_ds}",
+                    )
                 with meta_c2:
                     new_split = st.selectbox(
                         t("explorer.split_policy_label"),
                         options=sorted(VALID_SPLIT_POLICIES),
                         index=sorted(VALID_SPLIT_POLICIES).index(prof.split_policy),
+                        help=TERMS["split_policy"],
                         key=f"psplit_{edit_ds}",
                     )
                 with meta_c3:
@@ -267,6 +406,7 @@ with st.container(border=True):
                         options=sorted(VALID_FEATURE_PACKS),
                         default=list(prof.feature_packs),
                         selection_mode="multi",
+                        help=TERMS["feature_packs"],
                         key=f"ppacks_{edit_ds}",
                     )
 
@@ -277,14 +417,20 @@ with st.container(border=True):
                     col_df,
                     hide_index=True,
                     column_config={
-                        "name": st.column_config.TextColumn("Column", disabled=True),
-                        "dtype": st.column_config.SelectboxColumn("Dtype", options=sorted(VALID_COLUMN_DTYPES)),
-                        "role": st.column_config.SelectboxColumn("Semantic role", options=sorted(VALID_SEMANTIC_ROLES)),
-                        "embed": st.column_config.CheckboxColumn("Embed"),
-                        "track_novelty": st.column_config.CheckboxColumn("Novelty"),
-                        "track_change": st.column_config.CheckboxColumn("Changed"),
-                        "distinct_24h": st.column_config.CheckboxColumn("Distinct 24h"),
-                        "log_scale": st.column_config.CheckboxColumn("Log1p"),
+                        "name": st.column_config.TextColumn("Column", disabled=True, help=TERMS["col_name"]),
+                        "dtype": st.column_config.SelectboxColumn(
+                            "Dtype", options=sorted(VALID_COLUMN_DTYPES), help=TERMS["col_dtype"]
+                        ),
+                        "role": st.column_config.SelectboxColumn(
+                            "Semantic role", options=sorted(VALID_SEMANTIC_ROLES), help=TERMS["col_role"]
+                        ),
+                        "embed": st.column_config.CheckboxColumn("Embed", help=TERMS["col_embed"]),
+                        "track_novelty": st.column_config.CheckboxColumn("Novelty", help=TERMS["col_track_novelty"]),
+                        "track_change": st.column_config.CheckboxColumn("Changed", help=TERMS["col_track_change"]),
+                        "distinct_24h": st.column_config.CheckboxColumn(
+                            "Distinct 24h", help=TERMS["col_distinct_24h"]
+                        ),
+                        "log_scale": st.column_config.CheckboxColumn("Log1p", help=TERMS["col_log_scale"]),
                     },
                     key=f"col_editor_{edit_ds}",
                     alt="Editable column dtypes, semantic roles, and feature flags for the active DatasetProfile",
@@ -311,16 +457,46 @@ with st.container(border=True):
                             )
                         rc1, rc2, rc3, rc4, rc5 = st.columns(5, vertical_alignment="bottom")
                         with rc1:
-                            r_id = st.text_input("Rule ID", value="custom_rule_1", key=f"rid_{edit_ds}")
+                            r_id = st.text_input(
+                                "Rule ID",
+                                value="custom_rule_1",
+                                help=TERMS["rule_id"],
+                                key=f"rid_{edit_ds}",
+                            )
                         with rc2:
-                            r_feat = st.text_input("Feature", value="causal_z_amount", key=f"rfeat_{edit_ds}")
+                            r_feat = st.text_input(
+                                "Feature",
+                                value="causal_z_amount",
+                                help=TERMS["rule_feature"],
+                                key=f"rfeat_{edit_ds}",
+                            )
                         with rc3:
-                            r_op = st.selectbox("Op", options=sorted(VALID_RULE_OPS), key=f"rop_{edit_ds}")
+                            r_op = st.selectbox(
+                                "Op",
+                                options=sorted(VALID_RULE_OPS),
+                                help=TERMS["rule_op"],
+                                key=f"rop_{edit_ds}",
+                            )
                         with rc4:
-                            r_val = st.number_input("Value", value=3.0, key=f"rval_{edit_ds}")
+                            r_val = st.number_input(
+                                "Value",
+                                value=3.0,
+                                help=TERMS["rule_value"],
+                                key=f"rval_{edit_ds}",
+                            )
                         with rc5:
-                            r_tier = st.selectbox("Tier", options=sorted(VALID_RULE_TIERS), key=f"rtier_{edit_ds}")
-                        if st.button(t("explorer.add_rule_btn"), icon=":material/add:", key=f"add_rule_{edit_ds}"):
+                            r_tier = st.selectbox(
+                                "Tier",
+                                options=sorted(VALID_RULE_TIERS),
+                                help=TERMS["rule_tier"],
+                                key=f"rtier_{edit_ds}",
+                            )
+                        if st.button(
+                            t("explorer.add_rule_btn"),
+                            icon=":material/add:",
+                            help=TERMS["add_rule_btn"],
+                            key=f"add_rule_{edit_ds}",
+                        ):
                             try:
                                 new_rule = CustomRuleSpec(
                                     rule_id=slugify_name(r_id),
@@ -339,6 +515,7 @@ with st.container(border=True):
                     t("explorer.save_profile_btn"),
                     type="primary",
                     icon=":material/save:",
+                    help=TERMS["save_profile_btn"],
                     width="stretch",
                     key=f"save_prof_{edit_ds}",
                 ):
@@ -402,16 +579,53 @@ step3_badge = (
     )
 )
 with st.container(border=True):
-    card_header(
+    step3_ctrl = card_header(
         f"3. {t('explorer.extract_title')}",
         t("explorer.extract_caption"),
         badge=step3_badge,
+        help=TERMS["workflow_step3"],
     )
     if not wf["step2_done"] or wf["profile"] is None:
         st.info(t("workflow.locked_step3"), icon=":material/lock:")
     else:
         prof = wf["profile"]
         ext_ds = prof.profile_id
+        step3_cli_cmds = [
+            format_cli_command(
+                [
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "cli",
+                    "pipeline",
+                    "entities",
+                    "--dataset-id",
+                    ext_ds,
+                    "--min-events",
+                    "20",
+                    "--top-k",
+                    "25",
+                ]
+            ),
+            format_cli_command(
+                [
+                    "uv",
+                    "run",
+                    "python",
+                    "-m",
+                    "cli",
+                    "extract",
+                    "--profile",
+                    ext_ds,
+                    "--entity-id",
+                    str(st.session_state.get("extract_entity_pick") or "<entity_id>"),
+                    "--output-dir",
+                    "data",
+                ]
+            ),
+        ]
+        render_cli_tip("\n".join(step3_cli_cmds), note=t("cli_tip.extract_note"), container=step3_ctrl)
         if prof.source is None:
             st.info(t("workflow.no_source_use_step4"), icon=":material/science:")
         else:
@@ -424,16 +638,34 @@ with st.container(border=True):
                 with ext_exp:
                     ec1, ec2, ec3 = st.columns(3, vertical_alignment="bottom")
                     with ec1:
-                        min_ev = st.number_input(t("explorer.min_events_label"), min_value=1, max_value=10000, value=20)
+                        min_ev = st.number_input(
+                            t("explorer.min_events_label"),
+                            min_value=1,
+                            max_value=10000,
+                            value=20,
+                            help=TERMS["min_events"],
+                        )
                     with ec2:
-                        top_k = st.number_input(t("explorer.top_k_label"), min_value=1, max_value=200, value=25)
+                        top_k = st.number_input(
+                            t("explorer.top_k_label"),
+                            min_value=1,
+                            max_value=200,
+                            value=25,
+                            help=TERMS["top_k"],
+                        )
                     with ec3:
                         req_pos = st.toggle(
                             t("explorer.require_positive_label"),
                             value=bool(prof.label_col),
                             disabled=prof.label_col is None,
+                            help=TERMS["require_positive_label"],
                         )
-                    if st.button(t("explorer.scan_entities_btn"), icon=":material/search:", key="btn_scan_entities"):
+                    if st.button(
+                        t("explorer.scan_entities_btn"),
+                        icon=":material/search:",
+                        help=TERMS["scan_entities_btn"],
+                        key="btn_scan_entities",
+                    ):
                         try:
                             with st.spinner(t("explorer.scanning_spinner")):
                                 cand_df = load_candidate_entities(
@@ -460,6 +692,7 @@ with st.container(border=True):
                             picked_ent = st.selectbox(
                                 t("explorer.choose_entity_label"),
                                 options=ent_options,
+                                help=TERMS["choose_entity"],
                                 key="extract_entity_pick",
                             )
                         with pick_c2:
@@ -467,6 +700,7 @@ with st.container(border=True):
                                 t("explorer.extract_btn"),
                                 type="primary",
                                 icon=":material/download:",
+                                help=TERMS["extract_btn"],
                                 width="stretch",
                                 key="btn_do_extract",
                             ):
@@ -491,15 +725,45 @@ step4_badge = (
     else f":gray-badge[:material/lock: {t('workflow.locked_badge')}]"
 )
 with st.container(border=True):
-    card_header(
+    step4_ctrl = card_header(
         f"4. {t('explorer.synth_title')} ({t('workflow.optional_badge')})",
         t("explorer.synth_caption"),
         badge=step4_badge,
+        help=TERMS["workflow_step4"],
     )
     if not wf["step2_done"] or wf["profile"] is None:
         st.info(t("workflow.locked_step3"), icon=":material/lock:")
     else:
         prof = wf["profile"]
+        avail_scens = available_synthetic_scenarios(prof)
+        default_scen = avail_scens[0] if avail_scens else "impossible_travel"
+        step4_cli = format_cli_command(
+            [
+                "uv",
+                "run",
+                "python",
+                "-m",
+                "cli",
+                "synthetic",
+                "--profile",
+                prof.profile_id,
+                "--entity-id",
+                "synth_01",
+                "--num-events",
+                "300",
+                "--scenario",
+                default_scen,
+                "--synthesizer",
+                str(SYNTHESIZER_CHOICES[0]),
+                "--seed",
+                "42",
+                "--epochs",
+                "30",
+                "--output-dir",
+                "data",
+            ]
+        )
+        render_cli_tip(step4_cli, note=t("cli_tip.synth_note"), container=step4_ctrl)
         synth_exp = st.expander(
             t("workflow.synth_expander"),
             expanded=(not wf["step3_done"] and prof.source is None),
@@ -507,22 +771,52 @@ with st.container(border=True):
         )
         if synth_exp.open:
             with synth_exp:
-                avail_scens = available_synthetic_scenarios(prof)
                 with st.form("synth_generate_form"):
                     sc1, sc2, sc3 = st.columns(3)
                     with sc1:
-                        s_entity = st.text_input(t("explorer.synth_entity_id_label"), value="synth_01")
-                        s_num = st.number_input(t("explorer.synth_num_events_label"), min_value=60, max_value=5000, value=300)
+                        s_entity = st.text_input(
+                            t("explorer.synth_entity_id_label"),
+                            value="synth_01",
+                            help=TERMS["synth_entity_id"],
+                        )
+                        s_num = st.number_input(
+                            t("explorer.synth_num_events_label"),
+                            min_value=60,
+                            max_value=5000,
+                            value=300,
+                            help=TERMS["synth_num_events"],
+                        )
                     with sc2:
-                        s_scen = st.selectbox(t("explorer.synth_scenario_label"), options=avail_scens)
-                        s_model = st.selectbox(t("explorer.synth_model_label"), options=list(SYNTHESIZER_CHOICES))
+                        s_scen = st.selectbox(
+                            t("explorer.synth_scenario_label"),
+                            options=avail_scens,
+                            help=TERMS["ato_scenario"],
+                        )
+                        s_model = st.selectbox(
+                            t("explorer.synth_model_label"),
+                            options=list(SYNTHESIZER_CHOICES),
+                            help=TERMS["sdv_synthesizer"],
+                        )
                     with sc3:
-                        s_seed = st.number_input("Seed", min_value=0, max_value=99999, value=42)
-                        s_epochs = st.number_input("SDV epochs", min_value=10, max_value=200, value=30)
+                        s_seed = st.number_input(
+                            "Seed",
+                            min_value=0,
+                            max_value=99999,
+                            value=42,
+                            help=TERMS["seed"],
+                        )
+                        s_epochs = st.number_input(
+                            "SDV epochs",
+                            min_value=10,
+                            max_value=200,
+                            value=30,
+                            help=TERMS["sdv_epochs"],
+                        )
                     s_submit = st.form_submit_button(
                         t("explorer.synth_generate_btn"),
                         type="primary",
                         icon=":material/science:",
+                        help=TERMS["synth_generate_btn"],
                         width="stretch",
                     )
                 if s_submit:
@@ -568,16 +862,53 @@ step5_badge = (
     else f":gray-badge[:material/lock: {t('workflow.locked_badge')}]"
 )
 with st.container(border=True):
-    card_header(
+    step5_ctrl = card_header(
         f"5. {t('explorer.preview_title')}",
         t("explorer.preview_caption"),
         badge=step5_badge,
+        help=TERMS["workflow_step5"],
     )
     if not wf["step5_done"] or wf["profile"] is None or wf["workspace"] is None:
         st.info(t("workflow.locked_step5"), icon=":material/lock:")
     else:
         active_prof = wf["profile"]
         ds_id = active_prof.profile_id
+        step5_cli = "\n".join(
+            [
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "pipeline",
+                        "status",
+                        "--dataset-id",
+                        ds_id,
+                        "--entity-id",
+                        str(wf["entity_slug"]),
+                    ]
+                ),
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "pipeline",
+                        "run",
+                        "--dataset-id",
+                        ds_id,
+                        "--entity-id",
+                        str(wf["entity_slug"]),
+                        "--autotune-preprocess",
+                    ]
+                ),
+            ]
+        )
+        render_cli_tip(step5_cli, note=t("cli_tip.preview_note"), container=step5_ctrl)
         entities = discover_entity_slugs(ds_id, root)
         if len(entities) > 1:
             e_idx = entities.index(wf["entity_slug"]) if wf["entity_slug"] in entities else 0
@@ -585,6 +916,7 @@ with st.container(border=True):
                 t("workspace.entity_select_label"),
                 options=entities,
                 index=e_idx,
+                help=TERMS["workspace_entity"],
                 key="step5_entity_switch",
             )
             if picked != st.session_state.selected_entity_slug:
@@ -594,21 +926,46 @@ with st.container(border=True):
         active_ws = wf["workspace"]
         raw_df = load_entity_parquet(active_ws.events_path)
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric(t("explorer.metric_rows"), f"{raw_df.height}", border=True, height="stretch")
-        k2.metric(t("explorer.metric_cols"), f"{raw_df.width}", border=True, height="stretch")
+        k1.metric(
+            t("explorer.metric_rows"),
+            f"{raw_df.height}",
+            help=TERMS["explorer_metric_rows"],
+            border=True,
+            height="stretch",
+        )
+        k2.metric(
+            t("explorer.metric_cols"),
+            f"{raw_df.width}",
+            help=TERMS["explorer_metric_cols"],
+            border=True,
+            height="stretch",
+        )
         k3.metric(
             t("explorer.metric_packs"),
             str(len(active_prof.active_semantic_packs())),
             delta=", ".join(active_prof.active_semantic_packs()) or "generic",
             delta_color="off",
+            help=TERMS["feature_packs"],
             border=True,
             height="stretch",
         )
         if active_prof.label_col and active_prof.label_col in raw_df.columns:
             anom_cnt = int(normalize_binary_series(raw_df[active_prof.label_col]).sum())
-            k4.metric(t("explorer.metric_anomalies"), f"{anom_cnt}", border=True, height="stretch")
+            k4.metric(
+                t("explorer.metric_anomalies"),
+                f"{anom_cnt}",
+                help=TERMS["explorer_metric_anomalies"],
+                border=True,
+                height="stretch",
+            )
         else:
-            k4.metric(t("explorer.metric_anomalies"), "Unlabeled", border=True, height="stretch")
+            k4.metric(
+                t("explorer.metric_anomalies"),
+                "Unlabeled",
+                help=TERMS["explorer_metric_anomalies"],
+                border=True,
+                height="stretch",
+            )
 
         view_mode = st.segmented_control(
             t("explorer.preview_mode_label"),
@@ -616,6 +973,7 @@ with st.container(border=True):
             default="raw",
             format_func=lambda k: t(f"explorer.preview_mode_{k}"),
             required=True,
+            help=TERMS["causal_features"],
             key="explorer_preview_mode",
         )
         if view_mode == "raw":
@@ -627,7 +985,10 @@ with st.container(border=True):
             )
         else:
             feat_df, num_cols, cat_cols = load_engineered_features(active_ws.events_path, active_prof)
-            st.caption(f"Numeric features: {len(num_cols)} · Embedded categoricals: {len(cat_cols)}")
+            st.caption(
+                f"Numeric features: {len(num_cols)} · Embedded categoricals: {len(cat_cols)}",
+                help=TERMS["causal_features"],
+            )
             st.dataframe(
                 feat_df.select([active_prof.timestamp_col, *num_cols[:20], *cat_cols]).head(200).to_pandas(),
                 hide_index=True,
@@ -648,6 +1009,7 @@ with st.container(border=True):
         f"6. {t('workflow.step6_title')}",
         t("workflow.step6_caption"),
         badge=step6_badge,
+        help=TERMS["workflow_step6"],
     )
     if not wf["step6_ready"]:
         st.info(t("workflow.locked_step6"), icon=":material/lock:")
@@ -655,24 +1017,26 @@ with st.container(border=True):
         l_col, r_col = st.columns(2)
         with l_col:
             with st.container(border=True):
-                st.markdown(f"**{t('nav.model_studio_title')}**")
+                st.markdown(f"**{t('nav.model_studio_title')}**", help=t("nav.model_studio_help"))
                 st.caption(t("nav.model_studio_help"))
                 if st.button(
                     t("workflow.open_model_studio_btn"),
                     type="primary",
                     icon=":material/shield:",
+                    help=t("nav.model_studio_help"),
                     width="stretch",
                     key="step6_go_model",
                 ):
                     st.switch_page("app_pages/model_studio.py")
         with r_col:
             with st.container(border=True):
-                st.markdown(f"**{t('nav.siem_simulation_title')}**")
+                st.markdown(f"**{t('nav.siem_simulation_title')}**", help=t("nav.siem_simulation_help"))
                 st.caption(t("nav.siem_simulation_help"))
                 if st.button(
                     t("workflow.open_siem_btn"),
                     type="primary",
                     icon=":material/stream:",
+                    help=t("nav.siem_simulation_help"),
                     width="stretch",
                     key="step6_go_siem",
                 ):

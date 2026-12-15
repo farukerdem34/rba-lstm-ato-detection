@@ -15,7 +15,7 @@ from app.utils.artifacts import (
 )
 from app.utils.glossary import TERMS
 from app.utils.i18n import t
-from app.utils.ui import card_header
+from app.utils.ui import card_header, format_cli_command, render_cli_tip
 from core.autotune import suggest_preprocess_params
 from core.preprocess import run_preprocessing
 from core.schema import DatasetProfile
@@ -29,7 +29,7 @@ def render_preprocess_card(
 ) -> None:
     """Render leakage-free preprocessing auto-suggest, form, and processed tensor summary."""
     with st.container(border=True):
-        card_header(
+        prep_ctrl = card_header(
             t("studio.prep_title"),
             t("studio.prep_caption"),
             help=TERMS["data_leakage"],
@@ -37,24 +37,51 @@ def render_preprocess_card(
         st.caption(t("studio.selected_input", path=selected_parquet))
 
         with st.container(horizontal=True, vertical_alignment="center"):
-            with st.popover(t("studio.auto_bounds_btn"), icon=":material/tune:"):
-                b_seq = st.slider(t("studio.bound_seq_len"), 3, 40, (5, 20), key="bound_seq_len")
-                b_buf = st.slider(t("studio.bound_test_buffer"), 10, 150, (15, 60), key="bound_test_buffer")
+            with st.popover(
+                t("studio.auto_bounds_btn"),
+                icon=":material/tune:",
+                help=TERMS["auto_bounds_popover"],
+            ):
+                b_seq = st.slider(
+                    t("studio.bound_seq_len"),
+                    3,
+                    40,
+                    (5, 20),
+                    help=TERMS["seq_len"],
+                    key="bound_seq_len",
+                )
+                b_buf = st.slider(
+                    t("studio.bound_test_buffer"),
+                    10,
+                    150,
+                    (15, 60),
+                    help=TERMS["test_buffer"],
+                    key="bound_test_buffer",
+                )
                 b_ratio = st.slider(
                     t("studio.bound_train_ratio"),
                     0.50,
                     0.90,
                     (0.65, 0.85),
                     step=0.05,
+                    help=TERMS["train_ratio"],
                     key="bound_train_ratio",
                 )
-                b_fail = st.slider(t("studio.bound_fail_window"), 2, 20, (3, 10), key="bound_fail_window")
+                b_fail = st.slider(
+                    t("studio.bound_fail_window"),
+                    2,
+                    20,
+                    (3, 10),
+                    help=TERMS["fail_window"],
+                    key="bound_fail_window",
+                )
                 b_fast = st.slider(
                     t("studio.bound_fast_switch"),
                     600,
                     28800,
                     (1800, 14400),
                     step=300,
+                    help=TERMS["fast_switch_sec"],
                     key="bound_fast_switch",
                 )
                 b_min_val = st.number_input(
@@ -62,6 +89,7 @@ def render_preprocess_card(
                     min_value=5,
                     max_value=100,
                     value=15,
+                    help=TERMS["bound_min_val"],
                     key="bound_min_val",
                 )
 
@@ -164,8 +192,37 @@ def render_preprocess_card(
                 t("studio.run_prep_btn"),
                 type="primary",
                 icon=":material/tune:",
+                help=TERMS["run_prep_btn"],
                 width="stretch",
             )
+
+        prep_cli = format_cli_command(
+            [
+                "uv",
+                "run",
+                "python",
+                "-m",
+                "cli",
+                "preprocess",
+                "--input-parquet",
+                selected_parquet,
+                "--profile",
+                profile.profile_id,
+                "--output-dir",
+                processed_dir,
+                "--seq-len",
+                str(int(seq_len)),
+                "--train-ratio",
+                f"{float(train_ratio):.2f}",
+                "--test-buffer",
+                str(int(test_buffer)),
+                "--fail-window",
+                str(int(fail_window)),
+                "--fast-switch-sec",
+                str(int(fast_switch_sec)),
+            ]
+        )
+        render_cli_tip(prep_cli, note=t("cli_tip.preprocess_note"), container=prep_ctrl)
 
         if run_prep:
             if test_buffer < seq_len:
@@ -217,7 +274,7 @@ def render_preprocess_card(
             meta = load_processed_meta(processed_dir)
             wc = meta.get("window_counts", {})
             src_name = os.path.basename(meta.get("input_parquet", t("common.unknown")))
-            st.markdown(t("studio.processed_tensors_heading"))
+            st.markdown(t("studio.processed_tensors_heading"), help=TERMS["processed_tensors"])
             st.table(
                 pd.DataFrame(
                     [
