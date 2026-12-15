@@ -5,21 +5,49 @@ description = "Behavioral Account Takeover detection on single-user login histor
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "kagglehub>=1.0.0",
     "numpy>=2.0.0",
-    "pandas>=2.2.0",
-    "polars>=1.20.0",
-    "pyarrow>=18.0.0",
     "scikit-learn>=1.6.0",
-    "sdv>=2.2.0",
-    "streamlit>=1.57.0",
     "torch>=2.5.0",
 ]
 
 [project.optional-dependencies]
+research = [
+    "polars>=1.20.0",
+    "pyarrow>=18.0.0",
+    "pandas>=2.2.0",
+    "kagglehub>=1.0.0",
+    "sdv>=2.2.0",
+]
+app = [
+    "streamlit>=1.57.0",
+    "rba-lstm[research]",
+]
 plot = [
     "matplotlib>=3.10.0",
 ]
+elastic = [
+    "elasticsearch>=8.15.0",
+]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+all = [
+    "rba-lstm[research,app,plot,elastic,api]",
+]
+
+[project.scripts]
+rba-lstm = "cli.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["core", "cli"]
+
+[tool.uv]
+default-groups = ["dev"]
 
 [dependency-groups]
 dev = [
