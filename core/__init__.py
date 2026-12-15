@@ -20,9 +20,7 @@ from core.evaluate import (
 )
 from core.extract import (
     extract_entity_events,
-    list_all_entity_ids,
     list_candidate_entities,
-    select_random_entity_id,
 )
 from core.features import CausalStreamState, FeatureEngine, FeaturePlan
 from core.model import LSTMAutoencoder, RBADataset
@@ -64,7 +62,6 @@ __all__ = [
     "extract_entity_events",
     "find_optimal_sigma",
     "get_preset",
-    "list_all_entity_ids",
     "list_candidate_entities",
     "list_presets",
     "open_lazy_frame",
@@ -73,7 +70,6 @@ __all__ = [
     "run_full_evaluation",
     "run_preprocessing",
     "save_anomaly_plot",
-    "select_random_entity_id",
     "suggest_preprocess_params",
     "train_model",
     "tune_model_hyperparams",

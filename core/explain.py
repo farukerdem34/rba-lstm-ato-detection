@@ -125,13 +125,8 @@ def feature_reason_text(feature_name: str, *, lang: str = "en") -> str:
     return f"'{feature_name}' özelliğinde beklenmedik sapma" if is_tr else f"Unexpected deviation in '{feature_name}'"
 
 
-def load_scaler(data_dir: str) -> StandardScaler | None:
-    """Reconstruct the Train-fitted StandardScaler safely from meta.json (no pickle)."""
-    meta_path = os.path.join(data_dir, "meta.json")
-    if not os.path.isfile(meta_path):
-        return None
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
+def scaler_from_meta(meta: dict[str, Any]) -> StandardScaler | None:
+    """Reconstruct a Train/warmup-fitted StandardScaler safely from metadata JSON (no pickle)."""
     mean = meta.get("scaler_mean")
     scale = meta.get("scaler_scale")
     if mean is None or scale is None:
@@ -139,9 +134,23 @@ def load_scaler(data_dir: str) -> StandardScaler | None:
     scaler = StandardScaler()
     scaler.mean_ = np.asarray(mean, dtype=np.float64)
     scaler.scale_ = np.asarray(scale, dtype=np.float64)
-    scaler.var_ = scaler.scale_ ** 2
+    scaler.var_ = (
+        np.asarray(meta["scaler_var"], dtype=np.float64)
+        if meta.get("scaler_var") is not None
+        else scaler.scale_ ** 2
+    )
     scaler.n_features_in_ = int(len(scaler.mean_))
     return scaler
+
+
+def load_scaler(data_dir: str) -> StandardScaler | None:
+    """Reconstruct the Train-fitted StandardScaler safely from meta.json (no pickle)."""
+    meta_path = os.path.join(data_dir, "meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    with open(meta_path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    return scaler_from_meta(meta)
 
 
 def explain_window(

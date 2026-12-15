@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
 
-import numpy as np
 import polars as pl
 
 from core.connectors import SourceConnector, open_lazy_frame
@@ -92,41 +90,6 @@ def list_candidate_entities(
     if top_k is not None:
         query = query.limit(int(top_k))
     return query.collect()
-
-
-def list_all_entity_ids(
-    source: str | SourceSpec | SourceConnector | None,
-    profile: DatasetProfile,
-) -> pl.Series:
-    """Return all distinct non-null entity IDs as strings."""
-    if profile.entity_col is None:
-        return pl.Series("entity_id", ["default"], dtype=pl.String)
-    lf = _resolve_source(source, profile)
-    return (
-        lf.select(pl.col(profile.entity_col).drop_nulls().cast(pl.String).unique().alias("entity_id"))
-        .collect()
-        .get_column("entity_id")
-    )
-
-
-def select_random_entity_id(
-    source: str | SourceSpec | SourceConnector | None,
-    profile: DatasetProfile,
-    *,
-    seed: int | None = None,
-    entity_ids: pl.Series | np.ndarray | Sequence[str] | None = None,
-) -> str:
-    """Select one reproducible random entity ID from the source."""
-    if entity_ids is None:
-        ids = sorted(str(x) for x in list_all_entity_ids(source, profile).to_list())
-    elif isinstance(entity_ids, pl.Series):
-        ids = sorted(str(x) for x in entity_ids.to_list())
-    else:
-        ids = sorted(str(x) for x in entity_ids)
-    if not ids:
-        raise ValueError("No valid entity IDs found in source.")
-    rng = np.random.default_rng(seed)
-    return str(ids[int(rng.integers(0, len(ids)))])
 
 
 def sanitize_entity_slug(entity_id: str) -> str:

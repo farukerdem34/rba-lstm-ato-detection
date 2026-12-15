@@ -231,68 +231,6 @@ def card_header(
         )
 
 
-def render_workspace_selector(
-    key_prefix: str,
-) -> tuple[str | None, str | None, DatasetProfile | None, EntityWorkspace | None]:
-    """Render Dataset + Entity selectors bound to session_state and return resolved workspace."""
-    root = st.session_state.artifacts_root
-    datasets = discover_dataset_ids(root)
-    if not datasets:
-        st.session_state.selected_dataset_id = None
-        st.session_state.selected_entity_slug = None
-        return None, None, None, None
-
-    mgr = get_pipeline_manager(root)
-    ds_idx = (
-        datasets.index(st.session_state.selected_dataset_id)
-        if st.session_state.selected_dataset_id in datasets
-        else 0
-    )
-
-    c1, c2 = st.columns(2)
-    with c1:
-        chosen_ds = st.selectbox(
-            t("workspace.dataset_select_label"),
-            options=datasets,
-            index=ds_idx,
-            help=TERMS["workspace_dataset"],
-            key=f"{key_prefix}_dataset",
-        )
-    st.session_state.selected_dataset_id = chosen_ds
-    profile = mgr.load_profile(chosen_ds)
-
-    entities = discover_entity_slugs(chosen_ds, root)
-    with c2:
-        if not entities:
-            st.selectbox(
-                t("workspace.entity_select_label"),
-                options=[],
-                index=None,
-                placeholder=t("workspace.no_entity_placeholder"),
-                disabled=True,
-                help=TERMS["workspace_entity"],
-                key=f"{key_prefix}_entity_empty",
-            )
-            st.session_state.selected_entity_slug = None
-            return chosen_ds, None, profile, None
-
-        ent_idx = (
-            entities.index(st.session_state.selected_entity_slug)
-            if st.session_state.selected_entity_slug in entities
-            else 0
-        )
-        chosen_ent = st.selectbox(
-            t("workspace.entity_select_label"),
-            options=entities,
-            index=ent_idx,
-            help=TERMS["workspace_entity"],
-            key=f"{key_prefix}_entity",
-        )
-    st.session_state.selected_entity_slug = chosen_ent
-    ws = mgr.workspace(chosen_ds, chosen_ent)
-    return chosen_ds, chosen_ent, profile, ws
-
-
 def _status_row(
     label: str,
     ready: bool,

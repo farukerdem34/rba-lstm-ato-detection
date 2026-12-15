@@ -153,9 +153,6 @@ class PipelineManager:
             require_positive_label=require_positive_label,
         )
 
-    def list_extracted_entities(self, dataset_id: str) -> list[str]:
-        return discover_entity_slugs(dataset_id, self.root_dir)
-
     def extract_entity(
         self,
         dataset_id: str,

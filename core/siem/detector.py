@@ -19,11 +19,11 @@ from sklearn.preprocessing import StandardScaler
 
 from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
-from core.explain import explain_window
+from core.explain import explain_window, scaler_from_meta
+from core.features import FeatureEngine
 from core.model import LSTMAutoencoder
 from core.preprocess import build_features, load_sorted_entity_parquet
 from core.schema import DatasetProfile
-from core.siem.features import StreamFeatureState
 from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert
 from core.train import _fit_mahalanobis_stats
 
@@ -108,15 +108,6 @@ def load_siem_meta(siem_dir: str) -> dict[str, Any]:
         return json.load(f)
 
 
-def _scaler_from_meta(meta: dict[str, Any]) -> StandardScaler:
-    scaler = StandardScaler()
-    scaler.mean_ = np.asarray(meta["scaler_mean"], dtype=np.float64)
-    scaler.scale_ = np.asarray(meta["scaler_scale"], dtype=np.float64)
-    scaler.var_ = np.asarray(meta["scaler_var"], dtype=np.float64)
-    scaler.n_features_in_ = len(scaler.mean_)
-    return scaler
-
-
 class StreamingDetector:
     """Prequential online-learning LSTM/GRU detector driven by DatasetProfile."""
 
@@ -159,7 +150,10 @@ class StreamingDetector:
         self.warmup_events: int = max(1, int(self.meta.get("warmup_events", 30)))
         self.fail_window: int = int(self.meta.get("fail_window", 5))
         self.fast_switch_sec: int = int(self.meta.get("fast_switch_sec", 7200))
-        self.scaler = _scaler_from_meta(self.meta)
+        scaler = scaler_from_meta(self.meta)
+        if scaler is None:
+            raise ValueError("siem_meta is missing scaler_mean or scaler_scale.")
+        self.scaler = scaler
         self.lang = lang
 
         self.hidden_dim = int(hidden_dim)
@@ -188,11 +182,11 @@ class StreamingDetector:
         self.feedback_lr_scale: float = float(feedback_lr_scale)
 
         self._criterion = nn.MSELoss()
-        self.feature_state = StreamFeatureState(
+        self.feature_state = FeatureEngine(
             self.profile,
             fail_window=self.fail_window,
             fast_switch_sec=self.fast_switch_sec,
-        )
+        ).create_stream_state()
         self._init_fresh_state()
         self.configure(
             sigma=sigma,
@@ -396,10 +390,6 @@ class StreamingDetector:
         }
 
     @property
-    def static_alert_threshold(self) -> float:
-        return self._thresholds_for(self._static_val_errors())["ALERT"]
-
-    @property
     def last_timestamp(self) -> datetime:
         return self._last_timestamp or datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -411,7 +401,7 @@ class StreamingDetector:
         self._init_fresh_state()
 
     def _encode_event(self, event: EventRecord) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
-        raw_feats, cat_vals = self.feature_state.update_and_extract(event)
+        raw_feats, cat_vals = self.feature_state.update_and_extract(event.fields, timestamp=event.timestamp)
         raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
         scaled_num = self.scaler.transform(raw_num.reshape(1, -1))[0].astype(np.float32)
         if self.cat_cols:

@@ -50,7 +50,7 @@ def slugify_name(name: str) -> str:
     return slug or "col"
 
 
-def _atomic_write_json(path: str, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp_", suffix=".json")
@@ -196,10 +196,6 @@ class CustomRuleSpec:
                 f"Invalid combinator {self.combinator!r} for rule {self.rule_id!r}; expected 'all' or 'any'."
             )
 
-    @property
-    def required_features(self) -> frozenset[str]:
-        return frozenset(c.feature for c in self.conditions)
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "rule_id": self.rule_id,
@@ -327,9 +323,6 @@ class DatasetProfile:
                 return col
         return None
 
-    def columns_by_role(self, role: str) -> list[ColumnSpec]:
-        return [col for col in self.columns if col.role == role]
-
     def feature_columns(self) -> list[ColumnSpec]:
         """Return model-eligible raw columns (strictly excluding label, entity, timestamp, ignore, attack_ip)."""
         excluded_names = {self.timestamp_col}
@@ -443,7 +436,7 @@ class DatasetProfile:
         )
 
     def save(self, path: str) -> str:
-        _atomic_write_json(path, self.to_dict())
+        atomic_write_json(path, self.to_dict())
         return path
 
     @classmethod

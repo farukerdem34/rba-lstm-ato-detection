@@ -19,7 +19,6 @@ from core.siem.engine import (
     run_siem_simulation,
     summarize_siem_alerts,
 )
-from core.siem.features import StreamFeatureState
 from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert, alerts_to_jsonl, parse_timestamp
 
 __all__ = [
@@ -33,7 +32,6 @@ __all__ = [
     "ParquetReplaySource",
     "SIEMAlert",
     "SIEMSimulationEngine",
-    "StreamFeatureState",
     "StreamingDetector",
     "alerts_to_jsonl",
     "create_siem_session",

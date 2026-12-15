@@ -30,25 +30,11 @@ TIER_LABELS_EN: dict[str, str] = {
     "BLOCK": "BLOCK (Deny)",
 }
 
-TIER_LABELS_TR: dict[AlertTier, str] = {
-    AlertTier.ALLOW: "ALLOW (İzin Ver)",
-    AlertTier.MFA: "MFA (Ek Doğrulama)",
-    AlertTier.ALERT: "ALERT (İnceleme)",
-    AlertTier.BLOCK: "BLOCK (Engelle)",
-}
-
 RULE_LABELS_EN: dict[str, str] = {
     "fast_switch_new_asn": "Rule: Fast country switch + new ASN network",
     "fast_switch_new_country": "Rule: Impossible travel + new country",
     "high_fail_rate": "Rule: High failure rate / brute-force burst",
     "legacy_ua_new_net": "Rule: Legacy OS or automation UA + new network",
-}
-
-RULE_LABELS_TR: dict[str, str] = {
-    "fast_switch_new_asn": "Kural: Kısa sürede ülke değişikliği + yeni ASN ağı",
-    "fast_switch_new_country": "Kural: İmkansız seyahat + daha önce görülmemiş ülke",
-    "high_fail_rate": "Kural: Yüksek başarısız giriş oranı / brute-force sinyali",
-    "legacy_ua_new_net": "Kural: Eski işletim sistemi veya otomasyon UA + yeni ağ",
 }
 
 

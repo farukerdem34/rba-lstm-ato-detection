@@ -244,43 +244,6 @@ def render_sigma_sensitivity(
     )
 
 
-def render_split_breakdown(
-    train_rows: int,
-    val_rows: int,
-    test_rows: int,
-    height: int = 160,
-    key: str = "split_breakdown",
-) -> None:
-    """Render chronological Train / Val / Test split sizes as a horizontal bar chart."""
-    df = pd.DataFrame(
-        {
-            "split": [t("charts.split_train"), t("charts.split_val"), t("charts.split_test")],
-            "sessions": [train_rows, val_rows, test_rows],
-        }
-    )
-    option = {
-        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
-        "grid": {"left": 140, "right": 32, "top": 12, "bottom": 28},
-        "dataset": {"source": df},
-        "xAxis": {"type": "value", "name": t("charts.session_axis")},
-        "yAxis": {"type": "category", "inverse": True},
-        "series": [
-            {
-                "type": "bar",
-                "name": t("charts.session_count_series"),
-                "encode": {"x": "sessions", "y": "split"},
-                "label": {"show": True, "position": "right"},
-            }
-        ],
-    }
-    st.echarts_chart(
-        option,
-        height=height,
-        key=key,
-        alt=t("charts.split_breakdown_alt", train=train_rows, val=val_rows, test=test_rows),
-    )
-
-
 def render_siem_live_timeline(
     stream_df: pd.DataFrame,
     thresholds: dict[str, float],
