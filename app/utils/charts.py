@@ -350,6 +350,58 @@ def render_siem_live_timeline(
     if has_outcome_col:
         tooltip_fields.append("outcome")
 
+    mark_areas: list[list[dict]] = []
+    mfa_thr = thresholds.get("MFA")
+    alert_thr = thresholds.get("ALERT")
+    block_thr = thresholds.get("BLOCK")
+    if (
+        mfa_thr is not None
+        and alert_thr is not None
+        and block_thr is not None
+        and np.isfinite(mfa_thr)
+        and np.isfinite(alert_thr)
+        and np.isfinite(block_thr)
+        and float(block_thr) > 0.0
+    ):
+        mfa_v = max(floor, float(mfa_thr)) if log_scale else max(0.0, float(mfa_thr))
+        alert_v = max(mfa_v, float(alert_thr))
+        block_v = max(alert_v, float(block_thr))
+        max_score = float(chart_df["score"].max()) if len(chart_df) > 0 else block_v
+        min_score = float(chart_df["score"].min()) if len(chart_df) > 0 else mfa_v
+
+        if log_scale:
+            y_bottom = max(floor, min(min_score, mfa_v) * 0.5)
+            y_top = max(max_score * 1.4, block_v * 1.8)
+        else:
+            y_bottom = 0.0
+            y_top = max(max_score * 1.12, block_v * 1.25)
+
+        zone_specs = [
+            ("ALLOW", y_bottom, mfa_v, "rgba(22, 163, 74, 0.10)", "#15803D"),
+            ("MFA", mfa_v, alert_v, "rgba(217, 119, 6, 0.12)", "#B45309"),
+            ("ALERT", alert_v, block_v, "rgba(220, 38, 38, 0.12)", "#B91C1C"),
+            ("BLOCK", block_v, y_top, "rgba(124, 45, 18, 0.15)", "#7C2D12"),
+        ]
+        for z_name, z_lo, z_hi, fill_rgba, text_color in zone_specs:
+            if z_hi > z_lo:
+                mark_areas.append(
+                    [
+                        {
+                            "name": z_name,
+                            "yAxis": round(z_lo, 6),
+                            "itemStyle": {"color": fill_rgba},
+                            "label": {
+                                "show": True,
+                                "position": "insideRight",
+                                "color": text_color,
+                                "fontSize": 11,
+                                "fontWeight": "bold",
+                            },
+                        },
+                        {"yAxis": round(z_hi, 6)},
+                    ]
+                )
+
     series_item: dict = {
         "type": "line",
         "name": series_name,
@@ -365,6 +417,11 @@ def render_siem_live_timeline(
             "data": mark_lines,
         },
     }
+    if mark_areas:
+        series_item["markArea"] = {
+            "silent": True,
+            "data": mark_areas,
+        }
     if mark_points:
         series_item["markPoint"] = {
             "symbol": "circle",
