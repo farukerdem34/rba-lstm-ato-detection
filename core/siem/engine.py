@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 from sklearn.preprocessing import StandardScaler
 
+from core.constants import CAT_COLS, SIEM_NUM_COLS
 from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
 from core.explain import explain_window
@@ -118,13 +119,21 @@ def _scaler_from_meta(meta: dict) -> StandardScaler:
     return scaler
 
 
+_FITTED_META_KEYS = ("cat_dims", "vocab", "scaler_mean", "scaler_scale", "scaler_var")
+
+
 class StreamingDetector:
     """Prequential online-learning RBA-LSTM detector that trains from scratch on incoming events."""
 
     def __init__(
         self,
-        siem_meta: dict,
+        siem_meta: dict | None = None,
         *,
+        seq_len: int = 10,
+        warmup_events: int = 30,
+        fail_window: int = 5,
+        fast_switch_sec: int = 7200,
+        max_cat_vocab: int = 128,
         hidden_dim: int = 32,
         num_layers: int = 2,
         dropout: float = 0.2,
@@ -149,16 +158,30 @@ class StreamingDetector:
         feedback_lr_scale: float = 0.5,
         max_event_history: int = 2000,
     ) -> None:
+        # Cold start (siem_meta=None): scaler/vocab/model are deferred-fit on the first clean warmup events.
+        self._cold_start: bool = siem_meta is None
+        self.max_cat_vocab: int = max(1, int(max_cat_vocab))
+        if siem_meta is None:
+            if int(seq_len) < 2:
+                raise ValueError(f"seq_len must be >= 2, got {seq_len}")
+            if int(warmup_events) < 2:
+                raise ValueError(f"warmup_events must be >= 2, got {warmup_events}")
+            siem_meta = {
+                "seq_len": int(seq_len),
+                "warmup_events": int(warmup_events),
+                "fail_window": int(fail_window),
+                "fast_switch_sec": int(fast_switch_sec),
+                "num_cols": list(SIEM_NUM_COLS),
+                "cat_cols": list(CAT_COLS),
+            }
         self.meta: dict = dict(siem_meta)
         self.num_cols: list[str] = list(self.meta["num_cols"])
         self.cat_cols: list[str] = list(self.meta["cat_cols"])
-        self.cat_dims: list[int] = list(self.meta["cat_dims"])
-        self.vocab: dict[str, dict[str, int]] = self.meta["vocab"]
         self.seq_len: int = int(self.meta.get("seq_len", 10))
         self.warmup_events: int = max(1, int(self.meta.get("warmup_events", 30)))
         self.fail_window: int = int(self.meta.get("fail_window", 5))
         self.fast_switch_sec: int = int(self.meta.get("fast_switch_sec", 7200))
-        self.scaler = _scaler_from_meta(self.meta)
+        self._load_fitted_meta()
 
         self.hidden_dim = int(hidden_dim)
         self.num_layers = int(num_layers)
@@ -204,10 +227,34 @@ class StreamingDetector:
             feedback_lr_scale=feedback_lr_scale,
         )
 
-    def _init_fresh_state(self) -> None:
+    @classmethod
+    def from_cold_start(cls, **kwargs: Any) -> "StreamingDetector":
+        """Create a Parquet-free detector that deferred-fits scaler, vocab and model on live warmup events."""
+        return cls(None, **kwargs)
+
+    @property
+    def is_initialized(self) -> bool:
+        """True once scaler, vocab and model are fitted (always True when built from ``siem_meta``)."""
+        return self.scaler is not None
+
+    def _load_fitted_meta(self) -> None:
+        if "scaler_mean" in self.meta:
+            self.cat_dims: list[int] = list(self.meta["cat_dims"])
+            self.vocab: dict[str, dict[str, int]] = self.meta["vocab"]
+            self.scaler: StandardScaler | None = _scaler_from_meta(self.meta)
+        else:
+            self.cat_dims = []
+            self.vocab = {}
+            self.scaler = None
+
+    def export_meta(self) -> dict:
+        """Return a ``siem_meta``-compatible dict (same schema as ``preprocess_siem_stream``)."""
+        if not self.is_initialized:
+            raise RuntimeError("Detector is not initialized yet; warmup buffer has not been fitted.")
+        return json.loads(json.dumps(self.meta))
+
+    def _build_model(self) -> None:
         torch.manual_seed(self.seed)
-        np.random.seed(self.seed)
-        self._rng = np.random.default_rng(self.seed)
         self.model = LSTMAutoencoder(
             num_dim=len(self.num_cols),
             cat_dims=self.cat_dims,
@@ -218,6 +265,18 @@ class StreamingDetector:
         )
         self.model.eval()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
+
+    def _init_fresh_state(self) -> None:
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        self._rng = np.random.default_rng(self.seed)
+        if self._cold_start:
+            self.meta = {k: v for k, v in self.meta.items() if k not in _FITTED_META_KEYS}
+            self._load_fitted_meta()
+        self.model: LSTMAutoencoder | None = None
+        if self.is_initialized:
+            self._build_model()
+        self._cold_buffer: list[tuple[int, np.ndarray, dict[str, str]]] = []
 
         self.feature_state.reset()
         self._window_num: deque[np.ndarray] = deque(maxlen=self.seq_len)
@@ -257,6 +316,8 @@ class StreamingDetector:
 
     @property
     def current_phase(self) -> str:
+        if not self.is_initialized:
+            return "WARMUP"
         return "WARMUP" if self._event_counter < self.warmup_events else "MONITORING"
 
     @property
@@ -404,6 +465,95 @@ class StreamingDetector:
     def reset_state(self) -> None:
         """Reset stream state and re-initialize the model weights from scratch."""
         self._init_fresh_state()
+
+    def _fit_cold_start(self) -> None:
+        """Deferred fit: scaler + capped vocab on clean warmup buffer, then initial training and baseline."""
+        buf = self._cold_buffer
+        raw = np.stack([b[1] for b in buf], axis=0)
+        scaler = StandardScaler()
+        scaler.fit(raw)  # zero-variance columns get scale_=1.0 (no NaN/Inf)
+        vocab: dict[str, dict[str, int]] = {}
+        for col in self.cat_cols:
+            counts = Counter(b[2][col] for b in buf)
+            kept = sorted(counts, key=lambda v: (-counts[v], v))[: self.max_cat_vocab]
+            vocab[col] = {val: idx + 1 for idx, val in enumerate(sorted(kept))}
+        self.meta.update(
+            {
+                "warmup_events": len(buf),
+                "cat_dims": [len(vocab[col]) + 1 for col in self.cat_cols],
+                "vocab": vocab,
+                "scaler_mean": scaler.mean_.tolist(),
+                "scaler_scale": scaler.scale_.tolist(),
+                "scaler_var": scaler.var_.tolist(),
+            }
+        )
+        self._load_fitted_meta()
+        self._build_model()
+
+        self._window_num.clear()
+        self._window_cat.clear()
+        self._window_ids.clear()
+        for eid, raw_num, cat_vals in buf:
+            self._window_num.append(self.scaler.transform(raw_num.reshape(1, -1))[0].astype(np.float32))
+            self._window_cat.append(
+                np.array([self.vocab[c].get(str(cat_vals[c]), 0) for c in self.cat_cols], dtype=np.int64)
+            )
+            self._window_ids.append(eid)
+            num_seq, cat_seq = self._current_sequences()
+            self._replay_windows.append((eid, num_seq, cat_seq, tuple(self._window_ids)))
+            self.last_train_loss = self._online_train_step(steps=self.warmup_grad_steps)
+        self._cold_buffer = []
+        self._recalibrate_baseline()
+
+    def _current_sequences(self) -> tuple[np.ndarray, np.ndarray]:
+        if len(self._window_num) < self.seq_len:
+            pad_len = self.seq_len - len(self._window_num)
+            num_seq = np.concatenate(
+                [np.repeat(self._window_num[0][None, :], pad_len, axis=0), np.stack(self._window_num, axis=0)],
+                axis=0,
+            )
+            cat_seq = np.concatenate(
+                [np.repeat(self._window_cat[0][None, :], pad_len, axis=0), np.stack(self._window_cat, axis=0)],
+                axis=0,
+            )
+            return num_seq, cat_seq
+        return np.stack(self._window_num, axis=0), np.stack(self._window_cat, axis=0)
+
+    def _score_cold_event(self, event: LoginEvent) -> SIEMAlert:
+        """Pre-fit warmup step: rule-only decision; buffer raw features of non-ALERT/BLOCK events."""
+        t0 = time.perf_counter()
+        raw_feats, cat_vals = self.feature_state.update_and_extract(event)
+        raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
+        self._last_timestamp = event.timestamp
+        self._country_counts[event.country] += 1
+        decision = decide_window(0.0, 0.0, 0.0, 0.0, features=raw_feats, config=self.decision_config)
+        clean = decision["tier"] not in ("ALERT", "BLOCK")  # poisoning guard
+        if clean:
+            self._cold_buffer.append((self._event_counter, raw_num, {c: str(cat_vals[c]) for c in self.cat_cols}))
+        event_index = self._event_counter
+        if clean and len(self._cold_buffer) >= self.warmup_events:
+            self._fit_cold_start()
+        alert = SIEMAlert(
+            event=event,
+            event_index=event_index,
+            score=0.0,
+            scoring_mode="mse",
+            percentile=0.0,
+            threshold=0.0,
+            tier=decision["tier"],
+            tier_level=int(decision["tier_level"]),
+            ml_tier=decision["ml_tier"],
+            escalated=bool(decision["escalated"]),
+            triggered_rules=list(decision["triggered_rules"]),
+            top_reasons=[],
+            inference_ms=(time.perf_counter() - t0) * 1000.0,
+            is_warmup_padded=True,
+            phase="WARMUP",
+            model_updated=clean and self.is_initialized,
+            train_loss=self.last_train_loss if clean and self.is_initialized else None,
+        )
+        self._event_counter += 1
+        return alert
 
     def _encode_event(self, event: LoginEvent) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
         raw_feats, cat_vals = self.feature_state.update_and_extract(event)
@@ -779,6 +929,8 @@ class StreamingDetector:
 
     def score_event(self, event: LoginEvent) -> SIEMAlert:
         """Prequential step: test incoming LoginEvent first, then update model weights on normal windows."""
+        if not self.is_initialized:
+            return self._score_cold_event(event)
         t0 = time.perf_counter()
         raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event)
         self._window_num.append(scaled_num)
