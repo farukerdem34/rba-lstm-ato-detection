@@ -33,3 +33,23 @@ BASE_NUM_COLS: tuple[str, ...] = (
     "log_distinct_country_24h",
 )
 CAT_COLS: tuple[str, ...] = ("Country", "ASN", "Device Type", "browser_family", "os_family")
+
+# Entity columns tracked for causal novelty features (order mirrors core.preprocess.build_features).
+NOVELTY_COLS: tuple[str, ...] = (
+    "IP Address",
+    "ip_subnet_16",
+    "ASN",
+    "Country",
+    "City",
+    "User Agent String",
+    "browser_family",
+    "os_family",
+    "Device Type",
+)
+
+# Full ordered numeric model inputs; identical to core.preprocess.get_feature_columns(build_features(df))[0].
+SIEM_NUM_COLS: tuple[str, ...] = BASE_NUM_COLS + tuple(
+    feat
+    for col in NOVELTY_COLS
+    for feat in (f"is_new_{col.lower().replace(' ', '_')}", f"hist_freq_{col.lower().replace(' ', '_')}")
+)
