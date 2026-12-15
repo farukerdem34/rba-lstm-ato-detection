@@ -1,0 +1,159 @@
+"""End-to-end CLI tests for profile, pipeline, synthetic, simulate, and benchmark subcommands."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+from cli.main import main as cli_main
+
+
+def _write_sample_csv(path: Path) -> Path:
+    rng = np.random.default_rng(123)
+    base = datetime(2025, 1, 1, 9, 0, 0)
+    rows = []
+    for i in range(95):
+        is_anom = i == 93
+        rows.append(
+            {
+                "timestamp": (base + timedelta(minutes=30 * i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "account_id": "acct_cli",
+                "amount": float(8500.0 if is_anom else round(30.0 + rng.normal(0, 4.0), 2)),
+                "country": "JP" if is_anom else "US",
+                "channel": "web" if is_anom else "pos",
+                "is_fraud": 1 if is_anom else 0,
+            }
+        )
+    pl.DataFrame(rows).write_csv(path)
+    return path
+
+
+def test_cli_profile_and_pipeline_end_to_end(tmp_path: Path, capsys) -> None:
+    csv_path = _write_sample_csv(tmp_path / "tx.csv")
+    root = tmp_path / "artifacts"
+    profile_out = tmp_path / "tx_profile.json"
+
+    cli_main(["profile", "presets"])
+    out = capsys.readouterr().out
+    assert "rba_dataset" in out
+    assert "transactions" in out
+
+    cli_main(
+        [
+            "profile",
+            "inspect",
+            "--source",
+            str(csv_path),
+            "--dataset-id",
+            "tx_cli",
+            "--save",
+            str(profile_out),
+            "--register",
+            "--artifacts-root",
+            str(root),
+        ]
+    )
+    assert profile_out.is_file()
+    capsys.readouterr()
+
+    cli_main(["pipeline", "datasets", "--artifacts-root", str(root)])
+    ds_list = json.loads(capsys.readouterr().out)
+    assert ds_list[0]["dataset_id"] == "tx_cli"
+
+    cli_main(
+        [
+            "pipeline",
+            "run",
+            "--dataset-id",
+            "tx_cli",
+            "--entity-id",
+            "acct_cli",
+            "--seq-len",
+            "5",
+            "--test-buffer",
+            "15",
+            "--epochs",
+            "2",
+            "--hidden-dim",
+            "12",
+            "--artifacts-root",
+            str(root),
+        ]
+    )
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out["executed_stages"] == ["extract", "preprocess", "train", "evaluate"]
+    assert run_out["evaluation"]["supervised"] is True
+
+    cli_main(
+        [
+            "pipeline",
+            "status",
+            "--dataset-id",
+            "tx_cli",
+            "--entity-id",
+            "acct_cli",
+            "--artifacts-root",
+            str(root),
+        ]
+    )
+    st = json.loads(capsys.readouterr().out)
+    assert st["processed"]["fresh"] is True
+    assert st["model"]["fresh"] is True
+
+
+def test_cli_synthetic_and_simulate_on_transactions_preset(tmp_path: Path, capsys) -> None:
+    synth_dir = tmp_path / "synth"
+    cli_main(
+        [
+            "synthetic",
+            "--profile",
+            "transactions",
+            "--entity-id",
+            "acct_s1",
+            "--num-events",
+            "70",
+            "--scenario",
+            "numeric_spike",
+            "--synthesizer",
+            "heuristic",
+            "--output-dir",
+            str(synth_dir),
+        ]
+    )
+    capsys.readouterr()
+    pq_files = list(synth_dir.glob("*.parquet"))
+    assert len(pq_files) == 1
+
+    jsonl_out = tmp_path / "alerts.jsonl"
+    cli_main(
+        [
+            "simulate",
+            "--parquet",
+            str(pq_files[0]),
+            "--profile",
+            "transactions",
+            "--seq-len",
+            "5",
+            "--warmup-events",
+            "20",
+            "--hidden-dim",
+            "12",
+            "--num-layers",
+            "1",
+            "--inject",
+            "numeric_spike",
+            "--format",
+            "ecs",
+            "--output",
+            str(jsonl_out),
+        ]
+    )
+    capsys.readouterr()
+    lines = jsonl_out.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) >= 70
+    parsed = json.loads(lines[-1])
+    assert parsed["anomaly_engine"]["dataset_id"] == "transactions"
