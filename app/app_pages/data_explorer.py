@@ -192,10 +192,13 @@ with st.container(border=True):
                         st.error(t("explorer.upload_missing_err"))
                     else:
                         try:
-                            ds_slug = slugify_name(up_id or os.path.splitext(uploaded.name)[0])
+                            safe_name = os.path.basename(uploaded.name)
+                            if safe_name in ("", ".", ".."):
+                                raise ValueError(f"Invalid upload filename: {uploaded.name!r}")
+                            ds_slug = slugify_name(up_id or os.path.splitext(safe_name)[0])
                             raw_dir = os.path.join(root, "uploads", ds_slug)
                             os.makedirs(raw_dir, exist_ok=True)
-                            saved_path = os.path.join(raw_dir, uploaded.name)
+                            saved_path = os.path.join(raw_dir, safe_name)
                             with open(saved_path, "wb") as f:
                                 f.write(uploaded.getbuffer())
                             prof = mgr.register_dataset(

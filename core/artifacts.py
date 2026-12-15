@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.extract import sanitize_entity_slug
+from core.schema import slugify_name
 
 DEFAULT_ARTIFACTS_ROOT = "artifacts"
 DATASETS_DIRNAME = "datasets"
@@ -34,7 +35,7 @@ class EntityWorkspace:
 
 
 def dataset_dir(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> str:
-    return os.path.join(root_dir, DATASETS_DIRNAME, dataset_id)
+    return os.path.join(root_dir, DATASETS_DIRNAME, slugify_name(dataset_id))
 
 
 def dataset_profile_path(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> str:

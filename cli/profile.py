@@ -15,6 +15,7 @@ if __name__ == "__main__" and __package__ is None:
 from core.pipeline import PipelineManager
 from core.presets import get_preset, list_presets
 from core.profiler import AutoProfiler
+from core.schema import slugify_name
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -52,7 +53,7 @@ def run(args: argparse.Namespace) -> None:
     prof = AutoProfiler().profile_source(
         args.source,
         sample_rows=args.sample_rows,
-        profile_id=args.dataset_id,
+        profile_id=slugify_name(args.dataset_id) if args.dataset_id else None,
         name=args.name,
         timestamp_col=args.timestamp_col,
         entity_col=args.entity_col,

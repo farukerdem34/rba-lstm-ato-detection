@@ -203,3 +203,11 @@ def test_autoprofiler_handles_unlabeled_numeric_only_dataset() -> None:
     assert [c.name for c in prof.numeric_feature_columns()] == ["cpu_pct", "mem_mb"]
     assert prof.embedded_columns() == []
     assert prof.active_semantic_packs() == []
+
+
+def test_dataset_dir_sanitizes_path_traversal(tmp_path: Path) -> None:
+    from core.artifacts import dataset_dir
+
+    resolved = Path(dataset_dir("../../etc/evil", root_dir=str(tmp_path))).resolve()
+    assert resolved.is_relative_to((tmp_path / "datasets").resolve())
+    assert resolved.name == "etc_evil"
