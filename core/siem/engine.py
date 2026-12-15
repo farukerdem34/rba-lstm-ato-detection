@@ -493,7 +493,7 @@ class StreamingDetector:
         if n <= self.batch_size:
             return buf
         if focus_latest and n >= self.batch_size * 2:
-            recent_k = max(2, self.batch_size // 4)
+            recent_k = min(self.batch_size, max(2, self.batch_size // 4))
             recent_start = max(0, n - max(recent_k * 2, self.batch_size))
             recent_pool = np.arange(recent_start, n - 1)
             if len(recent_pool) >= recent_k - 1 and recent_k > 1:
@@ -503,13 +503,18 @@ class StreamingDetector:
             recent_set = set(int(i) for i in recent_idxs)
             older_pool = np.array([i for i in range(n) if i not in recent_set])
             anchor_samples: list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = []
-            if self._anchor_windows:
-                ak = min(2, len(self._anchor_windows), self.batch_size - len(recent_idxs))
+            avail_slots = self.batch_size - len(recent_idxs)
+            if self._anchor_windows and avail_slots > 0:
+                ak = min(2, len(self._anchor_windows), avail_slots)
                 a_idxs = self._rng.choice(len(self._anchor_windows), size=ak, replace=False)
                 anchor_samples = [self._anchor_windows[int(i)] for i in a_idxs]
             diverse_k = self.batch_size - len(recent_idxs) - len(anchor_samples)
-            older_idxs = self._rng.choice(older_pool, size=diverse_k, replace=False)
-            return anchor_samples + [buf[int(i)] for i in older_idxs] + [buf[int(i)] for i in recent_idxs]
+            older_samples = (
+                [buf[int(i)] for i in self._rng.choice(older_pool, size=diverse_k, replace=False)]
+                if diverse_k > 0 and len(older_pool) >= diverse_k
+                else []
+            )
+            return anchor_samples + older_samples + [buf[int(i)] for i in recent_idxs]
         if focus_latest:
             idxs = self._rng.choice(n - 1, size=self.batch_size - 1, replace=False)
             return [buf[int(i)] for i in idxs] + [buf[-1]]
@@ -796,6 +801,7 @@ class StreamingDetector:
                 (w for w in self._replay_windows if event_index not in w[3]),
                 maxlen=self.replay_buffer_size,
             )
+            self._anchor_windows = [w for w in self._anchor_windows if event_index not in w[3]]
             self._adaptive_mse_buffer, self._adaptive_mse_ids = self._filter_pair(
                 self._adaptive_mse_buffer, self._adaptive_mse_ids, event_index
             )
@@ -810,6 +816,7 @@ class StreamingDetector:
                 (w for w in self._replay_windows if w[0] != event_index),
                 maxlen=self.replay_buffer_size,
             )
+            self._anchor_windows = [w for w in self._anchor_windows if w[0] != event_index]
         return len(self._replay_windows) < before_len
 
     def _purge_from_attacks(self, event_index: int) -> bool:

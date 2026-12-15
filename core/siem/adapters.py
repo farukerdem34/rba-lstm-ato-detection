@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -109,6 +110,52 @@ def _seed_fields(
             else:
                 fields[col.name] = "Unknown"
     return fields
+
+
+_ECS_ROLE_FIELDS: dict[str, str] = {
+    "ip": "source.ip",
+    "country": "source.geo.country_iso_code",
+    "region": "source.geo.region_name",
+    "city": "source.geo.city_name",
+    "asn": "source.as.number",
+    "user_agent": "user_agent.original",
+    "browser": "user_agent.name",
+    "os": "user_agent.os.full",
+    "device": "user_agent.device.name",
+    "outcome": "event.outcome",
+}
+
+_SPLUNK_ROLE_FIELDS: dict[str, str] = {
+    "ip": "src_ip",
+    "country": "src_country",
+    "region": "src_region",
+    "city": "src_city",
+    "asn": "src_asn",
+    "user_agent": "http_user_agent",
+    "browser": "browser",
+    "os": "os",
+    "device": "device_type",
+    "outcome": "action",
+}
+
+
+def _map_fields_to_profile(
+    raw_fields: dict[str, Any],
+    role_field_map: dict[str, str],
+    *,
+    profile: DatasetProfile,
+    entity_id: str,
+    timestamp: datetime,
+    baseline_fields: dict[str, Any] | None,
+) -> dict[str, Any]:
+    mapped = _seed_fields(profile, entity_id, timestamp, baseline_fields)
+    for col in profile.feature_columns():
+        if col.name in raw_fields:
+            mapped[col.name] = raw_fields[col.name]
+    for role, src_key in role_field_map.items():
+        if src_key in raw_fields and (col := profile.column_by_role(role)) is not None:
+            mapped[col.name] = raw_fields[src_key]
+    return mapped
 
 
 class AnomalyInjectorFactory:
@@ -368,12 +415,28 @@ class AnomalyInjectorFactory:
         """Accept ECS, Splunk, or arbitrary JSON matching DatasetProfile and return a custom EventRecord."""
         if "source" in payload and isinstance(payload.get("source"), dict):
             ev = EventRecord.from_ecs_dict(payload, entity_id=entity_id)
-            return replace(ev, source="custom", anomaly_scenario="custom_ecs")
+            mapped = _map_fields_to_profile(
+                ev.fields,
+                _ECS_ROLE_FIELDS,
+                profile=profile,
+                entity_id=entity_id,
+                timestamp=ev.timestamp,
+                baseline_fields=baseline_fields,
+            )
+            return replace(ev, fields=mapped, source="custom", anomaly_scenario="custom_ecs")
         if ("event" in payload and isinstance(payload.get("event"), dict)) or (
             "src_ip" in payload and profile.column_by_name("src_ip") is None
         ):
             ev = EventRecord.from_splunk_dict(payload, entity_id=entity_id)
-            return replace(ev, source="custom", anomaly_scenario="custom_splunk")
+            mapped = _map_fields_to_profile(
+                ev.fields,
+                _SPLUNK_ROLE_FIELDS,
+                profile=profile,
+                entity_id=entity_id,
+                timestamp=ev.timestamp,
+                baseline_fields=baseline_fields,
+            )
+            return replace(ev, fields=mapped, source="custom", anomaly_scenario="custom_splunk")
 
         ts_raw = payload.get(profile.timestamp_col) or payload.get("timestamp") or default_timestamp
         ts = parse_timestamp(ts_raw, profile.timestamp_format)
@@ -439,13 +502,17 @@ class JsonlFileSink:
         self.siem_format = "ecs" if fmt == "ecs" else "splunk"
         self.splunk_index = splunk_index
         self.splunk_sourcetype = splunk_sourcetype
-        self._owns_stream = isinstance(output, str)
-        if isinstance(output, str):
+        if output == "-":
+            self._owns_stream = False
+            self._stream: TextIO = sys.stdout
+        elif isinstance(output, str):
+            self._owns_stream = True
             parent = os.path.dirname(output)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            self._stream: TextIO = open(output, "w", encoding="utf-8")
+            self._stream = open(output, "w", encoding="utf-8")
         else:
+            self._owns_stream = False
             self._stream = output
 
     def emit(self, alert: SIEMAlert) -> None:

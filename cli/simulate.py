@@ -60,7 +60,7 @@ def run(args: argparse.Namespace) -> dict:
         lr=args.lr,
         seed=args.seed,
         siem_format=args.siem_format,
-        output=sys.stdout if args.output == "-" else args.output,
+        output=args.output,
         sigma=args.sigma,
         scoring_mode=args.scoring_mode,
         decision_mode=args.decision_mode,

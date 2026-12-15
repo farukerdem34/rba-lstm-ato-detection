@@ -383,3 +383,61 @@ def test_siem_streaming_mahalanobis_scoring_mode(tmp_path: Path) -> None:
     assert all(np.isfinite(a.score) for a in mon)
 
 
+def test_siem_ecs_custom_mapping_anchor_purge_stdout_and_batch_size_1(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from core.siem import ParquetReplaySource, StreamingDetector, preprocess_siem_stream
+
+    profile = rba_dataset_profile()
+    # 1. ECS & Splunk custom payloads map onto rba_dataset profile columns
+    ev_ecs = AnomalyInjectorFactory.from_custom_payload(
+        {
+            "source": {"ip": "185.220.101.47", "geo": {"country_iso_code": "RU"}, "as": {"number": 49505}},
+            "event": {"outcome": "failure"},
+        },
+        profile=profile,
+        entity_id="u1",
+        default_timestamp=datetime(2025, 1, 15, 12, 0, 0),
+    )
+    assert ev_ecs.fields["IP Address"] == "185.220.101.47"
+    assert ev_ecs.fields["Country"] == "RU"
+    assert ev_ecs.fields["ASN"] == "49505"
+    assert ev_ecs.fields["Login Successful"] == "failure"
+
+    ev_splunk = AnomalyInjectorFactory.from_custom_payload(
+        {"src_ip": "91.240.118.172", "src_country": "CN", "action": "failure"},
+        profile=profile,
+        entity_id="u1",
+        default_timestamp=datetime(2025, 1, 15, 12, 5, 0),
+    )
+    assert ev_splunk.fields["IP Address"] == "91.240.118.172"
+    assert ev_splunk.fields["Country"] == "CN"
+
+    # 2. batch_size=1 does not crash and FN feedback purges _anchor_windows
+    _, pq_path, _ = generate_synthetic_entity(
+        profile, num_events=35, scenario="impossible_travel", seed=42, output_dir=str(tmp_path)
+    )
+    siem_meta = preprocess_siem_stream(pq_path, profile, seq_len=4, warmup_events=10)
+    det = StreamingDetector(
+        siem_meta, replay_buffer_size=8, batch_size=1, hidden_dim=8, num_layers=1
+    )
+    src = ParquetReplaySource(pq_path, profile, replay_all=True)
+    for _ in range(15):
+        ev = src.next_event()
+        assert ev is not None
+        det.score_event(ev)
+    assert det._anchor_windows
+    anchor_eid = det._anchor_windows[0][0]
+    det.record_feedback(anchor_eid, "false_negative")
+    assert all(anchor_eid not in w[3] for w in det._anchor_windows)
+
+    # 3. Default output="-" writes to stdout, never creating a literal "-" file
+    monkeypatch.chdir(tmp_path)
+    run_siem_simulation(
+        pq_path, profile, seq_len=4, warmup_events=10, hidden_dim=8, num_layers=1, max_events=5
+    )
+    assert not (tmp_path / "-").exists()
+    out_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(out_lines) == 5
+
+
