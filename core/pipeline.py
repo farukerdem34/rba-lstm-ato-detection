@@ -378,7 +378,17 @@ class PipelineManager:
                 f"Entity events Parquet not found at {ws.events_path}; extract entity first."
             )
         status = self.stage_status(dataset_id, entity_id)
-        if force_preprocess or not status["siem"]["fresh"]:
+        needs_prep = force_preprocess or not status["siem"]["fresh"]
+        if not needs_prep:
+            cached = load_siem_meta(ws.siem_dir)
+            if (
+                int(cached.get("seq_len", -1)) != int(seq_len)
+                or int(cached.get("warmup_events", -1)) != int(warmup_events)
+                or int(cached.get("fail_window", -1)) != int(fail_window)
+                or int(cached.get("fast_switch_sec", -1)) != int(fast_switch_sec)
+            ):
+                needs_prep = True
+        if needs_prep:
             siem_meta = preprocess_siem_stream(
                 ws.events_path,
                 profile,
@@ -389,6 +399,6 @@ class PipelineManager:
                 fast_switch_sec=fast_switch_sec,
             )
         else:
-            siem_meta = load_siem_meta(ws.siem_dir)
+            siem_meta = cached
         engine, mem_sink = create_siem_session(ws.events_path, profile, siem_meta, **detector_kwargs)
         return engine, mem_sink, siem_meta

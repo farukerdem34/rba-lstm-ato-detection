@@ -1,6 +1,9 @@
-"""Reusable Streamlit UI components, dataset/entity workspace selectors, and KPI cards."""
+"""Reusable Streamlit UI components, strict 6-step linear workflow gate, and KPI cards."""
 
 from __future__ import annotations
+
+import os
+from typing import Any
 
 import streamlit as st
 
@@ -50,6 +53,116 @@ def init_shared_state() -> None:
     entities = discover_entity_slugs(ds_id, root) if ds_id else []
     if st.session_state.selected_entity_slug not in entities:
         st.session_state.selected_entity_slug = entities[0] if entities else None
+
+
+def compute_workflow_state(
+    root_dir: str | None = None,
+    dataset_id: str | None = None,
+    entity_slug: str | None = None,
+) -> dict[str, Any]:
+    """Compute live completion state for the 6-step linear pipeline workflow."""
+    root = root_dir or st.session_state.get("artifacts_root", DEFAULT_ARTIFACTS_ROOT)
+    ds_id = dataset_id if dataset_id is not None else st.session_state.get("selected_dataset_id")
+    ent_slug = entity_slug if entity_slug is not None else st.session_state.get("selected_entity_slug")
+
+    datasets = discover_dataset_ids(root)
+    step1_done = bool(ds_id and ds_id in datasets)
+    profile: DatasetProfile | None = None
+    step2_done = False
+    ws: EntityWorkspace | None = None
+    step3_done = False
+
+    if step1_done:
+        mgr = get_pipeline_manager(root)
+        profile = mgr.load_profile(str(ds_id))
+        step2_done = bool(profile.metadata.get("profile_confirmed", False))
+        entities = discover_entity_slugs(str(ds_id), root)
+        if ent_slug not in entities:
+            ent_slug = entities[0] if entities else None
+        if step2_done and ent_slug:
+            ws = mgr.workspace(str(ds_id), str(ent_slug))
+            step3_done = os.path.isfile(ws.events_path)
+
+    step5_done = step1_done and step2_done and step3_done
+    step6_ready = step5_done
+
+    if not step1_done:
+        next_step = 1
+    elif not step2_done:
+        next_step = 2
+    elif not step3_done:
+        next_step = 3
+    else:
+        next_step = 6
+
+    return {
+        "root": root,
+        "dataset_id": ds_id if step1_done else None,
+        "entity_slug": ent_slug if step3_done else None,
+        "profile": profile,
+        "workspace": ws if step3_done else None,
+        "step1_done": step1_done,
+        "step2_done": step2_done,
+        "step3_done": step3_done,
+        "step5_done": step5_done,
+        "step6_ready": step6_ready,
+        "next_step": next_step,
+    }
+
+
+def render_step_progress_bar(state: dict[str, Any]) -> None:
+    """Render a compact horizontal 6-step linear workflow progress header."""
+    steps = [
+        (1, t("workflow.step1_short"), state["step1_done"]),
+        (2, t("workflow.step2_short"), state["step2_done"]),
+        (3, t("workflow.step3_short"), state["step3_done"]),
+        (4, t("workflow.step4_short"), state["step3_done"]),
+        (5, t("workflow.step5_short"), state["step5_done"]),
+        (6, t("workflow.step6_short"), state["step6_ready"]),
+    ]
+    next_step = state["next_step"]
+    badges: list[str] = []
+    for num, label, done in steps:
+        if done:
+            badges.append(f":green-badge[:material/check_circle: {num}. {label}]")
+        elif num == next_step:
+            badges.append(f":blue-badge[:material/arrow_forward: {num}. {label}]")
+        elif num == 4 and state["step2_done"]:
+            badges.append(f":blue-badge[:material/science: {num}. {label}]")
+        else:
+            badges.append(f":gray-badge[:material/lock: {num}. {label}]")
+    st.markdown(" → ".join(badges))
+
+
+def enforce_workflow_gate() -> tuple[str, str, DatasetProfile, EntityWorkspace]:
+    """Block Model Studio or SIEM Simulation until linear Steps 1-5 are complete."""
+    state = compute_workflow_state()
+    if state["step6_ready"]:
+        return (
+            state["dataset_id"],
+            state["entity_slug"],
+            state["profile"],
+            state["workspace"],
+        )
+
+    render_step_progress_bar(state)
+    with st.container(border=True):
+        st.warning(
+            t("workflow.gate_body", next_step=state["next_step"]),
+            title=t("workflow.gate_title"),
+            icon=":material/lock:",
+        )
+        _status_row(t("workflow.step1_full"), state["step1_done"], state["step1_done"], t("sidebar.status_ready") if state["step1_done"] else t("sidebar.status_waiting"))
+        _status_row(t("workflow.step2_full"), state["step2_done"], state["step2_done"], t("sidebar.status_ready") if state["step2_done"] else t("sidebar.status_waiting"))
+        _status_row(t("workflow.step3_full"), state["step3_done"], state["step3_done"], t("sidebar.status_ready") if state["step3_done"] else t("sidebar.status_waiting"))
+        if st.button(
+            t("workflow.go_to_pipeline_btn", next_step=state["next_step"]),
+            type="primary",
+            icon=":material/arrow_back:",
+            key="gate_go_pipeline",
+        ):
+            st.switch_page("app_pages/data_explorer.py")
+    st.stop()
 
 
 def card_header(
@@ -144,7 +257,7 @@ def _status_row(label: str, ready: bool, fresh: bool, status_text: str) -> None:
 
 
 def render_workspace_sidebar() -> None:
-    """Render language selector and live PipelineManager workspace status in the sidebar."""
+    """Render language selector and live 6-step linear workflow checklist in the sidebar."""
     with st.sidebar:
         st.segmented_control(
             t("sidebar.language_label"),
@@ -157,51 +270,49 @@ def render_workspace_sidebar() -> None:
         st.divider()
         st.subheader(t("sidebar.title"), anchor=False)
 
-        root = st.session_state.artifacts_root
-        datasets = discover_dataset_ids(root)
-        ds_id = st.session_state.selected_dataset_id
-        ent_slug = st.session_state.selected_entity_slug
-
-        if ds_id and ds_id in datasets:
-            mgr = get_pipeline_manager(root)
-            prof = mgr.load_profile(ds_id)
+        state = compute_workflow_state()
+        prof: DatasetProfile | None = state["profile"]
+        if prof is not None:
             st.markdown(f"**{prof.name}** (`{prof.profile_id}`)")
             packs = ", ".join(prof.active_semantic_packs()) or "generic"
             st.caption(f"hash: `{prof.schema_hash()}` · packs: `{packs}`")
-
-            if ent_slug:
-                st.markdown(t("sidebar.active_data", name=ent_slug))
-                status = mgr.stage_status(ds_id, ent_slug)
-                st.divider()
-                st.markdown(t("sidebar.pipeline_heading"))
-                _status_row(
-                    t("sidebar.step_parquet"),
-                    status["extracted"]["ready"],
-                    status["extracted"]["fresh"],
-                    t("sidebar.status_selected") if status["extracted"]["ready"] else t("sidebar.status_waiting"),
-                )
-                _status_row(
-                    t("sidebar.step_preprocess"),
-                    status["processed"]["ready"],
-                    status["processed"]["fresh"],
-                    t("sidebar.status_ready") if status["processed"]["ready"] else t("sidebar.status_missing"),
-                )
-                _status_row(
-                    t("sidebar.step_model"),
-                    status["model"]["ready"],
-                    status["model"]["fresh"],
-                    t("sidebar.status_ready") if status["model"]["ready"] else t("sidebar.status_missing"),
-                )
-                _status_row(
-                    "SIEM",
-                    status["siem"]["ready"],
-                    status["siem"]["fresh"],
-                    t("sidebar.status_ready") if status["siem"]["ready"] else t("sidebar.status_missing"),
-                )
-            else:
-                st.caption(t("workspace.no_entity_placeholder"))
+            if state["entity_slug"]:
+                st.markdown(t("sidebar.active_data", name=state["entity_slug"]))
         else:
             st.caption(t("sidebar.no_active_data_none"))
+
+        st.divider()
+        st.markdown(t("sidebar.pipeline_heading"))
+        _status_row(
+            f"1. {t('workflow.step1_short')}",
+            state["step1_done"],
+            state["step1_done"],
+            t("sidebar.status_ready") if state["step1_done"] else t("sidebar.status_waiting"),
+        )
+        _status_row(
+            f"2. {t('workflow.step2_short')}",
+            state["step2_done"],
+            state["step2_done"],
+            t("sidebar.status_ready") if state["step2_done"] else t("sidebar.status_waiting"),
+        )
+        _status_row(
+            f"3. {t('workflow.step3_short')}",
+            state["step3_done"],
+            state["step3_done"],
+            t("sidebar.status_ready") if state["step3_done"] else t("sidebar.status_waiting"),
+        )
+        _status_row(
+            f"5. {t('workflow.step5_short')}",
+            state["step5_done"],
+            state["step5_done"],
+            t("sidebar.status_ready") if state["step5_done"] else t("sidebar.status_waiting"),
+        )
+        _status_row(
+            f"6. {t('workflow.step6_short')}",
+            state["step6_ready"],
+            state["step6_ready"],
+            t("sidebar.status_ready") if state["step6_ready"] else t("sidebar.status_waiting"),
+        )
 
         st.divider()
         st.caption(
@@ -216,12 +327,7 @@ def render_kpi_metrics(metrics: dict) -> None:
         c1, c2, c3, c4 = st.columns(4)
         score_sum = metrics.get("score_summary", {})
         with c1:
-            st.metric(
-                t("kpi.total_windows_label"),
-                f"{metrics['total_windows']}",
-                border=True,
-                height="stretch",
-            )
+            st.metric(t("kpi.total_windows_label"), f"{metrics['total_windows']}", border=True, height="stretch")
         with c2:
             st.metric(
                 t("kpi.flagged_rate_label"),
@@ -251,11 +357,7 @@ def render_kpi_metrics(metrics: dict) -> None:
             )
         return
 
-    rank_str = (
-        f"{metrics['rank']} / {metrics['total_windows']}"
-        if metrics["rank"] is not None
-        else "—"
-    )
+    rank_str = f"{metrics['rank']} / {metrics['total_windows']}" if metrics["rank"] is not None else "—"
     pr_auc_str = f"{metrics['pr_auc']:.4f}" if metrics["pr_auc"] is not None else "—"
     roc_auc_str = f"{metrics['roc_auc']:.4f}" if metrics["roc_auc"] is not None else "—"
     far_str = format_pct((metrics["far"] or 0.0) * 100.0, decimals=2)
@@ -310,11 +412,7 @@ def render_kpi_metrics(metrics: dict) -> None:
         st.metric(
             t("kpi.far_label"),
             far_str,
-            delta=t(
-                "kpi.far_delta",
-                false_alarms=metrics["false_alarms"],
-                normal_count=metrics["normal_count"],
-            ),
+            delta=t("kpi.far_delta", false_alarms=metrics["false_alarms"], normal_count=metrics["normal_count"]),
             delta_color="off",
             help=TERMS["far"],
             border=True,
