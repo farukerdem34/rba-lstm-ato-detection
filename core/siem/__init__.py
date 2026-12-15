@@ -8,12 +8,14 @@ from core.siem.adapters import (
     JsonlFileSink,
     ParquetReplaySource,
 )
-from core.siem.engine import (
-    SIEMSimulationEngine,
+from core.siem.detector import (
     StreamingDetector,
-    create_siem_session,
     load_siem_meta,
     preprocess_siem_stream,
+)
+from core.siem.engine import (
+    SIEMSimulationEngine,
+    create_siem_session,
     run_siem_simulation,
     summarize_siem_alerts,
 )
