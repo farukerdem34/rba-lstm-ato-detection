@@ -14,18 +14,7 @@ An unsupervised/semi-supervised anomaly detection framework for identifying **Ac
 ## Quickstart
 
 ```bash
-# 1. Generate a synthetic user (or use `extract` with the Kaggle RBA dataset)
-uv run python -m cli synthetic --num-logins 400 --seed 42 --output-dir data
-
-# 2. Run batch preprocessing, training, and evaluation
-uv run python -m cli preprocess --input-parquet data/synthetic_user_*.parquet
-uv run python -m cli train
-uv run python -m cli evaluate --no-show
-
-# 3. Run real-time SIEM streaming simulation (ECS or Splunk HEC JSONL)
-uv run python -m cli simulate --parquet data/synthetic_user_*.parquet --format ecs --output -
-
-# 4. Launch the interactive Streamlit application (Model Studio, Data Explorer, SIEM Simulation)
+# Launch the Streamlit application
 uv run streamlit run app/main.py
 ```
 
