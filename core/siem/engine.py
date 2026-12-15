@@ -266,6 +266,8 @@ class StreamingDetector:
         self._drift_ewma_var: float = 0.0
         self._drift_detected_count: int = 0
         self._in_drift_recovery: int = 0
+        self._anchor_windows: list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = []
+        self._anchor_capacity: int = min(32, max(4, self.replay_buffer_size // 8))
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -498,9 +500,14 @@ class StreamingDetector:
                 recent_idxs = [n - 1]
             recent_set = set(int(i) for i in recent_idxs)
             older_pool = np.array([i for i in range(n) if i not in recent_set])
-            diverse_k = self.batch_size - len(recent_idxs)
+            anchor_samples: list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = []
+            if self._anchor_windows:
+                ak = min(2, len(self._anchor_windows), self.batch_size - len(recent_idxs))
+                a_idxs = self._rng.choice(len(self._anchor_windows), size=ak, replace=False)
+                anchor_samples = [self._anchor_windows[int(i)] for i in a_idxs]
+            diverse_k = self.batch_size - len(recent_idxs) - len(anchor_samples)
             older_idxs = self._rng.choice(older_pool, size=diverse_k, replace=False)
-            return [buf[int(i)] for i in older_idxs] + [buf[int(i)] for i in recent_idxs]
+            return anchor_samples + [buf[int(i)] for i in older_idxs] + [buf[int(i)] for i in recent_idxs]
         if focus_latest:
             idxs = self._rng.choice(n - 1, size=self.batch_size - 1, replace=False)
             return [buf[int(i)] for i in idxs] + [buf[-1]]
@@ -1007,6 +1014,13 @@ class StreamingDetector:
         if should_train:
             if phase == "MONITORING":
                 self._update_drift_detector(float(score))
+            if len(self._replay_windows) == self.replay_buffer_size:
+                evicted = self._replay_windows[0]
+                if len(self._anchor_windows) < self._anchor_capacity:
+                    self._anchor_windows.append(evicted)
+                elif self._rng.random() < 0.1:
+                    r_idx = int(self._rng.integers(0, len(self._anchor_windows)))
+                    self._anchor_windows[r_idx] = evicted
             self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy(), window_ids))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
             if grad_steps > 0:
