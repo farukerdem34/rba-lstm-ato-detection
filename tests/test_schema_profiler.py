@@ -211,3 +211,14 @@ def test_dataset_dir_sanitizes_path_traversal(tmp_path: Path) -> None:
     resolved = Path(dataset_dir("../../etc/evil", root_dir=str(tmp_path))).resolve()
     assert resolved.is_relative_to((tmp_path / "datasets").resolve())
     assert resolved.name == "etc_evil"
+
+
+def test_local_file_connector_mixed_format_directory(tmp_path: Path) -> None:
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    pl.DataFrame({"a": [1, 2]}).write_csv(mixed_dir / "part1.csv")
+    pl.DataFrame({"a": [3, 4]}).write_parquet(mixed_dir / "part2.parquet")
+
+    combined = LocalFileConnector(str(mixed_dir)).resolve().collect()
+    assert combined.columns == ["a"]
+    assert sorted(combined["a"].to_list()) == [1, 2, 3, 4]

@@ -228,3 +228,15 @@ def test_capability_gated_rules_skip_absent_features() -> None:
     assert dec_auth["tier"] == "ALERT"
     assert dec_auth["escalated"] is True
     assert set(dec_auth["triggered_rules"]) == {"fast_switch_new_asn", "fast_switch_new_country"}
+
+
+def test_create_windows_rejects_all_anomalous_when_filtering() -> None:
+    import pytest
+
+    from core.preprocess import create_windows
+
+    x_num = np.ones((12, 2), dtype=np.float32)
+    x_cat = np.zeros((12, 0), dtype=np.int64)
+    y = np.array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], dtype=np.int64)
+    with pytest.raises(ValueError, match="No anomaly-free windows"):
+        create_windows(x_num, x_cat, y, seq_len=4, exclude_any_positive=True)

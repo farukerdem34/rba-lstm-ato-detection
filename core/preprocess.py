@@ -75,10 +75,13 @@ def create_windows(
 
     if exclude_any_positive and len(y_win_matrix) > 0:
         clean_mask = ~np.any(y_win_matrix == 1, axis=1)
-        if np.any(clean_mask):
-            X_num_win = X_num_win[clean_mask]
-            X_cat_win = X_cat_win[clean_mask]
-            y_win = y_win[clean_mask]
+        if not np.any(clean_mask):
+            raise ValueError(
+                f"No anomaly-free windows of length {seq_len} remain after filtering positive labels."
+            )
+        X_num_win = X_num_win[clean_mask]
+        X_cat_win = X_cat_win[clean_mask]
+        y_win = y_win[clean_mask]
 
     return torch.tensor(X_num_win), torch.tensor(X_cat_win), torch.tensor(y_win, dtype=torch.float32)
 

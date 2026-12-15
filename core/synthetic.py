@@ -76,8 +76,10 @@ def _generate_heuristic_normal_rows(
     for _ in range(num_rows):
         delta_sec = int(max(120, rng.lognormal(mean=8.1, sigma=0.55)))
         ts = ts + timedelta(seconds=delta_sec)
-        # Bias toward entity's regular working hours (08:00-19:00)
-        if ts.hour < 8 or ts.hour > 19:
+        # Bias toward entity's regular working hours (08:00-19:00) without moving backwards
+        if ts.hour > 19:
+            ts = (ts + timedelta(days=1)).replace(hour=int(rng.integers(9, 18)))
+        elif ts.hour < 8:
             ts = ts.replace(hour=int(rng.integers(9, 18)))
 
         ua_str, br_str, os_str, dev_str = normal_uas[int(rng.integers(0, len(normal_uas)))]
@@ -232,8 +234,8 @@ def generate_synthetic_entity(
             sampled_pd, prof, entity_id=entity_id, start_time=start_time
         )
 
-    # Inject scenario anomaly near the tail, followed by a couple normal trailing events
-    last_normal = normal_rows[-1]
+    # Inject scenario anomaly strictly after the latest normal event
+    last_normal = max(normal_rows, key=lambda r: r[prof.timestamp_col])
     last_ts: datetime = last_normal[prof.timestamp_col]
     injected_events = AnomalyInjectorFactory.generate(
         chosen_scenario,

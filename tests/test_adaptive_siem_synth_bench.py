@@ -341,3 +341,19 @@ def test_siem_auto_soc_ignores_benign_attack_ip_flag(tmp_path: Path) -> None:
     assert len(fn_tags) == 0
 
 
+def test_synthetic_timestamps_monotonic_and_anomaly_at_tail(tmp_path: Path) -> None:
+    from core.synthetic import _generate_heuristic_normal_rows
+
+    profile = rba_dataset_profile()
+    normal = _generate_heuristic_normal_rows(
+        profile, 60, entity_id="u_mono", rng=np.random.default_rng(42), start_time=datetime(2025, 1, 15, 9, 0, 0)
+    )
+    ts_list = [r[profile.timestamp_col] for r in normal]
+    assert all(ts_list[i] >= ts_list[i - 1] for i in range(1, len(ts_list)))
+
+    df, _, _ = generate_synthetic_entity(
+        profile, num_events=60, scenario="impossible_travel", seed=42, output_dir=str(tmp_path)
+    )
+    assert int(df[profile.label_col][-1]) == 1
+
+

@@ -94,10 +94,9 @@ class LocalFileConnector:
 
     def resolve(self) -> pl.LazyFrame:
         paths = self.matched_paths()
-        fmt = infer_file_format(paths[0]) if self.format == "auto" else self.format
         if len(paths) == 1:
-            return _scan_path(paths[0], fmt=fmt, infer_schema_length=self.infer_schema_length)
-        frames = [_scan_path(p, fmt=fmt, infer_schema_length=self.infer_schema_length) for p in paths]
+            return _scan_path(paths[0], fmt=self.format, infer_schema_length=self.infer_schema_length)
+        frames = [_scan_path(p, fmt=self.format, infer_schema_length=self.infer_schema_length) for p in paths]
         return pl.concat(frames, how="diagonal_relaxed")
 
     def source_spec(self) -> SourceSpec:

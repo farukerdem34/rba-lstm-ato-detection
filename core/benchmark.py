@@ -251,8 +251,16 @@ def run_drift_study(
             for col in prof.feature_columns():
                 if col.dtype == "numeric":
                     shifted[col.name] = round(float(shifted.get(col.name, 10.0) or 10.0) * 1.6, 4)
-                elif col.dtype == "categorical" and col.role in ("country", "city", "none") and col.embed:
-                    shifted[col.name] = "DE" if col.role == "country" else f"{col.slug}_phase_b"
+                elif col.role == "country":
+                    shifted[col.name] = "DE"
+                elif col.role == "city":
+                    shifted[col.name] = "Berlin"
+                elif col.role == "asn":
+                    shifted[col.name] = "3320"
+                elif col.role == "ip":
+                    shifted[col.name] = "80.156.86.10"
+                elif col.dtype == "categorical" and col.role == "none" and col.embed:
+                    shifted[col.name] = f"{col.slug}_phase_b"
             if prof.label_col:
                 shifted[prof.label_col] = 0
             drift_rows.append(shifted)
