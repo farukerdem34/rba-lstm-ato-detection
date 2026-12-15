@@ -1,0 +1,172 @@
+"""Tests for generalized SIEM streaming, profile-driven SDV/synthetic generation, and benchmarks."""
+
+from __future__ import annotations
+
+import io
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+
+from core.benchmark import (
+    format_markdown_report,
+    run_drift_study,
+    run_latency_benchmark,
+    run_scenario_eval,
+)
+from core.pipeline import PipelineManager
+from core.presets import rba_dataset_profile, transaction_fraud_profile
+from core.schema import ColumnSpec, DatasetProfile
+from core.siem import (
+    AnomalyInjectorFactory,
+    alerts_to_jsonl,
+    run_siem_simulation,
+)
+from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
+
+
+def test_siem_streaming_transactions_and_feedback_and_exports(tmp_path: Path) -> None:
+    profile = transaction_fraud_profile()
+    df, pq_path, _ = generate_synthetic_entity(
+        profile,
+        num_events=90,
+        scenario="numeric_spike",
+        entity_id="acct_stream",
+        seed=42,
+        output_dir=str(tmp_path),
+        synthesizer="heuristic",
+    )
+    assert df.height >= 85
+    assert "numeric_spike" in available_synthetic_scenarios(profile)
+    assert "impossible_travel" in available_synthetic_scenarios(profile)
+
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(profile=profile)
+    mgr.import_entity_dataframe(profile.profile_id, "acct_stream", df)
+
+    engine, mem_sink, siem_meta = mgr.create_stream_session(
+        profile.profile_id,
+        "acct_stream",
+        seq_len=6,
+        warmup_events=25,
+        hidden_dim=16,
+        num_layers=1,
+    )
+    assert siem_meta["profile_hash"] == profile.schema_hash()
+
+    # Step through warmup + monitoring
+    for _ in range(30):
+        engine.step()
+    assert engine.detector.current_phase == "MONITORING"
+
+    # Inject a generic numeric_spike anomaly live
+    injected = AnomalyInjectorFactory.generate(
+        "numeric_spike",
+        profile=profile,
+        entity_id="acct_stream",
+        last_timestamp=engine.detector.last_timestamp,
+        baseline_fields=engine.detector.last_baseline_fields,
+    )
+    engine.inject(injected)
+    alert = engine.step()
+    assert alert is not None
+    assert alert.event.anomaly_scenario == "numeric_spike"
+    assert alert.score > 0.0
+
+    # Test SOC analyst feedback loop (FP + FN + revert)
+    fb_fn = engine.tag_event(alert.event_index, "false_negative")
+    assert fb_fn["action"] == "purged_and_penalized_fn"
+    fb_rev = engine.tag_event(alert.event_index, "default")
+    assert fb_rev["action"] == "reverted_to_default"
+
+    # Verify ECS and Splunk JSONL export carry custom schema fields cleanly
+    ecs_lines = alerts_to_jsonl(mem_sink.alerts[:5], "ecs", profile=profile).strip().splitlines()
+    splunk_lines = alerts_to_jsonl(mem_sink.alerts[:5], "splunk", profile=profile).strip().splitlines()
+    ecs_doc = json.loads(ecs_lines[0])
+    splunk_doc = json.loads(splunk_lines[0])
+    assert ecs_doc["entity"]["id"] == "acct_stream"
+    assert "amount" in ecs_doc["anomaly_engine"]["fields"]
+    assert "amount" in splunk_doc["event"]["fields"]
+
+
+def test_siem_streaming_numeric_only_zero_categoricals(tmp_path: Path) -> None:
+    profile = DatasetProfile(
+        profile_id="cpu_stream",
+        name="CPU Telemetry",
+        timestamp_col="ts",
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("cpu", dtype="numeric"),
+            ColumnSpec("mem", dtype="numeric"),
+        ),
+    )
+    _, pq_path, _ = generate_synthetic_entity(
+        profile,
+        num_events=70,
+        scenario="numeric_spike",
+        seed=7,
+        output_dir=str(tmp_path),
+        synthesizer="heuristic",
+    )
+    buf = io.StringIO()
+    summary = run_siem_simulation(
+        pq_path,
+        profile,
+        seq_len=5,
+        warmup_events=20,
+        hidden_dim=12,
+        num_layers=1,
+        inject="numeric_spike",
+        output=buf,
+        siem_format="ecs",
+    )
+    assert summary["emitted_events"] >= 70
+    lines = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
+    assert any(d["anomaly_engine"]["anomaly_scenario"] == "numeric_spike" for d in lines)
+
+
+def test_sdv_synthesizer_profile_driven_on_transactions(tmp_path: Path) -> None:
+    profile = transaction_fraud_profile()
+    df, pq_path, report = generate_synthetic_entity(
+        profile,
+        num_events=80,
+        scenario="unseen_category_burst",
+        seed=42,
+        output_dir=str(tmp_path),
+        synthesizer="gaussian_copula",
+        evaluate_sdv=True,
+    )
+    assert df.height >= 75
+    assert Path(pq_path).is_file()
+    assert report is not None
+    assert report["synthesizer"] == "gaussian_copula"
+    assert report["overall_quality_pct"] > 0.0
+    assert Path(report["report_path"]).is_file()
+
+
+def test_dataset_agnostic_benchmarks_on_transactions() -> None:
+    profile = transaction_fraud_profile()
+    lat = run_latency_benchmark(profile, num_events=80, warmup_events=20, seq_len=6, hidden_dim=16, num_layers=1)
+    assert "scoring_only" in lat["regimes"]
+    assert lat["regimes"]["online_learning"]["events_measured"] > 0
+
+    scen = run_scenario_eval(
+        profile,
+        scenarios=["numeric_spike"],
+        num_events=110,
+        seq_len=6,
+        test_buffer=18,
+        epochs=3,
+        hidden_dim=16,
+    )
+    assert len(scen["scenarios"]) == 1
+    assert scen["scenarios"][0]["scenario"] == "numeric_spike"
+
+    drift = run_drift_study(profile, phase_a_events=45, phase_b_events=45, warmup_events=20, seq_len=6)
+    assert set(drift["regimes"].keys()) == {"static_frozen", "online_adaptive", "online_adaptive_soc"}
+
+    md = format_markdown_report({"profile_id": profile.profile_id, "latency": lat, "scenarios": scen, "drift": drift})
+    assert "Latency & Throughput" in md
+    assert "Behavioral Drift Study" in md

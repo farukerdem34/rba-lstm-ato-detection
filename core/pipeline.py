@@ -355,3 +355,40 @@ class PipelineManager:
             results["executed_stages"].append("evaluate")
 
         return results
+
+    def create_stream_session(
+        self,
+        dataset_id: str,
+        entity_id: str | None = None,
+        *,
+        seq_len: int = 10,
+        warmup_events: int = 30,
+        fail_window: int = 5,
+        fast_switch_sec: int = 7200,
+        force_preprocess: bool = False,
+        **detector_kwargs: Any,
+    ):
+        """Prepare SIEM metadata (if missing or stale) and return (engine, mem_sink, siem_meta)."""
+        from core.siem.engine import create_siem_session, load_siem_meta, preprocess_siem_stream
+
+        profile = self.load_profile(dataset_id)
+        ws = self.workspace(dataset_id, entity_id)
+        if not os.path.isfile(ws.events_path):
+            raise FileNotFoundError(
+                f"Entity events Parquet not found at {ws.events_path}; extract entity first."
+            )
+        status = self.stage_status(dataset_id, entity_id)
+        if force_preprocess or not status["siem"]["fresh"]:
+            siem_meta = preprocess_siem_stream(
+                ws.events_path,
+                profile,
+                output_dir=ws.siem_dir,
+                seq_len=seq_len,
+                warmup_events=warmup_events,
+                fail_window=fail_window,
+                fast_switch_sec=fast_switch_sec,
+            )
+        else:
+            siem_meta = load_siem_meta(ws.siem_dir)
+        engine, mem_sink = create_siem_session(ws.events_path, profile, siem_meta, **detector_kwargs)
+        return engine, mem_sink, siem_meta

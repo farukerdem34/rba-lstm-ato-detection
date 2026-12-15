@@ -1,12 +1,12 @@
-"""SIEM-ready single-user streaming anomaly detection engine."""
+"""Profile-driven real-time SIEM streaming package (ECS & Splunk HEC compatible)."""
 
 from core.siem.adapters import (
     AlertSink,
+    AnomalyInjectorFactory,
     EventSource,
     InMemorySink,
     JsonlFileSink,
     ParquetReplaySource,
-    SyntheticAttackFactory,
 )
 from core.siem.engine import (
     SIEMSimulationEngine,
@@ -18,21 +18,21 @@ from core.siem.engine import (
     summarize_siem_alerts,
 )
 from core.siem.features import StreamFeatureState
-from core.siem.schema import ANALYST_TAGS, LoginEvent, SIEMAlert, alerts_to_jsonl, parse_timestamp
+from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert, alerts_to_jsonl, parse_timestamp
 
 __all__ = [
     "ANALYST_TAGS",
     "AlertSink",
+    "AnomalyInjectorFactory",
+    "EventRecord",
     "EventSource",
     "InMemorySink",
     "JsonlFileSink",
-    "LoginEvent",
     "ParquetReplaySource",
     "SIEMAlert",
     "SIEMSimulationEngine",
     "StreamFeatureState",
     "StreamingDetector",
-    "SyntheticAttackFactory",
     "alerts_to_jsonl",
     "create_siem_session",
     "load_siem_meta",

@@ -1,4 +1,4 @@
-"""Real-time prequential online-learning StreamingDetector and SIEMSimulationEngine."""
+"""Profile-driven prequential online-learning StreamingDetector and SIEMSimulationEngine."""
 
 from __future__ import annotations
 
@@ -22,47 +22,54 @@ from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
 from core.explain import explain_window
 from core.model import LSTMAutoencoder
-from core.preprocess import build_features, get_feature_columns, load_sorted_user_parquet
-from core.train import _fit_mahalanobis_stats
+from core.preprocess import build_features, load_sorted_entity_parquet
+from core.schema import DatasetProfile
 from core.siem.adapters import (
     AlertSink,
+    AnomalyInjectorFactory,
     EventSource,
     InMemorySink,
     JsonlFileSink,
     ParquetReplaySource,
-    SyntheticAttackFactory,
 )
 from core.siem.features import StreamFeatureState
-from core.siem.schema import ANALYST_TAGS, LoginEvent, SIEMAlert
+from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert
+from core.train import _fit_mahalanobis_stats
+
 
 def preprocess_siem_stream(
     parquet_path: str,
+    profile: DatasetProfile,
     *,
     output_dir: str | None = None,
     seq_len: int = 10,
     warmup_events: int = 30,
     fail_window: int = 5,
     fast_switch_sec: int = 7200,
-) -> dict:
-    """Fit causal SIEM-only scaler & vocab on the initial warm-up prefix (no Model Studio dependency)."""
+) -> dict[str, Any]:
+    """Fit causal SIEM-only scaler & vocab on the initial warm-up prefix for any DatasetProfile."""
     if seq_len < 2:
         raise ValueError(f"seq_len must be >= 2, got {seq_len}")
     if warmup_events < 2:
         raise ValueError(f"warmup_events must be >= 2, got {warmup_events}")
 
-    raw_df = load_sorted_user_parquet(parquet_path)
+    raw_df = load_sorted_entity_parquet(parquet_path, profile)
     total_rows = raw_df.height
     if total_rows == 0:
         raise ValueError(f"Parquet file '{parquet_path}' has no rows.")
 
-    user_id = (
-        str(raw_df["User ID"][0])
-        if "User ID" in raw_df.columns and total_rows > 0
+    entity_id = (
+        str(raw_df[profile.entity_col][0])
+        if (profile.entity_col and profile.entity_col in raw_df.columns and total_rows > 0)
         else Path(parquet_path).stem
     )
 
-    df = build_features(raw_df, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
-    num_cols, cat_cols = get_feature_columns(df)
+    df, num_cols, cat_cols = build_features(
+        raw_df,
+        profile,
+        fail_window=fail_window,
+        fast_switch_sec=fast_switch_sec,
+    )
 
     effective_warmup = max(1, min(int(warmup_events), total_rows))
     warmup_df = df.slice(0, effective_warmup)
@@ -76,9 +83,12 @@ def preprocess_siem_stream(
         vocab[col] = {val: idx + 1 for idx, val in enumerate(uniq)}
     cat_dims = [len(vocab[col]) + 1 for col in cat_cols]
 
-    siem_meta = {
+    siem_meta: dict[str, Any] = {
         "input_parquet": os.path.abspath(parquet_path),
-        "user_id": user_id,
+        "profile_id": profile.profile_id,
+        "profile_hash": profile.schema_hash(),
+        "profile": profile.to_dict(),
+        "entity_id": entity_id,
         "total_rows": total_rows,
         "seq_len": int(seq_len),
         "warmup_events": effective_warmup,
@@ -96,18 +106,18 @@ def preprocess_siem_stream(
     if output_dir is not None:
         os.makedirs(output_dir, exist_ok=True)
         with open(os.path.join(output_dir, "siem_meta.json"), "w", encoding="utf-8") as f:
-            json.dump(siem_meta, f, indent=2)
+            json.dump(siem_meta, f, ensure_ascii=False, indent=2)
 
     return siem_meta
 
 
-def load_siem_meta(siem_dir: str) -> dict:
-    """Load SIEM-only preprocessing metadata from ``siem_meta.json``."""
+def load_siem_meta(siem_dir: str) -> dict[str, Any]:
+    """Load SIEM-only preprocessing metadata from siem_meta.json."""
     with open(os.path.join(siem_dir, "siem_meta.json"), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def _scaler_from_meta(meta: dict) -> StandardScaler:
+def _scaler_from_meta(meta: dict[str, Any]) -> StandardScaler:
     scaler = StandardScaler()
     scaler.mean_ = np.asarray(meta["scaler_mean"], dtype=np.float64)
     scaler.scale_ = np.asarray(meta["scaler_scale"], dtype=np.float64)
@@ -117,11 +127,11 @@ def _scaler_from_meta(meta: dict) -> StandardScaler:
 
 
 class StreamingDetector:
-    """Prequential online-learning RBA-LSTM detector that trains from scratch on incoming events."""
+    """Prequential online-learning LSTM/GRU detector driven by DatasetProfile."""
 
     def __init__(
         self,
-        siem_meta: dict,
+        siem_meta: dict[str, Any],
         *,
         hidden_dim: int = 32,
         num_layers: int = 2,
@@ -146,8 +156,10 @@ class StreamingDetector:
         fn_ttl: int = 20,
         feedback_lr_scale: float = 0.5,
         max_event_history: int = 2000,
+        lang: str = "en",
     ) -> None:
-        self.meta: dict = dict(siem_meta)
+        self.meta: dict[str, Any] = dict(siem_meta)
+        self.profile: DatasetProfile = DatasetProfile.from_dict(self.meta["profile"])
         self.num_cols: list[str] = list(self.meta["num_cols"])
         self.cat_cols: list[str] = list(self.meta["cat_cols"])
         self.cat_dims: list[int] = list(self.meta["cat_dims"])
@@ -157,6 +169,7 @@ class StreamingDetector:
         self.fail_window: int = int(self.meta.get("fail_window", 5))
         self.fast_switch_sec: int = int(self.meta.get("fast_switch_sec", 7200))
         self.scaler = _scaler_from_meta(self.meta)
+        self.lang = lang
 
         self.hidden_dim = int(hidden_dim)
         self.num_layers = int(num_layers)
@@ -185,6 +198,7 @@ class StreamingDetector:
 
         self._criterion = nn.MSELoss()
         self.feature_state = StreamFeatureState(
+            self.profile,
             fail_window=self.fail_window,
             fast_switch_sec=self.fast_switch_sec,
         )
@@ -247,7 +261,7 @@ class StreamingDetector:
         self.last_train_loss: float | None = None
         self._normal_updates_since_maha: int = 0
         self._last_timestamp: datetime | None = None
-        self._country_counts: Counter[str] = Counter()
+        self._last_baseline_fields: dict[str, Any] | None = None
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -284,7 +298,6 @@ class StreamingDetector:
         fn_ttl: int | None = None,
         feedback_lr_scale: float | None = None,
     ) -> None:
-        """Update scoring/decision parameters without resetting learned weights."""
         if sigma is not None:
             self.sigma = float(sigma)
         if scoring_mode is not None:
@@ -363,7 +376,6 @@ class StreamingDetector:
 
     @property
     def tier_thresholds(self) -> dict[str, float]:
-        """Return active numeric score thresholds for MFA, ALERT, and BLOCK (clamped to static anchor band)."""
         raw = self._thresholds_for(self.active_val_errors)
         if not self.adaptive_threshold:
             return raw
@@ -386,7 +398,6 @@ class StreamingDetector:
 
     @property
     def static_alert_threshold(self) -> float:
-        """Return post-warmup calibrated ALERT threshold for adaptive drift comparison."""
         return self._thresholds_for(self._static_val_errors())["ALERT"]
 
     @property
@@ -394,25 +405,24 @@ class StreamingDetector:
         return self._last_timestamp or datetime.now(timezone.utc).replace(tzinfo=None)
 
     @property
-    def home_country(self) -> str:
-        if not self._country_counts:
-            return "US"
-        return self._country_counts.most_common(1)[0][0]
+    def last_baseline_fields(self) -> dict[str, Any] | None:
+        return dict(self._last_baseline_fields) if self._last_baseline_fields is not None else None
 
     def reset_state(self) -> None:
-        """Reset stream state and re-initialize the model weights from scratch."""
         self._init_fresh_state()
 
-    def _encode_event(self, event: LoginEvent) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
+    def _encode_event(self, event: EventRecord) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
         raw_feats, cat_vals = self.feature_state.update_and_extract(event)
         raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
         scaled_num = self.scaler.transform(raw_num.reshape(1, -1))[0].astype(np.float32)
-        cat_vec = np.array(
-            [self.vocab[col].get(str(cat_vals[col]), 0) for col in self.cat_cols],
-            dtype=np.int64,
-        )
+        if self.cat_cols:
+            cat_vec = np.array(
+                [self.vocab[col].get(str(cat_vals[col]), 0) for col in self.cat_cols],
+                dtype=np.int64,
+            )
+        else:
+            cat_vec = np.zeros(0, dtype=np.int64)
         self._last_timestamp = event.timestamp
-        self._country_counts[event.country] += 1
         return raw_feats, raw_num, scaled_num, cat_vec
 
     def _update_mahalanobis_stats(self) -> None:
@@ -426,7 +436,6 @@ class StreamingDetector:
         self._maha_mu = stats["mu"]
         self._maha_precision = stats["precision"]
 
-        # Backfill Mahalanobis baseline on first activation so scores are never compared against MSE thresholds
         if not self._adaptive_maha_buffer:
             for d, w_ids in zip(stats["val_mahalanobis"], self._res_ids):
                 if math.isfinite(float(d)):
@@ -442,7 +451,6 @@ class StreamingDetector:
         return float(max(0.0, float(diff @ self._maha_precision @ diff)))
 
     def _mse_margin_target(self) -> float:
-        """Compute a safe upper MSE margin for bounded hinge loss on analyst-tagged false negatives."""
         mse_errs = (
             self._calibrated_mse_errors
             if len(self._calibrated_mse_errors) >= 5
@@ -455,7 +463,6 @@ class StreamingDetector:
         return 1.0
 
     def _maha_margin_target(self) -> float:
-        """Compute a safe upper Mahalanobis margin for bounded hinge loss on analyst-tagged false negatives."""
         maha_errs = (
             self._calibrated_maha_errors
             if len(self._calibrated_maha_errors) >= 5
@@ -472,7 +479,6 @@ class StreamingDetector:
         *,
         focus_latest: bool = False,
     ) -> list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]]:
-        """Randomly sample a mini-batch from replay windows to prevent catastrophic forgetting."""
         buf = list(self._replay_windows)
         n = len(buf)
         if n <= self.batch_size:
@@ -484,7 +490,6 @@ class StreamingDetector:
         return [buf[int(i)] for i in idxs]
 
     def _tick_attack_ttl(self) -> None:
-        """Decrement remaining TTL on FN attack windows and expire stale entries."""
         if not self._attack_windows:
             return
         self._attack_windows = deque(
@@ -500,7 +505,6 @@ class StreamingDetector:
         focus_normal: bool = False,
         include_attacks: bool = True,
     ) -> float:
-        """Run mini-batch online gradient update on sampled normal replay windows (+ TTL-bounded FN margin)."""
         has_normal = len(self._replay_windows) > 0
         active_attacks = (
             [w for w in self._attack_windows if is_feedback or w[3] > 0]
@@ -583,7 +587,6 @@ class StreamingDetector:
         self._maha_precision = None
 
     def _recalibrate_baseline(self) -> None:
-        """Snapshot the post-warmup model's frozen static anchor distribution on clean replay windows."""
         if not self._replay_windows:
             self._clear_all_baselines()
             return
@@ -621,7 +624,6 @@ class StreamingDetector:
             self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
 
     def _score_window(self, num_seq: np.ndarray, cat_seq: np.ndarray) -> tuple[float, float | None, float]:
-        """Evaluate current model on a single window and return (mse_score, maha_score, active_score)."""
         x_num_t = torch.from_numpy(num_seq).unsqueeze(0).float()
         x_cat_t = torch.from_numpy(cat_seq).unsqueeze(0).long()
         self.model.eval()
@@ -649,7 +651,6 @@ class StreamingDetector:
         return kept_v, kept_i
 
     def _purge_from_normal(self, event_index: int, *, include_contaminated: bool = False) -> bool:
-        """Remove an event (and optionally any subsequent contaminated windows) from normal buffers."""
         before_len = len(self._replay_windows)
         if include_contaminated:
             self._replay_windows = deque(
@@ -673,7 +674,6 @@ class StreamingDetector:
         return len(self._replay_windows) < before_len
 
     def _purge_from_attacks(self, event_index: int) -> bool:
-        """Remove an event from confirmed false-negative attack windows."""
         if not any(w[0] == event_index for w in self._attack_windows):
             return False
         self._attack_windows = deque(
@@ -683,7 +683,6 @@ class StreamingDetector:
         return True
 
     def record_feedback(self, event_index: int, tag: str) -> dict[str, Any]:
-        """Apply SOC analyst verdict ('default', 'false_positive', 'false_negative') without in-sample recalibration."""
         norm_tag = str(tag).strip().lower()
         if norm_tag not in ANALYST_TAGS:
             raise ValueError(f"Unsupported analyst tag {tag!r}. Expected one of {ANALYST_TAGS}.")
@@ -703,7 +702,6 @@ class StreamingDetector:
         if prev_tag == norm_tag:
             action = "confirmed_default" if norm_tag == "default" else "already_tagged"
         elif norm_tag == "false_negative":
-            # Missed attack: purge event + contaminated subsequent windows, penalize via TTL-bounded margin
             self._purge_from_normal(event_index, include_contaminated=True)
             self._purge_from_attacks(event_index)
             if not self._replay_windows:
@@ -720,7 +718,6 @@ class StreamingDetector:
             self._feedback_tags[event_index] = norm_tag
             action = "purged_and_penalized_fn"
         elif norm_tag == "false_positive":
-            # Benign false alarm: remove from attacks, admit to normal replay, train with scaled LR
             self._purge_from_attacks(event_index)
             self._purge_from_normal(event_index, include_contaminated=False)
             self._replay_windows.append((event_index, num_seq.copy(), cat_seq.copy(), win_ids))
@@ -733,7 +730,6 @@ class StreamingDetector:
             self._feedback_tags[event_index] = norm_tag
             action = "trained_fp_as_normal"
         else:
-            # Revert prior FP/FN override back to default (TP / TN)
             if prev_tag == "false_negative":
                 self._purge_from_attacks(event_index)
                 if rec["trained_as_normal"]:
@@ -763,8 +759,7 @@ class StreamingDetector:
             "train_loss": train_loss,
         }
 
-    def warmup(self, events: Iterable[LoginEvent], *, populate_window: bool = True) -> int:
-        """Optionally fast-forward initial baseline events through online training without emitting alerts."""
+    def warmup(self, events: Iterable[EventRecord], *, populate_window: bool = True) -> int:
         count = 0
         for ev in events:
             self.score_event(ev)
@@ -775,8 +770,8 @@ class StreamingDetector:
             self._window_ids.clear()
         return count
 
-    def score_event(self, event: LoginEvent) -> SIEMAlert:
-        """Prequential step: test incoming LoginEvent first, then update model weights on normal windows."""
+    def score_event(self, event: EventRecord) -> SIEMAlert:
+        """Prequential step: test incoming EventRecord first, then update model weights on normal windows."""
         t0 = time.perf_counter()
         raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event)
         self._window_num.append(scaled_num)
@@ -802,7 +797,7 @@ class StreamingDetector:
         x_num_t = torch.from_numpy(num_seq).unsqueeze(0).float()
         x_cat_t = torch.from_numpy(cat_seq).unsqueeze(0).long()
 
-        # 1. TEST FIRST (strictly prequential, zero leakage)
+        # 1. TEST FIRST (strictly prequential)
         self.model.eval()
         with torch.no_grad():
             recon = self.model(x_num_t, x_cat_t)
@@ -840,9 +835,9 @@ class StreamingDetector:
                 features=raw_feats,
                 config=self.decision_config,
                 thresholds=active_thresholds,
+                custom_rules=self.profile.rules,
             )
         else:
-            # Cold-start warmup: ML baseline is still being learned, keep deterministic rule guard active
             percentile = (
                 float(compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0])
                 if len(val_errs) >= 5
@@ -855,13 +850,19 @@ class StreamingDetector:
                 0.0,
                 features=raw_feats,
                 config=self.decision_config,
+                custom_rules=self.profile.rules,
             )
 
-        reasons = explain_window(last_sq_err, self.num_cols, raw_values_row=raw_num, top_k=3)
+        reasons = explain_window(
+            last_sq_err,
+            self.num_cols,
+            raw_values_row=raw_num,
+            top_k=3,
+            lang=self.lang,
+        )
         threshold = self.tier_thresholds["ALERT"] if len(val_errs) >= 5 else 0.0
 
-        # 2. TRAIN SECOND (online weight update on normal windows only; attacks never poison weights)
-        # Roll back high-severity alerts from the sliding sequence window so attacks don't contaminate future normal windows
+        # 2. TRAIN SECOND (attacks never poison weights or sliding window)
         if decision["tier"] in ("ALERT", "BLOCK") and len(self._window_num) > 0:
             self._window_num.pop()
             self._window_cat.pop()
@@ -874,6 +875,7 @@ class StreamingDetector:
             or (phase == "MONITORING" and decision["tier"] == "ALLOW")
         )
         if should_train:
+            self._last_baseline_fields = dict(event.fields)
             self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy(), window_ids))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
             if grad_steps > 0:
@@ -903,7 +905,6 @@ class StreamingDetector:
                         self._adaptive_maha_buffer.append(maha_score)
                         self._adaptive_maha_ids.append(window_ids)
 
-        # Cache scored window so SOC analysts can retroactively tag FP / FN / TP-TN
         self._event_records[self._event_counter] = {
             "event_index": self._event_counter,
             "num_seq": num_seq.copy(),
@@ -922,7 +923,6 @@ class StreamingDetector:
             self._recalibrate_baseline()
 
         inference_ms = (time.perf_counter() - t0) * 1000.0
-
         alert = SIEMAlert(
             event=event,
             event_index=self._event_counter,
@@ -937,6 +937,7 @@ class StreamingDetector:
             triggered_rules=list(decision["triggered_rules"]),
             top_reasons=reasons,
             inference_ms=inference_ms,
+            dataset_id=self.profile.profile_id,
             is_warmup_padded=is_padded,
             phase=phase,
             model_updated=model_updated,
@@ -947,7 +948,7 @@ class StreamingDetector:
 
 
 class SIEMSimulationEngine:
-    """Orchestrates an EventSource, live attack injection queue, online StreamingDetector, and AlertSinks."""
+    """Orchestrates an EventSource, live anomaly injection queue, StreamingDetector, and AlertSinks."""
 
     def __init__(
         self,
@@ -963,7 +964,7 @@ class SIEMSimulationEngine:
         self.sinks: list[AlertSink] = list(sinks)
         self.populate_window_on_warmup = bool(populate_window_on_warmup)
         self.auto_soc_analyst: bool = bool(auto_soc_analyst)
-        self._injection_queue: deque[LoginEvent] = deque()
+        self._injection_queue: deque[EventRecord] = deque()
         self.warmup_count: int = 0
         self.processed_count: int = 0
         self._warmed_up: bool = False
@@ -982,7 +983,6 @@ class SIEMSimulationEngine:
         return self.pending_injections == 0 and rem == 0
 
     def warmup(self) -> int:
-        """Fast-forward any pre-split warmup_events if the source has them (no-op when replay_all=True)."""
         if self._warmed_up:
             return self.warmup_count
         if isinstance(self.source, ParquetReplaySource) and self.source.warmup_events:
@@ -993,9 +993,8 @@ class SIEMSimulationEngine:
         self._warmed_up = True
         return self.warmup_count
 
-    def inject(self, events: LoginEvent | Sequence[LoginEvent]) -> int:
-        """Enqueue one or more live LoginEvents to be processed ahead of replay events."""
-        if isinstance(events, LoginEvent):
+    def inject(self, events: EventRecord | Sequence[EventRecord]) -> int:
+        if isinstance(events, EventRecord):
             self._injection_queue.append(events)
             return 1
         for ev in events:
@@ -1004,32 +1003,25 @@ class SIEMSimulationEngine:
 
     @staticmethod
     def _simulate_soc_verdict(alert: SIEMAlert) -> str:
-        """Simulate a SOC analyst with full post-hoc ground truth (never exposed to the model at inference)."""
         ev = alert.event
-        has_label = (
-            ev.ground_truth_ato is not None
-            or ev.is_attack_ip is not None
-            or ev.source == "injected"
-        )
+        is_atk_ip = ev.metadata.get("is_attack_ip")
+        has_label = ev.ground_truth_anomaly is not None or is_atk_ip is not None or ev.source == "injected"
         if not has_label:
             return "default"
-        is_attack = bool(ev.ground_truth_ato) or bool(ev.is_attack_ip) or ev.source == "injected"
-        if is_attack and alert.tier == "ALLOW":
+        is_anom = bool(ev.ground_truth_anomaly) or bool(is_atk_ip) or ev.source == "injected"
+        if is_anom and alert.tier == "ALLOW":
             return "false_negative"
-        if (not is_attack) and alert.tier in ("ALERT", "BLOCK"):
+        if (not is_anom) and alert.tier in ("ALERT", "BLOCK"):
             return "false_positive"
         return "default"
 
     def step(self) -> SIEMAlert | None:
-        """Process exactly one event (injected first, else next from EventSource) and emit to sinks."""
         if not self._warmed_up:
             self.warmup()
-
         if self._injection_queue:
             event = self._injection_queue.popleft()
         else:
             event = self.source.next_event()
-
         if event is None:
             return None
 
@@ -1051,7 +1043,6 @@ class SIEMSimulationEngine:
         return alert
 
     def tag_event(self, event_index: int, tag: str) -> dict[str, Any]:
-        """Apply a SOC analyst tag ('default', 'false_positive', 'false_negative') and sync in-memory sinks."""
         result = self.detector.record_feedback(event_index, tag)
         for sink in self.sinks:
             if isinstance(sink, InMemorySink):
@@ -1059,7 +1050,6 @@ class SIEMSimulationEngine:
         return result
 
     def reset(self) -> None:
-        """Reset source, re-initialize detector weights from scratch, and clear injection queue."""
         self.source.reset()
         self.detector.reset_state()
         self._injection_queue.clear()
@@ -1069,7 +1059,6 @@ class SIEMSimulationEngine:
         self.warmup()
 
     def run_all(self, *, delay_sec: float = 0.0, max_events: int | None = None) -> int:
-        """Drain the stream (optionally throttled) and flush all sinks."""
         if not self._warmed_up:
             self.warmup()
         emitted = 0
@@ -1086,7 +1075,6 @@ class SIEMSimulationEngine:
 
 
 def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
-    """Compute tier counts, high-severity totals, and average latency across SIEMAlerts."""
     tier_counts = Counter(a.tier for a in alerts)
     total = len(alerts)
     avg_ms = (sum(a.inference_ms for a in alerts) / total) if total else 0.0
@@ -1101,16 +1089,16 @@ def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
 
 def create_siem_session(
     parquet_path: str,
-    siem_meta: dict,
+    profile: DatasetProfile,
+    siem_meta: dict[str, Any],
     *,
     extra_sinks: Sequence[AlertSink] = (),
     max_memory_events: int | None = None,
     auto_soc_analyst: bool = False,
     **detector_kwargs: Any,
 ) -> tuple[SIEMSimulationEngine, InMemorySink]:
-    """Wire a fresh StreamingDetector, ParquetReplaySource, InMemorySink, and SIEMSimulationEngine."""
     detector = StreamingDetector(siem_meta, **detector_kwargs)
-    source = ParquetReplaySource(parquet_path, replay_all=True)
+    source = ParquetReplaySource(parquet_path, profile, replay_all=True)
     mem_sink = InMemorySink(max_events=max_memory_events)
     engine = SIEMSimulationEngine(
         source=source,
@@ -1123,6 +1111,7 @@ def create_siem_session(
 
 def run_siem_simulation(
     parquet_path: str,
+    profile: DatasetProfile,
     *,
     siem_dir: str | None = None,
     seq_len: int = 10,
@@ -1147,9 +1136,9 @@ def run_siem_simulation(
     speed: float = 0.0,
     inject: str | None = None,
     max_events: int | None = None,
-    splunk_index: str = "rba_alerts",
+    splunk_index: str = "anomaly_alerts",
 ) -> dict[str, Any]:
-    """Run an end-to-end from-scratch SIEM replay, injecting attacks only after warmup."""
+    """Run an end-to-end from-scratch SIEM replay for any DatasetProfile."""
     if adaptive_window < 10:
         raise ValueError("adaptive_window must be >= 10.")
     if not os.path.isfile(parquet_path):
@@ -1157,17 +1146,20 @@ def run_siem_simulation(
 
     siem_meta = preprocess_siem_stream(
         parquet_path,
+        profile,
         output_dir=siem_dir,
         seq_len=seq_len,
         warmup_events=warmup_events,
     )
     jsonl_sink = JsonlFileSink(
         output,
+        profile=profile,
         siem_format=siem_format,
         splunk_index=splunk_index,
     )
     engine, mem_sink = create_siem_session(
         parquet_path,
+        profile,
         siem_meta,
         extra_sinks=[jsonl_sink],
         hidden_dim=hidden_dim,
@@ -1190,7 +1182,6 @@ def run_siem_simulation(
     delay_sec = (1.0 / speed) if speed and speed > 0 else 0.0
     try:
         if inject:
-            factory_fn = getattr(SyntheticAttackFactory, inject)
             pre_budget = (
                 min(engine.detector.warmup_events, max_events)
                 if max_events is not None
@@ -1199,10 +1190,12 @@ def run_siem_simulation(
             emitted = engine.run_all(delay_sec=delay_sec, max_events=pre_budget)
             remaining_budget = None if max_events is None else max(0, max_events - emitted)
             if remaining_budget is None or remaining_budget > 0:
-                injected = factory_fn(
-                    user_id=engine.source.user_id,
+                injected = AnomalyInjectorFactory.generate(
+                    inject,
+                    profile=profile,
+                    entity_id=engine.source.entity_id,
                     last_timestamp=engine.detector.last_timestamp,
-                    home_country=engine.detector.home_country,
+                    baseline_fields=engine.detector.last_baseline_fields,
                 )
                 engine.inject(injected)
                 emitted += engine.run_all(delay_sec=delay_sec, max_events=remaining_budget)
@@ -1213,7 +1206,8 @@ def run_siem_simulation(
 
     stats = summarize_siem_alerts(mem_sink.alerts)
     return {
-        "user_id": engine.source.user_id,
+        "dataset_id": profile.profile_id,
+        "entity_id": engine.source.entity_id,
         "warmup_events": engine.detector.warmup_events,
         "train_steps": engine.detector.train_steps,
         "emitted_events": emitted,

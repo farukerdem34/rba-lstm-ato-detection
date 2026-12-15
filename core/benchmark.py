@@ -1,10 +1,9 @@
-"""Production-readiness benchmarks: SIEM latency/throughput, per-scenario eval, and drift study."""
+"""Dataset-agnostic production benchmarks: SIEM latency, per-scenario eval, and behavioral drift."""
 
 from __future__ import annotations
 
 import os
 import platform
-import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,14 +14,12 @@ import polars as pl
 import torch
 
 from core.evaluate import compute_test_errors, evaluate_predictions
+from core.presets import rba_dataset_profile
 from core.preprocess import run_preprocessing
-from core.siem.adapters import InMemorySink, JsonlFileSink, ParquetReplaySource
-from core.siem.engine import (
-    SIEMSimulationEngine,
-    StreamingDetector,
-    preprocess_siem_stream,
-)
-from core.synthetic import SCENARIO_CHOICES, generate_synthetic_user
+from core.schema import DatasetProfile
+from core.siem.adapters import AnomalyInjectorFactory, InMemorySink, JsonlFileSink, ParquetReplaySource
+from core.siem.engine import SIEMSimulationEngine, StreamingDetector, preprocess_siem_stream
+from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
 from core.train import train_model
 
 
@@ -63,8 +60,9 @@ def _latency_stats(latencies_ms: list[float], total_wall_sec: float) -> dict[str
 
 
 def run_latency_benchmark(
+    profile: DatasetProfile | None = None,
     *,
-    num_events: int = 400,
+    num_events: int = 300,
     warmup_events: int = 30,
     seq_len: int = 10,
     hidden_dim: int = 32,
@@ -73,12 +71,13 @@ def run_latency_benchmark(
     seed: int = 42,
     parquet_path: str | None = None,
 ) -> dict[str, Any]:
-    """Measure StreamingDetector per-event latency (p50/p95/p99/max ms) and EPS throughput."""
-    with tempfile.TemporaryDirectory(prefix="rba_bench_lat_") as tmp_dir:
+    """Measure StreamingDetector per-event latency (p50/p95/p99/max ms) and EPS for any DatasetProfile."""
+    prof = profile or rba_dataset_profile()
+    with tempfile.TemporaryDirectory(prefix="adaptive_bench_lat_") as tmp_dir:
         if parquet_path is None:
-            _, pq_path = generate_synthetic_user(
-                num_logins=max(120, num_events),
-                scenario="impossible_travel",
+            _, pq_path, _ = generate_synthetic_entity(
+                prof,
+                num_events=max(100, num_events),
                 seed=seed,
                 output_dir=tmp_dir,
                 synthesizer="heuristic",
@@ -89,6 +88,7 @@ def run_latency_benchmark(
         siem_dir = os.path.join(tmp_dir, "siem_meta")
         siem_meta = preprocess_siem_stream(
             pq_path,
+            prof,
             output_dir=siem_dir,
             seq_len=seq_len,
             warmup_events=warmup_events,
@@ -100,9 +100,8 @@ def run_latency_benchmark(
             ("online_learning", 1, True, None),
             ("e2e_ecs_jsonl", 1, True, os.path.join(tmp_dir, "ecs_alerts.jsonl")),
         ]
-
         for name, grad_steps, adaptive, jsonl_path in regime_specs:
-            source = ParquetReplaySource(pq_path)
+            source = ParquetReplaySource(pq_path, prof, replay_all=True)
             detector = StreamingDetector(
                 siem_meta,
                 hidden_dim=hidden_dim,
@@ -113,13 +112,12 @@ def run_latency_benchmark(
                 online_grad_steps=grad_steps,
             )
             sink = (
-                JsonlFileSink(jsonl_path, siem_format="ecs")
+                JsonlFileSink(jsonl_path, profile=prof, siem_format="ecs")
                 if jsonl_path is not None
                 else InMemorySink()
             )
             engine = SIEMSimulationEngine(source, detector, sinks=[sink])
 
-            # Warmup phase (not counted in steady-state latency)
             for _ in range(warmup_events):
                 if engine.is_exhausted:
                     break
@@ -135,13 +133,12 @@ def run_latency_benchmark(
                     break
                 latencies_ms.append(elapsed_ms)
             total_wall = time.perf_counter() - t_start
-            if hasattr(sink, "close"):
-                sink.close()
-
+            sink.close()
             regimes[name] = _latency_stats(latencies_ms, total_wall)
 
     return {
         "env": _env_metadata(),
+        "profile_id": prof.profile_id,
         "config": {
             "num_events": int(num_events),
             "warmup_events": int(warmup_events),
@@ -155,500 +152,204 @@ def run_latency_benchmark(
     }
 
 
-def _tier_rank(tier: str) -> int:
-    return {"ALLOW": 0, "MFA": 1, "ALERT": 2, "BLOCK": 3}.get(tier, 0)
-
-
 def run_scenario_eval(
+    profile: DatasetProfile | None = None,
     *,
-    scenarios: tuple[str, ...] = SCENARIO_CHOICES,
-    seeds: tuple[int, ...] = (42, 100, 202),
-    num_logins: int = 300,
-    seq_len: int = 10,
-    test_buffer: int = 20,
-    epochs: int = 20,
-    hidden_dim: int = 32,
-    num_layers: int = 2,
-    rnn_type: str = "lstm",
+    scenarios: list[str] | None = None,
+    num_events: int = 240,
+    seq_len: int = 8,
+    test_buffer: int = 25,
+    epochs: int = 12,
+    hidden_dim: int = 24,
     sigma: float = 3.0,
-    warmup_events: int = 30,
-    synthesizer: str = "heuristic",
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Evaluate all synthetic ATO scenarios across seeds in both batch and SIEM streaming modes."""
-    per_run: list[dict[str, Any]] = []
+    """Evaluate batch anomaly detection across all scenarios applicable to a DatasetProfile."""
+    prof = profile or rba_dataset_profile()
+    chosen = scenarios or available_synthetic_scenarios(prof)
+    rows: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="rba_bench_scen_") as tmp_dir:
-        for scenario in scenarios:
-            for seed in seeds:
-                run_dir = os.path.join(tmp_dir, f"{scenario}_s{seed}")
-                os.makedirs(run_dir, exist_ok=True)
-                _, pq_path = generate_synthetic_user(
-                    num_logins=num_logins,
-                    ato_position=0.75,
-                    scenario=scenario,
-                    seed=seed,
-                    output_dir=run_dir,
-                    synthesizer=synthesizer,
-                    evaluate=False,
-                )
-
-                # 1. Batch evaluation (preprocess -> train -> evaluate)
-                proc_dir = os.path.join(run_dir, "processed")
-                model_dir = os.path.join(run_dir, "model")
-                run_preprocessing(
-                    input_parquet=pq_path,
-                    output_dir=proc_dir,
-                    seq_len=seq_len,
-                    test_buffer=max(test_buffer, seq_len),
-                )
-                train_model(
-                    data_dir=proc_dir,
-                    output_dir=model_dir,
-                    hidden_dim=hidden_dim,
-                    num_layers=num_layers,
-                    epochs=epochs,
-                    patience=5,
-                    seed=seed,
-                    device_arg="cpu",
-                    rnn_type=rnn_type,
-                )
-                err_bundle = compute_test_errors(
-                    data_dir=proc_dir,
-                    model_dir=model_dir,
-                )
-                batch_metrics = evaluate_predictions(
-                    err_bundle["test_errors"],
-                    err_bundle["val_errors"],
-                    err_bundle["y_test"],
-                    sigma=sigma,
-                )
-
-                # 2. SIEM streaming evaluation
-                siem_dir = os.path.join(run_dir, "siem")
-                siem_meta = preprocess_siem_stream(
-                    pq_path,
-                    output_dir=siem_dir,
-                    seq_len=seq_len,
-                    warmup_events=warmup_events,
-                )
-                source = ParquetReplaySource(pq_path)
-                detector = StreamingDetector(
-                    siem_meta,
-                    hidden_dim=hidden_dim,
-                    num_layers=num_layers,
-                    rnn_type=rnn_type,
-                    seed=seed,
-                    sigma=sigma,
-                    adaptive_threshold=True,
-                )
-                sink = InMemorySink()
-                engine = SIEMSimulationEngine(source, detector, sinks=[sink])
-                engine.run_all()
-
-                mon_alerts = [a for a in sink.alerts if a.phase == "MONITORING"]
-                normal_mon = [a for a in mon_alerts if not a.event.ground_truth_ato]
-                ato_mon = [a for a in mon_alerts if a.event.ground_truth_ato]
-                siem_false_alarms = sum(1 for a in normal_mon if a.tier in ("ALERT", "BLOCK"))
-                siem_far = siem_false_alarms / max(1, len(normal_mon))
-                siem_ato_detected = any(a.tier in ("ALERT", "BLOCK") for a in ato_mon)
-                siem_ato_max_tier = (
-                    max((a.tier for a in ato_mon), key=_tier_rank) if ato_mon else "NONE"
-                )
-
-                per_run.append({
-                    "scenario": scenario,
-                    "seed": int(seed),
-                    "batch_detected": bool(batch_metrics["detected"]),
-                    "batch_rank": batch_metrics["rank"],
-                    "batch_pr_auc": batch_metrics["pr_auc"],
-                    "batch_roc_auc": batch_metrics["roc_auc"],
-                    "batch_far": round(float(batch_metrics["far"]), 4),
-                    "siem_detected": bool(siem_ato_detected),
-                    "siem_max_tier": siem_ato_max_tier,
-                    "siem_far": round(float(siem_far), 4),
-                })
-
-    summary: list[dict[str, Any]] = []
-    for scenario in scenarios:
-        rows = [r for r in per_run if r["scenario"] == scenario]
-        ranks = [r["batch_rank"] for r in rows if r["batch_rank"] is not None]
-        pr_aucs = [r["batch_pr_auc"] for r in rows if r["batch_pr_auc"] is not None]
-        roc_aucs = [r["batch_roc_auc"] for r in rows if r["batch_roc_auc"] is not None]
-        summary.append({
-            "scenario": scenario,
-            "runs": len(rows),
-            "batch_detect_rate": round(sum(r["batch_detected"] for r in rows) / len(rows), 4),
-            "batch_mean_rank": round(float(np.mean(ranks)), 2) if ranks else None,
-            "batch_mean_pr_auc": round(float(np.mean(pr_aucs)), 4) if pr_aucs else None,
-            "batch_mean_roc_auc": round(float(np.mean(roc_aucs)), 4) if roc_aucs else None,
-            "batch_mean_far": round(float(np.mean([r["batch_far"] for r in rows])), 4),
-            "siem_detect_rate": round(sum(r["siem_detected"] for r in rows) / len(rows), 4),
-            "siem_mean_far": round(float(np.mean([r["siem_far"] for r in rows])), 4),
-        })
+    with tempfile.TemporaryDirectory(prefix="adaptive_bench_scen_") as tmp_dir:
+        for idx, scen in enumerate(chosen):
+            scen_dir = os.path.join(tmp_dir, f"s_{idx}_{scen}")
+            _, pq_path, _ = generate_synthetic_entity(
+                prof,
+                num_events=num_events,
+                scenario=scen,
+                seed=seed + idx,
+                output_dir=scen_dir,
+                synthesizer="heuristic",
+            )
+            proc_dir = os.path.join(scen_dir, "processed")
+            model_dir = os.path.join(scen_dir, "model")
+            run_preprocessing(pq_path, prof, proc_dir, seq_len=seq_len, test_buffer=test_buffer)
+            train_model(
+                data_dir=proc_dir,
+                output_dir=model_dir,
+                hidden_dim=hidden_dim,
+                num_layers=1,
+                epochs=epochs,
+                seed=seed + idx,
+                device_arg="cpu",
+            )
+            bundle = compute_test_errors(proc_dir, model_dir)
+            metrics = evaluate_predictions(
+                bundle["test_errors"], bundle["val_errors"], bundle["y_test"], sigma=sigma
+            )
+            rows.append(
+                {
+                    "scenario": scen,
+                    "supervised": bool(metrics["supervised"]),
+                    "detected": bool(metrics["detected"]),
+                    "rank": metrics["rank"],
+                    "roc_auc": round(metrics["roc_auc"], 4) if metrics["roc_auc"] is not None else None,
+                    "pr_auc": round(metrics["pr_auc"], 4) if metrics["pr_auc"] is not None else None,
+                    "far_pct": round(metrics["far"] * 100.0, 2) if metrics["far"] is not None else None,
+                    "flagged_count": int(metrics["flagged_count"]),
+                }
+            )
 
     return {
         "env": _env_metadata(),
-        "config": {
-            "scenarios": list(scenarios),
-            "seeds": [int(s) for s in seeds],
-            "num_logins": int(num_logins),
-            "seq_len": int(seq_len),
-            "epochs": int(epochs),
-            "hidden_dim": int(hidden_dim),
-            "num_layers": int(num_layers),
-            "rnn_type": str(rnn_type),
-            "sigma": float(sigma),
-            "synthesizer": synthesizer,
-        },
-        "summary": summary,
-        "runs": per_run,
+        "profile_id": prof.profile_id,
+        "scenarios": rows,
     }
-
-
-def _make_drift_parquet(
-    output_path: str,
-    *,
-    drift_type: str,
-    seed: int,
-    n_pre: int = 120,
-    n_post: int = 150,
-) -> tuple[str, int]:
-    """Build a chronological single-user Parquet with legitimate behavioral drift + final ATO."""
-    rng = np.random.default_rng(seed)
-    uid = 9_500_000 + int(seed)
-    home_a = {
-        "country": "TR",
-        "region": "Istanbul",
-        "city": "Istanbul",
-        "asn": 9121,
-        "ip_prefix": "88.242.10",
-        "rtt_mean": 24.0,
-        "rtt_std": 4.0,
-        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-        "browser": "Chrome 120.0",
-        "os": "Mac OS X 10.15",
-        "device": "desktop",
-    }
-    home_b = {
-        "country": "DE",
-        "region": "Berlin",
-        "city": "Berlin",
-        "asn": 3320,
-        "ip_prefix": "87.152.44",
-        "rtt_mean": 21.0,
-        "rtt_std": 4.0,
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36",
-        "browser": "Chrome 122.0",
-        "os": "Windows 10",
-        "device": "desktop",
-    }
-    attacker = {
-        "country": "RU",
-        "region": "Moscow",
-        "city": "Moscow",
-        "asn": 49505,
-        "ip_prefix": "185.220.101",
-        "rtt_mean": 290.0,
-        "rtt_std": 25.0,
-        "ua": "python-requests/2.31.0",
-        "browser": "Python Requests 2.31",
-        "os": "Linux",
-        "device": "bot",
-    }
-
-    ts = datetime(2024, 2, 1, 9, 0, 0)
-    rows: list[dict[str, Any]] = []
-
-    def _row_from_profile(
-        profile: dict[str, Any],
-        cur_ts: datetime,
-        *,
-        rtt_shift: float = 0.0,
-        is_ato: bool = False,
-        is_attack_ip: bool = False,
-        login_ok: bool = True,
-    ) -> dict[str, Any]:
-        rtt = float(max(5.0, rng.normal(profile["rtt_mean"] + rtt_shift, profile["rtt_std"])))
-        return {
-            "Login Timestamp": cur_ts,
-            "User ID": uid,
-            "Round-Trip Time [ms]": round(rtt, 2),
-            "IP Address": f"{profile['ip_prefix']}.{int(rng.integers(1, 250))}",
-            "Country": profile["country"],
-            "Region": profile["region"],
-            "City": profile["city"],
-            "ASN": int(profile["asn"]),
-            "User Agent String": profile["ua"],
-            "Browser Name and Version": profile["browser"],
-            "OS Name and Version": profile["os"],
-            "Device Type": profile["device"],
-            "Login Successful": bool(login_ok),
-            "Is Attack IP": bool(is_attack_ip),
-            "Is Account Takeover": bool(is_ato),
-        }
-
-    # Pre-drift normal behavior (Home A, morning work hours)
-    for _ in range(n_pre):
-        gap_hours = float(rng.uniform(4.0, 18.0))
-        ts = ts + timedelta(hours=gap_hours)
-        hour = int(np.clip(round(rng.normal(10.0, 1.5)), 7, 15))
-        ts = ts.replace(hour=hour, minute=int(rng.integers(0, 60)), second=int(rng.integers(0, 60)))
-        if rows and ts <= rows[-1]["Login Timestamp"]:
-            ts = rows[-1]["Login Timestamp"] + timedelta(minutes=int(rng.integers(15, 90)))
-        rows.append(_row_from_profile(home_a, ts))
-
-    drift_start_idx = len(rows)
-
-    # Post-drift legitimate behavior
-    for i in range(n_post):
-        frac = (i + 1) / float(n_post)
-        gap_hours = float(rng.uniform(4.0, 18.0))
-        ts = ts + timedelta(hours=gap_hours)
-        if drift_type == "sudden":
-            # User relocated + switched to a new legitimate device/ISP
-            hour = int(np.clip(round(rng.normal(14.0, 1.5)), 9, 20))
-            ts = ts.replace(hour=hour, minute=int(rng.integers(0, 60)), second=int(rng.integers(0, 60)))
-            if ts <= rows[-1]["Login Timestamp"]:
-                ts = rows[-1]["Login Timestamp"] + timedelta(minutes=int(rng.integers(15, 90)))
-            rows.append(_row_from_profile(home_b, ts))
-        else:
-            # Gradual drift: schedule shifts +6h and RTT rises +140ms over n_post logins
-            target_hour = 10.0 + 6.0 * frac
-            hour = int(np.clip(round(rng.normal(target_hour, 1.2)), 6, 22))
-            ts = ts.replace(hour=hour, minute=int(rng.integers(0, 60)), second=int(rng.integers(0, 60)))
-            if ts <= rows[-1]["Login Timestamp"]:
-                ts = rows[-1]["Login Timestamp"] + timedelta(minutes=int(rng.integers(15, 90)))
-            rows.append(_row_from_profile(home_a, ts, rtt_shift=140.0 * frac))
-
-    # Post-drift ATO attack: 2 failed probes + impossible-travel takeover 8 minutes later
-    for _ in range(2):
-        ts = rows[-1]["Login Timestamp"] + timedelta(minutes=2)
-        rows.append(
-            _row_from_profile(attacker, ts, is_ato=False, is_attack_ip=True, login_ok=False)
-        )
-    ts = rows[-1]["Login Timestamp"] + timedelta(minutes=4)
-    rows.append(_row_from_profile(attacker, ts, is_ato=True, is_attack_ip=True, login_ok=True))
-
-    df = pl.DataFrame(rows).sort("Login Timestamp")
-    df.write_parquet(output_path)
-    return output_path, drift_start_idx
 
 
 def run_drift_study(
+    profile: DatasetProfile | None = None,
     *,
-    drift_types: tuple[str, ...] = ("sudden", "gradual"),
-    seeds: tuple[int, ...] = (42, 100, 202),
-    n_pre: int = 120,
-    n_post: int = 150,
+    phase_a_events: int = 80,
+    phase_b_events: int = 80,
     warmup_events: int = 30,
-    seq_len: int = 10,
-    hidden_dim: int = 32,
-    num_layers: int = 2,
-    rnn_type: str = "lstm",
-    sigma: float = 3.0,
-    adaptive_window: int = 60,
+    seq_len: int = 8,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Compare static vs adaptive online-learning SIEM detectors under sudden & gradual drift."""
-    per_run: list[dict[str, Any]] = []
-    recovery_window = min(50, max(10, n_post // 3))
+    """Compare static vs adaptive online learning under legitimate behavioral drift for any DatasetProfile."""
+    prof = profile or rba_dataset_profile()
+    with tempfile.TemporaryDirectory(prefix="adaptive_bench_drift_") as tmp_dir:
+        df_a, _, _ = generate_synthetic_entity(
+            prof,
+            num_events=phase_a_events,
+            seed=seed,
+            output_dir=tmp_dir,
+            synthesizer="heuristic",
+        )
+        # Keep only normal prefix for phase A
+        if prof.label_col and prof.label_col in df_a.columns:
+            df_a = df_a.filter(pl.col(prof.label_col) == 0)
 
-    with tempfile.TemporaryDirectory(prefix="rba_bench_drift_") as tmp_dir:
-        for drift_type in drift_types:
-            for seed in seeds:
-                pq_path = os.path.join(tmp_dir, f"drift_{drift_type}_s{seed}.parquet")
-                _, drift_start = _make_drift_parquet(
-                    pq_path, drift_type=drift_type, seed=seed, n_pre=n_pre, n_post=n_post
-                )
-                siem_dir = os.path.join(tmp_dir, f"siem_{drift_type}_s{seed}")
-                siem_meta = preprocess_siem_stream(
-                    pq_path, output_dir=siem_dir, seq_len=seq_len, warmup_events=warmup_events
-                )
+        # Build phase B with legitimate regime shift (shifted numeric baseline + new regular category)
+        last_ts = df_a[prof.timestamp_col][-1]
+        base_rows = df_a.tail(phase_b_events).to_dicts()
+        drift_rows: list[dict[str, Any]] = []
+        ts = last_ts
+        for row in base_rows:
+            ts = ts + timedelta(minutes=45)
+            shifted = dict(row)
+            shifted[prof.timestamp_col] = ts
+            for col in prof.feature_columns():
+                if col.dtype == "numeric":
+                    shifted[col.name] = round(float(shifted.get(col.name, 10.0) or 10.0) * 1.6, 4)
+                elif col.dtype == "categorical" and col.role in ("country", "city", "none") and col.embed:
+                    shifted[col.name] = "DE" if col.role == "country" else f"{col.slug}_phase_b"
+            if prof.label_col:
+                shifted[prof.label_col] = 0
+            drift_rows.append(shifted)
 
-                for mode_name, grad_steps, adaptive in (
-                    ("static", 0, False),
-                    ("adaptive", 1, True),
-                ):
-                    source = ParquetReplaySource(pq_path)
-                    detector = StreamingDetector(
-                        siem_meta,
-                        hidden_dim=hidden_dim,
-                        num_layers=num_layers,
-                        rnn_type=rnn_type,
-                        seed=seed,
-                        sigma=sigma,
-                        adaptive_threshold=adaptive,
-                        adaptive_window=adaptive_window,
-                        online_grad_steps=grad_steps,
-                    )
-                    sink = InMemorySink()
-                    SIEMSimulationEngine(source, detector, sinks=[sink]).run_all()
+        # Append one true anomaly after drift adaptation
+        scen = available_synthetic_scenarios(prof)[0]
+        injected = AnomalyInjectorFactory.generate(
+            scen,
+            profile=prof,
+            entity_id="drift_entity",
+            last_timestamp=ts,
+            baseline_fields=drift_rows[-1],
+        )
+        for ev in injected:
+            r = dict(ev.fields)
+            r[prof.timestamp_col] = ev.timestamp
+            if prof.label_col:
+                r[prof.label_col] = 1 if ev.ground_truth_anomaly else 0
+            if (atk_col := prof.column_by_role("attack_ip")) is not None:
+                r[atk_col.name] = bool(ev.metadata.get("is_attack_ip", False))
+            drift_rows.append(r)
 
-                    alerts = sink.alerts
-                    pre_normal = [
-                        a
-                        for a in alerts
-                        if a.phase == "MONITORING"
-                        and a.event_index < drift_start
-                        and not a.event.ground_truth_ato
-                    ]
-                    early_post = [
-                        a
-                        for a in alerts
-                        if drift_start <= a.event_index < drift_start + recovery_window
-                        and not a.event.ground_truth_ato
-                        and not a.event.is_attack_ip
-                    ]
-                    late_post = [
-                        a
-                        for a in alerts
-                        if drift_start + n_post - recovery_window
-                        <= a.event_index
-                        < drift_start + n_post
-                        and not a.event.ground_truth_ato
-                        and not a.event.is_attack_ip
-                    ]
-                    ato_alerts = [a for a in alerts if a.event.ground_truth_ato]
+        full_df = pl.concat([df_a, pl.DataFrame(drift_rows)], how="diagonal_relaxed").sort(prof.timestamp_col)
+        pq_path = os.path.join(tmp_dir, "drift_stream.parquet")
+        full_df.write_parquet(pq_path)
 
-                    def _far(items: list[Any]) -> float:
-                        if not items:
-                            return 0.0
-                        flagged = sum(1 for a in items if a.tier in ("ALERT", "BLOCK"))
-                        return round(flagged / len(items), 4)
-
-                    per_run.append({
-                        "drift_type": drift_type,
-                        "mode": mode_name,
-                        "seed": int(seed),
-                        "pre_drift_far": _far(pre_normal),
-                        "early_drift_far": _far(early_post),
-                        "late_drift_far": _far(late_post),
-                        "post_drift_ato_detected": any(
-                            a.tier in ("ALERT", "BLOCK") for a in ato_alerts
-                        ),
-                        "post_drift_ato_tier": (
-                            max((a.tier for a in ato_alerts), key=_tier_rank)
-                            if ato_alerts
-                            else "NONE"
-                        ),
-                    })
-
-    summary: list[dict[str, Any]] = []
-    for drift_type in drift_types:
-        for mode_name in ("static", "adaptive"):
-            rows = [
-                r
-                for r in per_run
-                if r["drift_type"] == drift_type and r["mode"] == mode_name
+        siem_meta = preprocess_siem_stream(
+            pq_path, prof, seq_len=seq_len, warmup_events=warmup_events
+        )
+        drift_start_idx = df_a.height
+        regimes: dict[str, dict[str, Any]] = {}
+        for name, grad_steps, adaptive, auto_soc in (
+            ("static_frozen", 0, False, False),
+            ("online_adaptive", 1, True, False),
+            ("online_adaptive_soc", 1, True, True),
+        ):
+            src = ParquetReplaySource(pq_path, prof, replay_all=True)
+            det = StreamingDetector(
+                siem_meta,
+                hidden_dim=24,
+                num_layers=1,
+                seed=seed,
+                adaptive_threshold=adaptive,
+                online_grad_steps=grad_steps,
+            )
+            sink = InMemorySink()
+            eng = SIEMSimulationEngine(src, det, sinks=[sink], auto_soc_analyst=auto_soc)
+            eng.run_all()
+            alerts = sink.alerts
+            post_drift_normals = [
+                a for a in alerts[drift_start_idx:] if not a.event.ground_truth_anomaly
             ]
-            summary.append({
-                "drift_type": drift_type,
-                "mode": mode_name,
-                "runs": len(rows),
-                "pre_drift_far": round(float(np.mean([r["pre_drift_far"] for r in rows])), 4),
-                "early_drift_far": round(float(np.mean([r["early_drift_far"] for r in rows])), 4),
-                "late_drift_far": round(float(np.mean([r["late_drift_far"] for r in rows])), 4),
-                "post_drift_ato_detect_rate": round(
-                    sum(r["post_drift_ato_detected"] for r in rows) / len(rows), 4
-                ),
-            })
+            post_drift_anoms = [a for a in alerts[drift_start_idx:] if a.event.ground_truth_anomaly]
+            fp_count = sum(1 for a in post_drift_normals if a.tier in ("ALERT", "BLOCK"))
+            detected = any(a.tier in ("ALERT", "BLOCK", "MFA") for a in post_drift_anoms)
+            regimes[name] = {
+                "post_drift_normal_events": len(post_drift_normals),
+                "post_drift_false_alerts": fp_count,
+                "post_drift_far_pct": round(fp_count / max(1, len(post_drift_normals)) * 100.0, 2),
+                "post_drift_anomaly_detected": detected,
+            }
 
     return {
         "env": _env_metadata(),
-        "config": {
-            "drift_types": list(drift_types),
-            "seeds": [int(s) for s in seeds],
-            "n_pre": int(n_pre),
-            "n_post": int(n_post),
-            "recovery_window": int(recovery_window),
-            "warmup_events": int(warmup_events),
-            "adaptive_window": int(adaptive_window),
-            "sigma": float(sigma),
-        },
-        "summary": summary,
-        "runs": per_run,
+        "profile_id": prof.profile_id,
+        "regimes": regimes,
     }
 
 
-def format_benchmarks_markdown(results: dict[str, Any]) -> str:
-    """Render latency, scenario, and/or drift benchmark results as a Markdown report."""
-    lines: list[str] = ["# RBA-LSTM Production Benchmarks & Evaluation Report", ""]
-    env = None
-    for key in ("latency", "scenarios", "drift"):
-        if key in results and isinstance(results[key], dict) and "env" in results[key]:
-            env = results[key]["env"]
-            break
-    if env:
-        lines.append(
-            f"_Generated: `{env['timestamp_utc']}` · Python `{env['python']}` · "
-            f"PyTorch `{env['torch']}` · `{env['platform']}` ({env['cpu_count']} CPUs)_"
-        )
-        lines.append("")
-        lines.append("Reproduce with: `uv run python -m cli benchmark all --markdown-out docs/benchmarks.md`")
-        lines.append("")
-
+def format_markdown_report(results: dict[str, Any]) -> str:
+    """Render benchmark results dictionary into a readable Markdown summary."""
+    lines = [f"# Adaptive LSTM Benchmark Report (`{results.get('profile_id', 'unknown')}`)", ""]
     if "latency" in results:
-        lat = results["latency"]
-        cfg = lat["config"]
-        lines.extend([
-            "## 1. SIEM Streaming Latency & Throughput",
-            "",
-            f"Config: `rnn={cfg['rnn_type']}`, `hidden_dim={cfg['hidden_dim']}`, "
-            f"`num_layers={cfg['num_layers']}`, `seq_len={cfg['seq_len']}`, "
-            f"`warmup={cfg['warmup_events']}`, `stream_events={cfg['num_events']}` (CPU).",
-            "",
-            "| Regime | Events | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Throughput (EPS) |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
-        ])
-        for name, stats in lat["regimes"].items():
+        lines.append("## Latency & Throughput")
+        lines.append("| Regime | Events | Mean (ms) | p95 (ms) | p99 (ms) | Throughput (EPS) |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+        for reg, st in results["latency"]["regimes"].items():
             lines.append(
-                f"| `{name}` | {stats['events_measured']} | {stats['mean_ms']:.3f} | "
-                f"{stats['p50_ms']:.3f} | {stats['p95_ms']:.3f} | {stats['p99_ms']:.3f} | "
-                f"{stats['max_ms']:.3f} | **{stats['throughput_eps']:.1f}** |"
+                f"| `{reg}` | {st['events_measured']} | {st['mean_ms']} | {st['p95_ms']} | {st['p99_ms']} | {st['throughput_eps']} |"
             )
         lines.append("")
-
     if "scenarios" in results:
-        scen = results["scenarios"]
-        cfg = scen["config"]
-        lines.extend([
-            "## 2. Per-Scenario Evaluation Breakdown (Batch + SIEM)",
-            "",
-            f"Config: `seeds={cfg['seeds']}`, `num_logins={cfg['num_logins']}`, "
-            f"`seq_len={cfg['seq_len']}`, `epochs={cfg['epochs']}`, `sigma={cfg['sigma']}`, "
-            f"`synthesizer={cfg['synthesizer']}`.",
-            "",
-            "| Scenario | Runs | Batch Detect | Batch Mean Rank | Batch PR-AUC | Batch ROC-AUC | Batch FAR | SIEM Detect | SIEM FAR |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ])
-        for row in scen["summary"]:
-            rank_s = f"{row['batch_mean_rank']:.2f}" if row["batch_mean_rank"] is not None else "-"
-            pr_s = f"{row['batch_mean_pr_auc']:.4f}" if row["batch_mean_pr_auc"] is not None else "-"
-            roc_s = f"{row['batch_mean_roc_auc']:.4f}" if row["batch_mean_roc_auc"] is not None else "-"
+        lines.append("## Per-Scenario Evaluation")
+        lines.append("| Scenario | Detected | Rank | ROC-AUC | PR-AUC | FAR (%) |")
+        lines.append("|---|---|---:|---:|---:|---:|")
+        for row in results["scenarios"]["scenarios"]:
             lines.append(
-                f"| `{row['scenario']}` | {row['runs']} | {row['batch_detect_rate']*100:.0f}% | "
-                f"{rank_s} | {pr_s} | {roc_s} | {row['batch_mean_far']*100:.2f}% | "
-                f"{row['siem_detect_rate']*100:.0f}% | {row['siem_mean_far']*100:.2f}% |"
+                f"| `{row['scenario']}` | {row['detected']} | {row['rank']} | {row['roc_auc']} | {row['pr_auc']} | {row['far_pct']} |"
             )
         lines.append("")
-
     if "drift" in results:
-        dr = results["drift"]
-        cfg = dr["config"]
-        lines.extend([
-            "## 3. Behavioral Drift Study (Static vs. Adaptive Online Learning)",
-            "",
-            f"Config: `seeds={cfg['seeds']}`, `n_pre={cfg['n_pre']}`, `n_post={cfg['n_post']}`, "
-            f"`recovery_window={cfg['recovery_window']}`, `adaptive_window={cfg['adaptive_window']}`, `sigma={cfg['sigma']}`.",
-            "",
-            "| Drift Type | Mode | Pre-Drift FAR | Early-Drift FAR | Late-Drift FAR (Recovery) | Post-Drift ATO Detect |",
-            "|---|---|---:|---:|---:|---:|",
-        ])
-        for row in dr["summary"]:
+        lines.append("## Behavioral Drift Study")
+        lines.append("| Regime | Post-Drift Normals | False Alerts | FAR (%) | Post-Drift Anomaly Detected |")
+        lines.append("|---|---:|---:|---:|---|")
+        for reg, st in results["drift"]["regimes"].items():
             lines.append(
-                f"| `{row['drift_type']}` | `{row['mode']}` | {row['pre_drift_far']*100:.2f}% | "
-                f"{row['early_drift_far']*100:.2f}% | {row['late_drift_far']*100:.2f}% | "
-                f"{row['post_drift_ato_detect_rate']*100:.0f}% |"
+                f"| `{reg}` | {st['post_drift_normal_events']} | {st['post_drift_false_alerts']} | {st['post_drift_far_pct']} | {st['post_drift_anomaly_detected']} |"
             )
         lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
+    return "\n".join(lines)
