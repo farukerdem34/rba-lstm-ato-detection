@@ -19,6 +19,7 @@ from core.siem.engine import (
 )
 from core.siem.features import StreamFeatureState
 from core.siem.manager import DetectorManager
+from core.siem.state_store import SQLiteStateStore, StateStore
 from core.siem.schema import ANALYST_TAGS, LoginEvent, SIEMAlert, alerts_to_jsonl, parse_timestamp
 
 __all__ = [
@@ -31,7 +32,9 @@ __all__ = [
     "LoginEvent",
     "ParquetReplaySource",
     "SIEMAlert",
+    "SQLiteStateStore",
     "SIEMSimulationEngine",
+    "StateStore",
     "StreamFeatureState",
     "StreamingDetector",
     "SyntheticAttackFactory",

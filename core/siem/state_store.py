@@ -1,0 +1,100 @@
+"""Pluggable per-user detector state persistence (stdlib only; payloads are opaque bytes)."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+STORE_SCHEMA_VERSION = 1
+
+
+@runtime_checkable
+class StateStore(Protocol):
+    """Minimal key-value contract so SQLite (v1) and Redis (Phase 2) backends are interchangeable."""
+
+    def save(self, user_id: str, payload: bytes) -> None: ...
+
+    def load(self, user_id: str) -> bytes | None: ...
+
+    def delete(self, user_id: str) -> bool: ...
+
+    def list_users(self) -> list[str]: ...
+
+    def close(self) -> None: ...
+
+
+class SQLiteStateStore:
+    """Single-file SQLite store (WAL, atomic UPSERT) shared safely across threads via one locked connection."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            self.db_path, check_same_thread=False, isolation_level=None, timeout=5.0
+        )
+        with self._lock:
+            c = self._conn
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=5000")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+            row = c.execute("SELECT version FROM schema_version").fetchone()
+            if row is None:
+                c.execute("INSERT INTO schema_version (version) VALUES (?)", (STORE_SCHEMA_VERSION,))
+            elif int(row[0]) != STORE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Unsupported state store schema_version {row[0]}; expected {STORE_SCHEMA_VERSION}."
+                )
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS detector_state ("
+                " user_id TEXT PRIMARY KEY,"
+                " payload BLOB NOT NULL,"
+                " updated_at REAL NOT NULL)"
+            )
+
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("SQLiteStateStore is closed.")
+        return self._conn
+
+    def save(self, user_id: str, payload: bytes) -> None:
+        with self._lock:
+            self._db().execute(
+                "INSERT INTO detector_state (user_id, payload, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+                (str(user_id), sqlite3.Binary(payload), time.time()),
+            )
+
+    def load(self, user_id: str) -> bytes | None:
+        with self._lock:
+            row = self._db().execute(
+                "SELECT payload FROM detector_state WHERE user_id = ?", (str(user_id),)
+            ).fetchone()
+        return None if row is None else bytes(row[0])
+
+    def delete(self, user_id: str) -> bool:
+        with self._lock:
+            cur = self._db().execute("DELETE FROM detector_state WHERE user_id = ?", (str(user_id),))
+        return cur.rowcount > 0
+
+    def list_users(self) -> list[str]:
+        with self._lock:
+            rows = self._db().execute("SELECT user_id FROM detector_state ORDER BY user_id").fetchall()
+        return [r[0] for r in rows]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def __enter__(self) -> "SQLiteStateStore":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
