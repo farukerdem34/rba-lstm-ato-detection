@@ -268,6 +268,8 @@ class StreamingDetector:
         self._in_drift_recovery: int = 0
         self._anchor_windows: list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = []
         self._anchor_capacity: int = min(32, max(4, self.replay_buffer_size // 8))
+        self._slow_weights: dict[str, torch.Tensor] | None = None
+        self._reg_weight: float = 1e-4
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -604,6 +606,13 @@ class StreamingDetector:
                     else:
                         margin_loss = mse_hinge
                     loss = loss + self.fn_margin_weight * margin_loss
+                if self._slow_weights is not None and not is_feedback and self._reg_weight > 0.0:
+                    reg_loss = sum(
+                        (p - self._slow_weights[name]).pow(2).sum()
+                        for name, p in self.model.named_parameters()
+                        if p.requires_grad and name in self._slow_weights
+                    )
+                    loss = loss + self._reg_weight * reg_loss
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.optimizer.step()
@@ -618,6 +627,15 @@ class StreamingDetector:
             self._tick_attack_ttl()
         self.train_steps += 1
         self.last_train_loss = loss_val
+        if self._slow_weights is None:
+            self._slow_weights = {
+                name: p.detach().clone() for name, p in self.model.named_parameters() if p.requires_grad
+            }
+        elif self.train_steps % 20 == 0:
+            with torch.no_grad():
+                for name, p in self.model.named_parameters():
+                    if p.requires_grad and name in self._slow_weights:
+                        self._slow_weights[name].lerp_(p.detach(), 0.05)
         return loss_val
 
     def _train_fp_window(
