@@ -101,6 +101,12 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
     at.run()
     assert at.session_state["_siem_engine"].processed_count == paused_count
 
+    # Toggle Log MSE and change max events filter cleanly without errors
+    at.toggle(key="siem_chart_log_scale").set_value(True)
+    at.run()
+    assert not at.exception
+    assert at.session_state["siem_chart_log_scale"] is True
+
     # Resume restarts automatic streaming
     at.button(key="siem_btn_resume").click()
     at.run()

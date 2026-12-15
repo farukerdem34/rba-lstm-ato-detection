@@ -355,11 +355,33 @@ def _live_siem_stream_fragment() -> None:
 
     with st.container(border=True):
         card_header(t("siem.timeline_title"), t("siem.timeline_caption"))
+        ctrl_c1, ctrl_c2 = st.columns([3, 1], vertical_alignment="bottom")
+        with ctrl_c1:
+            max_chart_events = st.segmented_control(
+                t("siem.chart_max_events_label"),
+                options=[50, 100, 250, 500, 1000, 0],
+                default=250,
+                format_func=lambda n: t("siem.chart_max_events_all") if n == 0 else str(n),
+                required=True,
+                key="siem_chart_max_events",
+            )
+        with ctrl_c2:
+            log_scale = st.toggle(
+                t("siem.chart_log_mse_label") if scoring_mode == "mse" else t("siem.chart_log_scale_label"),
+                value=False,
+                key="siem_chart_log_scale",
+            )
+        chart_stream_df = (
+            stream_df.tail(int(max_chart_events))
+            if max_chart_events and int(max_chart_events) > 0
+            else stream_df
+        )
         render_siem_live_timeline(
-            stream_df,
+            chart_stream_df,
             thresholds=eng.detector.tier_thresholds,
             scoring_mode=str(scoring_mode),
             adaptive_threshold=bool(adaptive_threshold),
+            log_scale=bool(log_scale),
             key="siem_live_chart",
         )
 

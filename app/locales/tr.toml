@@ -688,6 +688,9 @@ stream_completed_badge = "Tamamlandı"
 speed_events_label = "Adım başına olay"
 speed_interval_label = "Akış aralığı"
 stream_progress_text = "Akış ilerlemesi: {processed} / {total} olay ({phase})"
+chart_max_events_label = "Grafikte maks. olay"
+chart_max_events_all = "Tümü"
+chart_log_mse_label = "Log MSE"
 
 [workspace]
 dataset_select_label = "Kayıtlı veri seti"

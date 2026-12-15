@@ -688,6 +688,9 @@ stream_completed_badge = "Completed"
 speed_events_label = "Events per tick"
 speed_interval_label = "Tick interval"
 stream_progress_text = "Streaming progress: {processed} / {total} events ({phase})"
+chart_max_events_label = "Max events on chart"
+chart_max_events_all = "All"
+chart_log_mse_label = "Log MSE"
 
 [workspace]
 dataset_select_label = "Registered dataset"
