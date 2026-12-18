@@ -70,24 +70,50 @@ def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
     return z
 
 
-def _compute_causal_welford_zscore(values: np.ndarray) -> np.ndarray:
-    """Strictly causal (t' < t) Welford z-score in [0, 6], matching online streaming bit-for-bit."""
+MINIMUM_COEFFICIENT_OF_VARIATION = 1e-4
+DEFAULT_DECAY_HALF_LIFE_SEC = 30.0 * 86400.0
+
+
+def _compute_causal_welford_zscore(
+    values: np.ndarray,
+    timestamps: np.ndarray | None = None,
+    decay_half_life_sec: float | None = DEFAULT_DECAY_HALF_LIFE_SEC,
+) -> np.ndarray:
+    """Strictly causal (t' < t) time-decayed Welford z-score in [0, 6] with CV floor."""
     n = len(values)
     out = np.zeros(n, dtype=np.float64)
-    count = 0
+    w = 0.0
     mean = 0.0
     m2 = 0.0
+    eff_count = 0
+    last_ts: float | None = None
+    use_decay = timestamps is not None and decay_half_life_sec is not None and decay_half_life_sec > 0.0
+    ln2 = math.log(2.0)
+
     for i in range(n):
         v = float(values[i])
-        if count >= 2:
-            var = max(0.0, m2 / count)
-            std = max(math.sqrt(var), 1e-3)
+        if use_decay:
+            ts = float(timestamps[i])
+            if last_ts is not None:
+                dt = max(0.0, ts - last_ts)
+                decay = math.exp(-ln2 * dt / decay_half_life_sec)
+                w *= decay
+                m2 *= decay
+            last_ts = ts
+
+        if eff_count >= 2 and w > 0.0:
+            var = max(0.0, m2 / w)
+            sigma_floor = max(1e-3, MINIMUM_COEFFICIENT_OF_VARIATION * abs(mean))
+            std = max(math.sqrt(var), sigma_floor)
             out[i] = min(6.0, max(0.0, abs(v - mean) / std))
-        count += 1  # noqa: SIM113
+
+        eff_count += 1
+        w_new = w + 1.0
         delta = v - mean
-        mean += delta / count
+        mean += delta / w_new
         delta2 = v - mean
         m2 += delta * delta2
+        w = w_new
     return out
 
 
@@ -292,8 +318,8 @@ class CausalStreamState:
         self.prev_outcome: int | None = None
         self.prev_num_vals: dict[str, float | None] = {c.name: None for c in self.plan.numeric_cols}
 
-        # Welford online stats per numeric column: [count, mean, m2]
-        self._welford: dict[str, list[float]] = {c.name: [0.0, 0.0, 0.0] for c in self.plan.numeric_cols}
+        # Time-decayed Welford online stats per numeric column: [w, mean, m2, eff_count]
+        self._welford: dict[str, list[float]] = {c.name: [0.0, 0.0, 0.0, 0.0] for c in self.plan.numeric_cols}
 
         # Novelty counters
         novelty_keys = [self.plan.col_keys[c.name] for c in self.plan.novelty_cols]
@@ -369,7 +395,10 @@ class CausalStreamState:
             k: (None if v is None else float(v)) for k, v in data["prev_num_vals"].items()
         }
         for k, v in data["welford"].items():
-            st._welford[k] = [float(x) for x in v]
+            vals = [float(x) for x in v]
+            if len(vals) == 3:
+                vals.append(vals[0])
+            st._welford[k] = vals
         for k, c in data["counts"].items():
             st._counts[k] = Counter({str(val): int(cnt) for val, cnt in c.items()})
         st._recent_fails.extend(int(x) for x in data["recent_fails"])
@@ -533,9 +562,19 @@ class CausalStreamState:
                 prev_val = self.prev_num_vals[col.name]
                 features[f"delta_{key}"] = 0.0 if prev_val is None else (transformed - prev_val)
 
-                cnt, mean, m2 = self._welford[col.name]
-                if cnt >= 2.0:
-                    std = max(math.sqrt(max(0.0, m2 / cnt)), 1e-3)
+                w, mean, m2, eff_count = self._welford[col.name]
+                if self.prev_timestamp is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                    dt_w = max(0.0, (ts - self.prev_timestamp).total_seconds())
+                    decay_w = math.exp(-math.log(2.0) * dt_w / DEFAULT_DECAY_HALF_LIFE_SEC)
+                    w_decayed = w * decay_w
+                    m2_decayed = m2 * decay_w
+                else:
+                    w_decayed = w
+                    m2_decayed = m2
+
+                if eff_count >= 2.0 and w_decayed > 0.0:
+                    sigma_floor = max(1e-3, MINIMUM_COEFFICIENT_OF_VARIATION * abs(mean))
+                    std = max(math.sqrt(max(0.0, m2_decayed / w_decayed)), sigma_floor)
                     z = min(6.0, max(0.0, abs(transformed - mean) / std))
                 else:
                     z = 0.0
@@ -543,12 +582,13 @@ class CausalStreamState:
 
                 # Update Welford state AFTER scoring current event
                 if mutate:
-                    cnt += 1.0
+                    eff_count += 1.0
+                    w_new = w_decayed + 1.0
                     d1 = transformed - mean
-                    mean += d1 / cnt
+                    mean += d1 / w_new
                     d2 = transformed - mean
-                    m2 += d1 * d2
-                    self._welford[col.name] = [cnt, mean, m2]
+                    m2_new = m2_decayed + d1 * d2
+                    self._welford[col.name] = [w_new, mean, m2_new, eff_count]
                     self.prev_num_vals[col.name] = transformed
 
         # --- 3. Semantic packs ---
@@ -743,6 +783,7 @@ class FeatureEngine:
         df = df.with_columns(
             (pl.col(ts_col).diff().dt.total_milliseconds() / 1000.0).alias("_time_delta_sec")
         )
+        ts_sec = df[ts_col].dt.epoch("ms").to_numpy().astype(np.float64) / 1000.0
 
         # 1. Temporal pack
         if plan.has_temporal:
@@ -806,7 +847,10 @@ class FeatureEngine:
                 deltas = np.zeros(n, dtype=np.float64)
                 if n > 1:
                     deltas[1:] = vals[1:] - vals[:-1]
-                zscores = _compute_causal_welford_zscore(vals)
+                zscores = _compute_causal_welford_zscore(
+                    vals,
+                    timestamps=ts_sec if self.plan.has_temporal else None,
+                )
                 num_exprs.append(pl.Series(base_name, vals, dtype=pl.Float64))
                 num_exprs.append(pl.Series(f"delta_{key}", deltas, dtype=pl.Float64))
                 num_exprs.append(pl.Series(f"causal_z_{key}", zscores, dtype=pl.Float64))
