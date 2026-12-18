@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from core.evaluate import compute_empirical_percentiles
-from core.schema import CustomRuleSpec
+from core.schema import AnnotationSpec, CustomRuleSpec
 
 
 class AlertTier(IntEnum):
@@ -151,40 +151,75 @@ def _evaluate_builtin_rules(features: dict[str, Any]) -> tuple[AlertTier, list[s
     return rule_tier, triggered
 
 
+def _lookup_rule_value(
+    feature: str,
+    features: dict[str, Any] | None,
+    raw_fields: dict[str, Any] | None,
+) -> tuple[bool, Any]:
+    if features is not None and feature in features:
+        return True, features[feature]
+    if raw_fields is not None and feature in raw_fields:
+        return True, raw_fields[feature]
+    return False, None
+
+
+def _rule_matches(
+    rule: CustomRuleSpec,
+    features: dict[str, Any] | None,
+    raw_fields: dict[str, Any] | None,
+) -> bool:
+    results: list[bool] = []
+    for cond in rule.conditions:
+        found, val = _lookup_rule_value(cond.feature, features, raw_fields)
+        if not found:
+            return False
+        results.append(cond.evaluate(val))
+    return all(results) if rule.combinator == "all" else any(results)
+
+
 def _evaluate_custom_rules(
-    features: dict[str, Any],
+    features: dict[str, Any] | None,
     custom_rules: Sequence[CustomRuleSpec] | None,
-) -> tuple[AlertTier, list[str]]:
-    """Evaluate declarative CustomRuleSpec rules from DatasetProfile (capability-gated)."""
+    raw_fields: dict[str, Any] | None = None,
+) -> tuple[AlertTier, list[str], list[str], AlertTier | None, bool]:
+    """Evaluate declarative CustomRuleSpec rules (escalations, suppressions, caps, skip_model_update)."""
     if not custom_rules:
-        return AlertTier.ALLOW, []
+        return AlertTier.ALLOW, [], [], None, False
 
     rule_tier = AlertTier.ALLOW
     triggered: list[str] = []
+    suppressed_by: list[str] = []
+    cap_tier: AlertTier | None = None
+    skip_model_update = False
+
     for rule in custom_rules:
-        if not all(cond.feature in features for cond in rule.conditions):
+        if not _rule_matches(rule, features, raw_fields):
             continue
-        results = [
-            cond.evaluate(float(features[cond.feature] or 0.0))
-            for cond in rule.conditions
-        ]
-        matched = all(results) if rule.combinator == "all" else any(results)
-        if matched:
+        triggered.append(rule.rule_id)
+        if rule.action == "escalate":
             target = AlertTier[rule.tier]
             rule_tier = AlertTier(max(int(rule_tier), int(target)))
-            triggered.append(rule.rule_id)
-    return rule_tier, triggered
+        elif rule.action == "suppress":
+            suppressed_by.append(rule.rule_id)
+        elif rule.action == "cap_tier" and rule.max_tier is not None:
+            cap_val = AlertTier[rule.max_tier]
+            cap_tier = cap_val if cap_tier is None else AlertTier(min(int(cap_tier), int(cap_val)))
+        elif rule.action == "skip_model_update":
+            skip_model_update = True
+
+    return rule_tier, triggered, suppressed_by, cap_tier, skip_model_update
 
 
 def _evaluate_rules(
     features: dict[str, Any] | None,
     custom_rules: Sequence[CustomRuleSpec] | None = None,
-) -> tuple[AlertTier, list[str]]:
-    if not features:
-        return AlertTier.ALLOW, []
-    b_tier, b_trig = _evaluate_builtin_rules(features)
-    c_tier, c_trig = _evaluate_custom_rules(features, custom_rules)
-    return AlertTier(max(int(b_tier), int(c_tier))), b_trig + c_trig
+    raw_fields: dict[str, Any] | None = None,
+) -> tuple[AlertTier, list[str], list[str], AlertTier | None, bool]:
+    b_tier, b_trig = _evaluate_builtin_rules(features) if features else (AlertTier.ALLOW, [])
+    c_tier, c_trig, suppressed_by, cap_tier, skip_update = _evaluate_custom_rules(
+        features, custom_rules, raw_fields=raw_fields
+    )
+    return AlertTier(max(int(b_tier), int(c_tier))), b_trig + c_trig, suppressed_by, cap_tier, skip_update
 
 
 def decide_window(
@@ -197,16 +232,54 @@ def decide_window(
     config: DecisionConfig | None = None,
     thresholds: dict[str, float] | None = None,
     custom_rules: Sequence[CustomRuleSpec] | None = None,
+    raw_fields: dict[str, Any] | None = None,
+    annotations: Sequence[AnnotationSpec] | None = None,
+    timestamp: Any = None,
+    entity_id: str | None = None,
 ) -> dict[str, Any]:
     """Produce a 4-tier decision for a single event window."""
     cfg = config or DecisionConfig()
     ml_tier = _ml_tier_from_score(score, percentile, val_mean, val_std, cfg, thresholds=thresholds)
 
     triggered_rules: list[str] = []
+    suppressed_by: list[str] = []
+    matched_annotations: list[dict[str, Any]] = []
+    suppressed = False
+    skip_model_update = False
     final_tier = ml_tier
+
     if cfg.enable_rule_escalation:
-        rule_tier, triggered_rules = _evaluate_rules(features, custom_rules=custom_rules)
+        rule_tier, triggered_rules, rule_suppressed_by, cap_tier, rule_skip = _evaluate_rules(
+            features, custom_rules=custom_rules, raw_fields=raw_fields
+        )
         final_tier = AlertTier(max(int(ml_tier), int(rule_tier)))
+        if cap_tier is not None:
+            final_tier = AlertTier(min(int(final_tier), int(cap_tier)))
+        if rule_suppressed_by:
+            suppressed = True
+            suppressed_by.extend(rule_suppressed_by)
+            final_tier = AlertTier.ALLOW
+        if rule_skip:
+            skip_model_update = True
+
+    if annotations and timestamp is not None:
+        for ann in annotations:
+            if ann.matches(timestamp, entity_id=entity_id):
+                matched_annotations.append(
+                    {
+                        "name": ann.name,
+                        "reason": ann.reason,
+                        "start": ann.start,
+                        "end": ann.end,
+                        "action": ann.action,
+                    }
+                )
+                if ann.action == "suppress":
+                    suppressed = True
+                    suppressed_by.append(ann.name)
+                    final_tier = AlertTier.ALLOW
+                elif ann.action == "skip_model_update":
+                    skip_model_update = True
 
     return {
         "tier": final_tier.name,
@@ -215,6 +288,10 @@ def decide_window(
         "ml_tier": ml_tier.name,
         "escalated": int(final_tier) > int(ml_tier),
         "triggered_rules": triggered_rules,
+        "suppressed": suppressed,
+        "suppressed_by": suppressed_by,
+        "annotations": matched_annotations,
+        "skip_model_update": skip_model_update,
         "score": float(score),
         "percentile": float(percentile),
     }
@@ -227,6 +304,10 @@ def decide_batch(
     feature_rows: list[dict[str, Any]] | None = None,
     config: DecisionConfig | None = None,
     custom_rules: Sequence[CustomRuleSpec] | None = None,
+    raw_field_rows: list[dict[str, Any]] | None = None,
+    annotations: Sequence[AnnotationSpec] | None = None,
+    timestamps: Sequence[Any] | None = None,
+    entity_ids: Sequence[str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Produce 4-tier decisions for all test windows."""
     cfg = config or DecisionConfig()
@@ -239,6 +320,9 @@ def decide_batch(
     decisions: list[dict[str, Any]] = []
     for i in range(len(scores)):
         feat = feature_rows[i] if (feature_rows is not None and i < len(feature_rows)) else None
+        raw_f = raw_field_rows[i] if (raw_field_rows is not None and i < len(raw_field_rows)) else None
+        ts = timestamps[i] if (timestamps is not None and i < len(timestamps)) else None
+        eid = entity_ids[i] if (entity_ids is not None and i < len(entity_ids)) else None
         decisions.append(
             decide_window(
                 float(scores[i]),
@@ -248,6 +332,10 @@ def decide_batch(
                 features=feat,
                 config=cfg,
                 custom_rules=custom_rules,
+                raw_fields=raw_f,
+                annotations=annotations,
+                timestamp=ts,
+                entity_id=eid,
             )
         )
     return decisions
