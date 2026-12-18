@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,7 @@ AUTO_UA_RE = re.compile(AUTO_UA_REGEX)
 PRIVATE_IP_RE = re.compile(PRIVATE_IP_REGEX)
 NON_DIGIT_PREFIX_RE = re.compile(NON_DIGIT_PREFIX_REGEX)
 IP_SUBNET_16_RE = re.compile(IP_SUBNET_16_REGEX)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _UA_BROWSER_RE = re.compile(
     r"(?i)\b(edg|edge|chrome|chromium|firefox|safari|opera|curl|python-requests|wget|okhttp|go-http-client)\b"
@@ -208,4 +210,24 @@ def extract_os_family(os_val: str | None, ua_val: str | None) -> str:
 
 
 def is_private_ip_value(ip: str) -> float:
-    return 1.0 if bool(PRIVATE_IP_RE.match((ip or "").strip())) else 0.0
+    """Return 1.0 for RFC1918, CGNAT, loopback, link-local, or private IPv6/IPv4-mapped addresses."""
+    if not isinstance(ip, str):
+        return 0.0
+    text = ip.strip()
+    if not text:
+        return 0.0
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return 0.0
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    is_priv = (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_unspecified
+        or (isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET)
+    )
+    return 1.0 if is_priv else 0.0
