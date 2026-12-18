@@ -72,6 +72,43 @@ def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
 
 MINIMUM_COEFFICIENT_OF_VARIATION = 1e-4
 DEFAULT_DECAY_HALF_LIFE_SEC = 30.0 * 86400.0
+DIRICHLET_ALPHA0 = 0.5
+DIRICHLET_SURPRISAL_CAP = 10.0
+
+
+def _compute_causal_dirichlet_surprisal(
+    values: list[str],
+    timestamps: np.ndarray,
+    half_life_sec: float = DEFAULT_DECAY_HALF_LIFE_SEC,
+    alpha0: float = DIRICHLET_ALPHA0,
+) -> np.ndarray:
+    """Strictly causal (t' < t) time-decayed Dirichlet-Multinomial categorical surprisal."""
+    n = len(values)
+    out = np.zeros(n, dtype=np.float64)
+    w_map: dict[str, tuple[float, float]] = {}
+    total_w = 0.0
+    last_ts_w: float | None = None
+    ln2 = math.log(2.0)
+
+    for i in range(n):
+        val = values[i]
+        ts = float(timestamps[i])
+        if last_ts_w is not None and half_life_sec > 0.0:
+            total_w *= math.exp(-ln2 * max(0.0, ts - last_ts_w) / half_life_sec)
+        if val in w_map:
+            w_k_prev, last_ts_k = w_map[val]
+            w_k = w_k_prev * math.exp(-ln2 * max(0.0, ts - last_ts_k) / half_life_sec) if half_life_sec > 0.0 else w_k_prev
+        else:
+            w_k = 0.0
+
+        k_t = len(w_map)
+        p = (w_k + alpha0) / (total_w + alpha0 * (k_t + 1))
+        out[i] = min(DIRICHLET_SURPRISAL_CAP, -math.log(max(p, 1e-12)))
+
+        w_map[val] = (w_k + 1.0, ts)
+        total_w += 1.0
+        last_ts_w = ts
+    return out
 
 
 def _compute_causal_welford_zscore(
@@ -252,6 +289,7 @@ def build_feature_plan(profile: DatasetProfile) -> FeaturePlan:
             key = col_keys[col.name]
             _add_num(f"is_new_{key}")
             _add_num(f"hist_freq_{key}")
+            _add_num(f"cat_surprisal_{key}")
 
     # 5. Categorical embedding columns
     cat_cols: list[str] = [col.name for col in embed_cols]
@@ -328,6 +366,12 @@ class CausalStreamState:
         if self.plan.has_ua:
             novelty_keys.extend(["browser_family", "os_family"])
         self._counts: dict[str, Counter[str]] = {k: Counter() for k in novelty_keys}
+        self._dirichlet_counts: dict[str, dict[str, tuple[float, float]]] = {
+            self.plan.col_keys[c.name]: {} for c in self.plan.novelty_cols
+        }
+        self._dirichlet_totals: dict[str, tuple[float, float | None]] = {
+            self.plan.col_keys[c.name]: (0.0, None) for c in self.plan.novelty_cols
+        }
 
         # Rolling failure window & O(1) amortized 1h/24h sliding windows
         self._recent_fails: deque[int] = deque(maxlen=self.fail_window)
@@ -359,6 +403,14 @@ class CausalStreamState:
             "prev_num_vals": dict(self.prev_num_vals),
             "welford": {k: list(v) for k, v in self._welford.items()},
             "counts": {k: dict(c) for k, c in self._counts.items()},
+            "dirichlet_counts": {
+                k: {val: [float(w_k), float(ts_k)] for val, (w_k, ts_k) in v.items()}
+                for k, v in self._dirichlet_counts.items()
+            },
+            "dirichlet_totals": {
+                k: [float(w_tot), (float(ts_tot) if ts_tot is not None else None)]
+                for k, (w_tot, ts_tot) in self._dirichlet_totals.items()
+            },
             "recent_fails": list(self._recent_fails),
             "window_24h": [[ts.isoformat(), int(f), list(vals)] for ts, f, vals in self._window_24h],
             "window_1h": [[ts.isoformat(), int(f)] for ts, f in self._window_1h],
@@ -401,6 +453,10 @@ class CausalStreamState:
             st._welford[k] = vals
         for k, c in data["counts"].items():
             st._counts[k] = Counter({str(val): int(cnt) for val, cnt in c.items()})
+        for k, v in data.get("dirichlet_counts", {}).items():
+            st._dirichlet_counts[k] = {str(ck): (float(cv[0]), float(cv[1])) for ck, cv in v.items()}
+        for k, v in data.get("dirichlet_totals", {}).items():
+            st._dirichlet_totals[k] = (float(v[0]), float(v[1]) if v[1] is not None else None)
         st._recent_fails.extend(int(x) for x in data["recent_fails"])
         for t, f, vals in data["window_24h"]:
             ts_entry = datetime.fromisoformat(t)
@@ -682,14 +738,36 @@ class CausalStreamState:
                 features[f"distinct_{key}_24h"] = float(cnt)
                 features[f"log_distinct_{key}_24h"] = math.log1p(cnt)
 
+            ts_sec_stream = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            ln2 = math.log(2.0)
             for col in plan.novelty_cols:
                 key = plan.col_keys[col.name]
                 val = cleaned_cats[col.name]
                 prev_cnt = self._counts[key][val]
                 features[f"is_new_{key}"] = 1.0 if prev_cnt == 0 else 0.0
                 features[f"hist_freq_{key}"] = float(prev_cnt) / denom
+
+                w_map = self._dirichlet_counts[key]
+                total_w, last_ts_w = self._dirichlet_totals[key]
+                if last_ts_w is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                    total_w = total_w * math.exp(-ln2 * max(0.0, ts_sec_stream - last_ts_w) / DEFAULT_DECAY_HALF_LIFE_SEC)
+                if val in w_map:
+                    w_k_prev, last_ts_k = w_map[val]
+                    w_k = (
+                        w_k_prev * math.exp(-ln2 * max(0.0, ts_sec_stream - last_ts_k) / DEFAULT_DECAY_HALF_LIFE_SEC)
+                        if DEFAULT_DECAY_HALF_LIFE_SEC > 0.0
+                        else w_k_prev
+                    )
+                else:
+                    w_k = 0.0
+                k_t = len(w_map)
+                p_dir = (w_k + DIRICHLET_ALPHA0) / (total_w + DIRICHLET_ALPHA0 * (k_t + 1))
+                features[f"cat_surprisal_{key}"] = min(DIRICHLET_SURPRISAL_CAP, -math.log(max(p_dir, 1e-12)))
+
                 if mutate:
                     self._counts[key][val] = prev_cnt + 1
+                    w_map[val] = (w_k + 1.0, ts_sec_stream)
+                    self._dirichlet_totals[key] = (total_w + 1.0, ts_sec_stream)
 
         # --- 5. Advance causal state ---
         if mutate:
@@ -998,6 +1076,11 @@ class FeatureEngine:
                     .cast(pl.Float64)
                     .alias(f"hist_freq_{key}")
                 )
+                surprisal_arr = _compute_causal_dirichlet_surprisal(
+                    df[col.name].to_list(),
+                    ts_sec,
+                )
+                cat_exprs.append(pl.Series(f"cat_surprisal_{key}", surprisal_arr, dtype=pl.Float64))
             if cat_exprs:
                 df = df.with_columns(cat_exprs)
 
