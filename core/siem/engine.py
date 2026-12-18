@@ -154,6 +154,7 @@ def summarize_siem_alerts(alerts: Sequence[SIEMAlert]) -> dict[str, Any]:
     avg_ms = (sum(a.inference_ms for a in alerts) / total) if total else 0.0
     mon_alerts = [a for a in alerts if a.phase == "MONITORING"]
     mon_allow_rate = (sum(1 for a in mon_alerts if a.tier == "ALLOW") / len(mon_alerts)) if mon_alerts else 0.0
+    escalated = sum(1 for a in alerts if getattr(a, "escalated", False))
     recovery_runs: list[int] = []
     in_spike = False
     spike_len = 0
