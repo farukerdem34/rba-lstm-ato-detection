@@ -173,7 +173,7 @@ def render_evaluation_section(
             note=t("cli_tip.evaluate_note"),
             container=controls,
         )
-        with btn_col:
+        with btn_col:  # noqa: SIM117
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
                 with st.popover(
                     t("studio.threshold_bounds_btn"),
@@ -253,7 +253,7 @@ def render_evaluation_section(
                     target_far=float(s_target_far),
                 )
                 st.rerun()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 st.error(
                     t("studio.auto_sigma_err_body", exc=exc),
                     title=t("studio.auto_sigma_err_title"),
@@ -305,7 +305,7 @@ def render_evaluation_section(
             )
 
         left_col, right_col = st.columns(2)
-        with left_col:
+        with left_col:  # noqa: SIM117
             with st.container(border=True):
                 card_header(
                     t("studio.ato_summary_title"),
@@ -382,7 +382,7 @@ def render_evaluation_section(
                 else:
                     st.warning(t("studio.no_ato_warning"), icon=":material/warning:")
 
-        with right_col:
+        with right_col:  # noqa: SIM117
             with st.container(border=True):
                 card_header(
                     t("studio.model_card_title"),
@@ -439,7 +439,7 @@ def render_evaluation_section(
                 key="studio_error_dist",
             )
 
-        with right_col:
+        with right_col:  # noqa: SIM117
             with st.container(border=True):
                 sweep_ctrl = card_header(
                     t("studio.sigma_sweep_title"),

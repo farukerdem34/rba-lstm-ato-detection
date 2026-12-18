@@ -193,7 +193,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     title=t("studio.device_unavailable_title"),
                     icon=":material/memory:",
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 tune_bar.empty()
                 tune_status.error(
                     t("studio.auto_train_err_body", exc=exc),
@@ -438,7 +438,7 @@ def render_training_card(processed_dir: str, model_dir: str) -> None:
                     title=t("studio.device_unavailable_title"),
                     icon=":material/memory:",
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 progress_bar.empty()
                 status_slot.error(
                     t("studio.train_err_body", exc=exc),

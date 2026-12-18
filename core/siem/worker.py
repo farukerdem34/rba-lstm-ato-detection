@@ -1,6 +1,6 @@
 """Long-running SIEMWorker orchestrating EventSource -> DetectorManager -> AlertSink (P1.3)."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import logging
 import threading
@@ -13,6 +13,7 @@ from core.schema import DatasetProfile
 from core.siem.config import WorkerConfig
 from core.siem.manager import DetectorManager
 from core.siem.state_store import SQLiteStateStore
+import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -194,10 +195,8 @@ class SIEMWorker:
         return "\n".join(lines) + "\n"
 
     def shutdown(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self.manager.flush_all()
-        except Exception:
-            pass
         if self._owns_sink and hasattr(self.sink, "close"):
             self.sink.close()
         if self._owns_source and hasattr(self.source, "close"):

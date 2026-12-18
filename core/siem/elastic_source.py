@@ -1,6 +1,6 @@
 """Elasticsearch PIT + search_after EventSource with persistent SQLite cursor (P1.1)."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import json
 import logging
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from core.siem.schema import EventRecord
+import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,7 @@ class ElasticsearchEventSource:
                     src["event"] = ev_obj
                 ev = EventRecord.from_ecs_dict(src)
                 events.append(ev)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 self.malformed_hits += 1
                 logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
                 if hit.get("sort") is not None:
@@ -255,10 +256,8 @@ class ElasticsearchEventSource:
 
     def close(self) -> None:
         if self._cursor.pit_id:
-            try:
+            with contextlib.suppress(Exception):
                 self._client.close_point_in_time(id=self._cursor.pit_id)
-            except Exception:
-                pass
             self._cursor.pit_id = None
         if self._owns_client and hasattr(self._client, "close"):
             self._client.close()

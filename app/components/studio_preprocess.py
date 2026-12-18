@@ -133,7 +133,7 @@ def render_preprocess_card(
                     fast_switch_sec=suggested["fast_switch_sec"],
                 )
                 st.rerun()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 st.error(
                     t("studio.auto_prep_err_body", exc=exc),
                     title=t("studio.auto_prep_err_title"),
@@ -264,7 +264,7 @@ def render_preprocess_card(
                         title=t("studio.prep_done_title"),
                         icon=":material/check_circle:",
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     st.error(
                         t("studio.prep_err_body", exc=exc),
                         title=t("studio.prep_err_title"),

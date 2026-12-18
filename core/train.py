@@ -27,7 +27,7 @@ def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> 
         try:
             lw = LedoitWolf(assume_centered=True).fit(centered)
             cov = lw.covariance_ + reg_eps * np.eye(n_features, dtype=np.float64)
-        except Exception:
+        except Exception:  # noqa: BLE001
             cov = np.cov(centered, rowvar=False)
             if cov.ndim == 0:
                 cov = np.array([[float(cov)]], dtype=np.float64)

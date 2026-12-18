@@ -215,7 +215,7 @@ with st.container(border=True):
                             clear_artifact_caches()
                             st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                             st.rerun()
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001
                             st.error(str(exc))
 
             elif reg_mode == "local":
@@ -275,7 +275,7 @@ with st.container(border=True):
                         clear_artifact_caches()
                         st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                         st.rerun()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
 
             else:
@@ -320,7 +320,7 @@ with st.container(border=True):
                         clear_artifact_caches()
                         st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                         st.rerun()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
 
 # Recompute after potential Step 1 state changes
@@ -511,7 +511,7 @@ with st.container(border=True):
                                 mgr.save_profile(updated)
                                 clear_artifact_caches()
                                 st.rerun()
-                            except Exception as exc:
+                            except Exception as exc:  # noqa: BLE001
                                 st.error(str(exc))
 
                 if st.button(
@@ -566,7 +566,7 @@ with st.container(border=True):
                         clear_artifact_caches()
                         st.success(t("explorer.profile_saved", schema_hash=updated_prof.schema_hash()))
                         st.rerun()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
 
 # ==================================================================
@@ -679,7 +679,7 @@ with st.container(border=True):
                                     require_positive_label=bool(req_pos),
                                 )
                             st.session_state[f"explorer_candidates_{ext_ds}"] = cand_df
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001
                             st.error(str(exc))
 
                     cand_df = st.session_state.get(f"explorer_candidates_{ext_ds}")
@@ -716,7 +716,7 @@ with st.container(border=True):
                                         t("explorer.extract_success", entity=ws_ent.entity_slug, rows=df_ent.height)
                                     )
                                     st.rerun()
-                                except Exception as exc:
+                                except Exception as exc:  # noqa: BLE001
                                     st.error(str(exc))
 
 # ==================================================================
@@ -853,7 +853,7 @@ with st.container(border=True):
                                 f"Diagnostic: {sdv_rep['diagnostic_pct']:.1f}%"
                             )
                         st.rerun()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
 
 # ==================================================================
@@ -1018,7 +1018,7 @@ with st.container(border=True):
         st.info(t("workflow.locked_step6"), icon=":material/lock:")
     else:
         l_col, r_col = st.columns(2)
-        with l_col:
+        with l_col:  # noqa: SIM117
             with st.container(border=True):
                 st.markdown(f"**{t('nav.model_studio_title')}**", help=t("nav.model_studio_help"))
                 st.caption(t("nav.model_studio_help"))
@@ -1031,7 +1031,7 @@ with st.container(border=True):
                     key="step6_go_model",
                 ):
                     st.switch_page("app_pages/model_studio.py")
-        with r_col:
+        with r_col:  # noqa: SIM117
             with st.container(border=True):
                 st.markdown(f"**{t('nav.siem_simulation_title')}**", help=t("nav.siem_simulation_help"))
                 st.caption(t("nav.siem_simulation_help"))

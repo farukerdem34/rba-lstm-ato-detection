@@ -110,7 +110,7 @@ def parse_timestamp_column(df: pl.DataFrame, profile: DatasetProfile) -> pl.Data
                     )
                     .to_series()
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 parsed = None
         if parsed is None:
             values = [parse_timestamp_value(v, profile.timestamp_format) for v in df[ts_col].to_list()]

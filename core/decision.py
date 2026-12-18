@@ -123,15 +123,13 @@ def _evaluate_builtin_rules(features: dict[str, Any]) -> tuple[AlertTier, list[s
     rule_tier = AlertTier.ALLOW
     triggered: list[str] = []
 
-    if "fast_country_switch" in features and "is_new_asn" in features:
-        if float(features["fast_country_switch"] or 0.0) >= 0.5 and float(features["is_new_asn"] or 0.0) >= 0.5:
-            rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
-            triggered.append("fast_switch_new_asn")
+    if "fast_country_switch" in features and "is_new_asn" in features and float(features["fast_country_switch"] or 0.0) >= 0.5 and float(features["is_new_asn"] or 0.0) >= 0.5:
+        rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
+        triggered.append("fast_switch_new_asn")
 
-    if "fast_country_switch" in features and "is_new_country" in features:
-        if float(features["fast_country_switch"] or 0.0) >= 0.5 and float(features["is_new_country"] or 0.0) >= 0.5:
-            rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
-            triggered.append("fast_switch_new_country")
+    if "fast_country_switch" in features and "is_new_country" in features and float(features["fast_country_switch"] or 0.0) >= 0.5 and float(features["is_new_country"] or 0.0) >= 0.5:
+        rule_tier = AlertTier(max(int(rule_tier), int(AlertTier.ALERT)))
+        triggered.append("fast_switch_new_country")
 
     if "recent_fail_rate" in features or "failed_count_1h" in features or "log_failed_count_1h" in features:
         fail_rate = float(features.get("recent_fail_rate", 0.0) or 0.0)

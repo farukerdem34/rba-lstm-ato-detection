@@ -281,7 +281,7 @@ def _pick_gp_ei(
             warnings.simplefilter("ignore", ConvergenceWarning)
             gp.fit(X[evaluated], y_arr)
         mu, sigma = gp.predict(X[remaining], return_std=True)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return _pick_maximin(X, evaluated, remaining)
 
     y_best = float(np.min(y_arr))

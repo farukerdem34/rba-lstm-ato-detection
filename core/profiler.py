@@ -203,12 +203,10 @@ def _infer_semantic_role(name: str, series: pl.Series) -> str:
     # Value-based fallbacks for unlabeled names
     if series.dtype in (pl.String, pl.Utf8):
         samples = _sample_strings(series, 50)
-        if samples:
-            if sum(1 for s in samples if _UA_VALUE_RE.search(s)) / len(samples) >= 0.6:
-                return "user_agent"
-            if sum(1 for s in samples if _ISO2_RE.match(s)) / len(samples) >= 0.9 and series.n_unique() <= 260:
-                if "curr" not in slug and "lang" not in slug:
-                    return "country"
+        if samples and sum(1 for s in samples if _UA_VALUE_RE.search(s)) / len(samples) >= 0.6:
+            return "user_agent"
+        if samples and sum(1 for s in samples if _ISO2_RE.match(s)) / len(samples) >= 0.9 and series.n_unique() <= 260 and "curr" not in slug and "lang" not in slug:
+            return "country"
     return "none"
 
 
@@ -366,10 +364,9 @@ class AutoProfiler:
                 slug = slugify_name(col)
                 if slug in ("is_attack_ip", "attack_ip", "login_successful", "is_success"):
                     continue
-                if any(slug == h or slug.endswith(f"_{h}") for h in _LABEL_NAME_HINTS):
-                    if _is_boolean_or_binary(df[col]):
-                        resolved_label = col
-                        break
+                if any(slug == h or slug.endswith(f"_{h}") for h in _LABEL_NAME_HINTS) and _is_boolean_or_binary(df[col]):
+                    resolved_label = col
+                    break
 
         # 3. Entity column (optional)
         if entity_col is not None:

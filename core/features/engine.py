@@ -82,7 +82,7 @@ def _compute_causal_welford_zscore(values: np.ndarray) -> np.ndarray:
             var = max(0.0, m2 / count)
             std = max(math.sqrt(var), 1e-3)
             out[i] = min(6.0, max(0.0, abs(v - mean) / std))
-        count += 1
+        count += 1  # noqa: SIM113
         delta = v - mean
         mean += delta / count
         delta2 = v - mean

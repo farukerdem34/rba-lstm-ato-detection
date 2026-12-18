@@ -46,7 +46,7 @@ def get_lang() -> str:
         import streamlit as st
 
         return normalize_lang(st.session_state.get("lang", DEFAULT_LANG))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return DEFAULT_LANG
 
 

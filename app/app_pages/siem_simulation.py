@@ -257,7 +257,7 @@ with st.container(border=True):
                 n_feats=len(siem_meta["num_cols"]),
             )
             st.rerun()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             st.error(str(exc), title=t("siem.init_err_title"))
 
     if st.session_state.get("_siem_init_notice"):
@@ -438,7 +438,7 @@ with st.container(border=True):
                     engine.step()
                     st.success(t("siem.custom_injected_ok"))
                     st.rerun()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     st.error(str(exc))
 
 # ------------------------------------------------------------------

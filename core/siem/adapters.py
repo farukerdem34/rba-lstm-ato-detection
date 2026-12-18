@@ -513,7 +513,7 @@ class JsonlFileSink:
             parent = os.path.dirname(output)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            self._stream = open(output, "w", encoding="utf-8")
+            self._stream = open(output, "w", encoding="utf-8")  # noqa: SIM115
         else:
             self._owns_stream = False
             self._stream = output
