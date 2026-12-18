@@ -12,9 +12,12 @@ if _PROJECT_ROOT not in sys.path:
 import streamlit as st
 
 from app.utils.i18n import t
+from app.utils.styles import inject_global_css
 from app.utils.ui import init_shared_state, render_workspace_sidebar
 
 st.set_page_config(layout="wide")
+
+inject_global_css()
 
 init_shared_state()
 
