@@ -81,7 +81,7 @@ def test_cold_start_warmup_to_monitoring_without_polars() -> None:
         "assert 'polars' not in sys.modules, 'polars was imported'\n"
     )
     root = Path(__file__).resolve().parents[1]
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=root)
+    res = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=root)
     assert res.returncode == 0, res.stderr
 
 

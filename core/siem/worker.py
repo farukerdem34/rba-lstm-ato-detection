@@ -133,10 +133,10 @@ class SIEMWorker:
             while not stop.is_set():
                 try:
                     self.run_once()
-                except Exception as exc:
+                except Exception:
                     with self._metrics_lock:
                         self.poll_errors += 1
-                    logger.exception("SIEMWorker poll error: %s", exc)
+                    logger.exception("SIEMWorker poll error")
                 now = time.monotonic()
                 if now - last_flush >= self.config.state.flush_interval_sec:
                     self.manager.prune_idle()

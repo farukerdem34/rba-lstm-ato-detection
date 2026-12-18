@@ -152,6 +152,6 @@ def test_manager_import_leaks_no_heavy_modules() -> None:
         "assert LEAKED_MODULES == [], LEAKED_MODULES\n"
     )
     res = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
+        [sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
     )
     assert res.returncode == 0, res.stderr

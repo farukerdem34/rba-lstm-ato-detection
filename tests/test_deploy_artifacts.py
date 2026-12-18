@@ -39,6 +39,7 @@ def test_kibana_detection_rule_and_dashboard_ndjson() -> None:
 def test_seed_sample_events_dry_run_produces_valid_ecs() -> None:
     res = subprocess.run(
         [sys.executable, str(ROOT / "deploy" / "scripts" / "seed_sample_events.py"), "--dry-run"],
+        check=False,
         capture_output=True,
         text=True,
         cwd=ROOT,

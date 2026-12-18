@@ -225,5 +225,5 @@ def test_persistence_leaks_no_heavy_modules(tmp_path) -> None:
         "LEAKED_MODULES = [n for n in ('polars', 'pyarrow', 'pandas', 'kagglehub', 'sdv', 'streamlit') if n in sys.modules]\n"
         "assert LEAKED_MODULES == [], LEAKED_MODULES\n"
     )
-    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT)
+    res = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0, res.stderr

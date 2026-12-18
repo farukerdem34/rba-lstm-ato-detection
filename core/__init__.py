@@ -62,4 +62,4 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
-__all__ = sorted(_LAZY_EXPORTS)
+__all__ = list(_LAZY_EXPORTS)  # type: ignore[assignment]

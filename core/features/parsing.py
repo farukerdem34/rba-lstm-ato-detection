@@ -130,7 +130,7 @@ def normalize_binary_value(value: Any) -> int:
     if isinstance(value, bool):
         return 1 if value else 0
     if isinstance(value, (int, float)):
-        if value != value:  # NaN
+        if value != value:  # NaN  # noqa: PLR0124
             return 0
         return 1 if float(value) != 0.0 else 0
     text = str(value).strip().lower()
