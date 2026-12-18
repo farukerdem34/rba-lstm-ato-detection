@@ -42,6 +42,13 @@ class DetectorConfig:
     scoring_mode: str = "mse"
     dedup_cache_size: int = 10_000
     out_of_order_policy: str = "score_only"
+    decay_half_life_sec: float = 14.0 * 86_400.0
+    enable_change_point: bool = True
+    enable_persistence_tracker: bool = True
+    enable_outlier_derating: bool = True
+    enable_progressive_cold_start: bool = True
+    enable_population_sketch: bool = True
+    population_spray_threshold: int = 5
 
 
 @dataclass
