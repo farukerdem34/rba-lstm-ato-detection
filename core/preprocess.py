@@ -246,6 +246,7 @@ def run_preprocessing(
     )
     scaler = StandardScaler()
     scaler.fit(fit_df.select(num_cols).to_numpy().astype(np.float64))
+    scaler.scale_ = np.maximum(scaler.scale_, np.maximum(1e-3, 1e-4 * np.abs(scaler.mean_)))
 
     vocab: dict[str, dict[str, int]] = {col: {"<UNK>": 0} for col in cat_cols}
     for col in cat_cols:

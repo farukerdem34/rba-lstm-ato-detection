@@ -185,6 +185,22 @@ def extract_prefix(text: str, pattern: re.Pattern[str], default: str, *, strip: 
     return val.strip() if strip else val
 
 
+def extract_ip_subnet(ip_str: str | None) -> str:
+    """Extract /16 prefix for IPv4 (e.g. '192.168') or /32 ISP prefix for IPv6."""
+    if not ip_str:
+        return "0.0"
+    text = str(ip_str).strip()
+    if not text:
+        return "0.0"
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return "0.0"
+    if isinstance(addr, ipaddress.IPv4Address):
+        return f"{addr.packed[0]}.{addr.packed[1]}"
+    return str(ipaddress.IPv6Network(f"{addr}/32", strict=False))
+
+
 def extract_browser_family(browser_val: str | None, ua_val: str | None) -> str:
     if browser_val is not None:
         cleaned = clean_categorical_value(browser_val)

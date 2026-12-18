@@ -19,6 +19,7 @@ from core.features.parsing import (
     LEGACY_OS_RE,
     clean_categorical_value,
     extract_browser_family,
+    extract_ip_subnet,
     extract_os_family,
     extract_prefix,
     is_private_ip_value,
@@ -69,24 +70,132 @@ def _compute_causal_hour_zscore(hours: np.ndarray) -> np.ndarray:
     return z
 
 
-def _compute_causal_welford_zscore(values: np.ndarray) -> np.ndarray:
-    """Strictly causal (t' < t) Welford z-score in [0, 6], matching online streaming bit-for-bit."""
+MINIMUM_COEFFICIENT_OF_VARIATION = 1e-4
+DEFAULT_DECAY_HALF_LIFE_SEC = 30.0 * 86400.0
+DIRICHLET_ALPHA0 = 0.5
+DIRICHLET_SURPRISAL_CAP = 10.0
+TOD_KAPPA = 4.0
+TOD_SURPRISAL_CAP = 8.0
+_TOD_BIN_ANGLES = [2.0 * math.pi * b / 24.0 for b in range(24)]
+_TOD_KERNEL_NORM = sum(math.exp(TOD_KAPPA * math.cos(a)) for a in _TOD_BIN_ANGLES)
+
+
+def _tod_surprisal_from_hist(hist: list[float], frac_hour: float) -> float:
+    """Compute Von Mises kernel density surprisal from a 24-bin histogram."""
+    theta = 2.0 * math.pi * frac_hour / 24.0
+    total_w = sum(hist)
+    if total_w <= 0.0:
+        return min(TOD_SURPRISAL_CAP, -math.log(1.0 / 24.0))
+    weighted_sum = 0.0
+    for b, w_b in enumerate(hist):
+        if w_b > 0.0:
+            weighted_sum += w_b * math.exp(TOD_KAPPA * math.cos(theta - _TOD_BIN_ANGLES[b]))
+    p = ((weighted_sum / _TOD_KERNEL_NORM) + (1.0 / 24.0)) / (total_w + 1.0)
+    return min(TOD_SURPRISAL_CAP, -math.log(max(p, 1e-12)))
+
+
+def _compute_causal_tod_surprisal(
+    frac_hours: np.ndarray,
+    is_weekends: np.ndarray,
+    timestamps: np.ndarray,
+    half_life_sec: float = DEFAULT_DECAY_HALF_LIFE_SEC,
+) -> np.ndarray:
+    """Strictly causal (t' < t) 2x24 exponentially decayed Von Mises ToD surprisal."""
+    n = len(frac_hours)
+    out = np.zeros(n, dtype=np.float64)
+    hists: list[list[float]] = [[0.0] * 24, [0.0] * 24]
+    last_ts: list[float | None] = [None, None]
+    ln2 = math.log(2.0)
+
+    for i in range(n):
+        fh = float(frac_hours[i])
+        g = int(is_weekends[i])
+        ts = float(timestamps[i])
+        if last_ts[g] is not None and half_life_sec > 0.0:
+            decay = math.exp(-ln2 * max(0.0, ts - last_ts[g]) / half_life_sec)
+            hists[g] = [w * decay for w in hists[g]]
+        out[i] = _tod_surprisal_from_hist(hists[g], fh)
+        b = int(fh) % 24
+        hists[g][b] += 1.0
+        last_ts[g] = ts
+    return out
+
+
+def _compute_causal_dirichlet_surprisal(
+    values: list[str],
+    timestamps: np.ndarray,
+    half_life_sec: float = DEFAULT_DECAY_HALF_LIFE_SEC,
+    alpha0: float = DIRICHLET_ALPHA0,
+) -> np.ndarray:
+    """Strictly causal (t' < t) time-decayed Dirichlet-Multinomial categorical surprisal."""
     n = len(values)
     out = np.zeros(n, dtype=np.float64)
-    count = 0
+    w_map: dict[str, tuple[float, float]] = {}
+    total_w = 0.0
+    last_ts_w: float | None = None
+    ln2 = math.log(2.0)
+
+    for i in range(n):
+        val = values[i]
+        ts = float(timestamps[i])
+        if last_ts_w is not None and half_life_sec > 0.0:
+            total_w *= math.exp(-ln2 * max(0.0, ts - last_ts_w) / half_life_sec)
+        if val in w_map:
+            w_k_prev, last_ts_k = w_map[val]
+            w_k = w_k_prev * math.exp(-ln2 * max(0.0, ts - last_ts_k) / half_life_sec) if half_life_sec > 0.0 else w_k_prev
+        else:
+            w_k = 0.0
+
+        k_t = len(w_map)
+        p = (w_k + alpha0) / (total_w + alpha0 * (k_t + 1))
+        out[i] = min(DIRICHLET_SURPRISAL_CAP, -math.log(max(p, 1e-12)))
+
+        w_map[val] = (w_k + 1.0, ts)
+        total_w += 1.0
+        last_ts_w = ts
+    return out
+
+
+def _compute_causal_welford_zscore(
+    values: np.ndarray,
+    timestamps: np.ndarray | None = None,
+    decay_half_life_sec: float | None = DEFAULT_DECAY_HALF_LIFE_SEC,
+) -> np.ndarray:
+    """Strictly causal (t' < t) time-decayed Welford z-score in [0, 6] with CV floor."""
+    n = len(values)
+    out = np.zeros(n, dtype=np.float64)
+    w = 0.0
     mean = 0.0
     m2 = 0.0
+    eff_count = 0
+    last_ts: float | None = None
+    use_decay = timestamps is not None and decay_half_life_sec is not None and decay_half_life_sec > 0.0
+    ln2 = math.log(2.0)
+
     for i in range(n):
         v = float(values[i])
-        if count >= 2:
-            var = max(0.0, m2 / count)
-            std = max(math.sqrt(var), 1e-3)
+        if use_decay:
+            ts = float(timestamps[i])
+            if last_ts is not None:
+                dt = max(0.0, ts - last_ts)
+                decay = math.exp(-ln2 * dt / decay_half_life_sec)
+                w *= decay
+                m2 *= decay
+            last_ts = ts
+
+        if eff_count >= 2 and w > 0.0:
+            var = max(0.0, m2 / w)
+            sigma_floor = max(1e-3, MINIMUM_COEFFICIENT_OF_VARIATION * abs(mean))
+            std = max(math.sqrt(var), sigma_floor)
             out[i] = min(6.0, max(0.0, abs(v - mean) / std))
-        count += 1  # noqa: SIM113
+
+        eff_count += 1
+        w_new = w + 1.0
         delta = v - mean
-        mean += delta / count
+        mean += delta / w_new
         delta2 = v - mean
         m2 += delta * delta2
+        w = w_new
     return out
 
 
@@ -179,6 +288,7 @@ def build_feature_plan(profile: DatasetProfile) -> FeaturePlan:
             "weekday_cos",
             "is_weekend",
             "causal_hour_zscore",
+            "causal_tod_surprisal",
             "log_time_delta",
             "log_event_count_1h",
             "log_event_count_24h",
@@ -225,6 +335,7 @@ def build_feature_plan(profile: DatasetProfile) -> FeaturePlan:
             key = col_keys[col.name]
             _add_num(f"is_new_{key}")
             _add_num(f"hist_freq_{key}")
+            _add_num(f"cat_surprisal_{key}")
 
     # 5. Categorical embedding columns
     cat_cols: list[str] = [col.name for col in embed_cols]
@@ -291,8 +402,8 @@ class CausalStreamState:
         self.prev_outcome: int | None = None
         self.prev_num_vals: dict[str, float | None] = {c.name: None for c in self.plan.numeric_cols}
 
-        # Welford online stats per numeric column: [count, mean, m2]
-        self._welford: dict[str, list[float]] = {c.name: [0.0, 0.0, 0.0] for c in self.plan.numeric_cols}
+        # Time-decayed Welford online stats per numeric column: [w, mean, m2, eff_count]
+        self._welford: dict[str, list[float]] = {c.name: [0.0, 0.0, 0.0, 0.0] for c in self.plan.numeric_cols}
 
         # Novelty counters
         novelty_keys = [self.plan.col_keys[c.name] for c in self.plan.novelty_cols]
@@ -301,6 +412,12 @@ class CausalStreamState:
         if self.plan.has_ua:
             novelty_keys.extend(["browser_family", "os_family"])
         self._counts: dict[str, Counter[str]] = {k: Counter() for k in novelty_keys}
+        self._dirichlet_counts: dict[str, dict[str, tuple[float, float]]] = {
+            self.plan.col_keys[c.name]: {} for c in self.plan.novelty_cols
+        }
+        self._dirichlet_totals: dict[str, tuple[float, float | None]] = {
+            self.plan.col_keys[c.name]: (0.0, None) for c in self.plan.novelty_cols
+        }
 
         # Rolling failure window & O(1) amortized 1h/24h sliding windows
         self._recent_fails: deque[int] = deque(maxlen=self.fail_window)
@@ -318,6 +435,9 @@ class CausalStreamState:
         self._cum_sin: float = 0.0
         self._cum_cos: float = 0.0
         self._hour_count: int = 0
+        # 2x24 (weekday/weekend) exponentially decayed ToD histogram
+        self._tod_hist: list[list[float]] = [[0.0] * 24, [0.0] * 24]
+        self._tod_last_ts: list[float | None] = [None, None]
 
     def to_state_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of the full causal state (no pickle)."""
@@ -332,6 +452,14 @@ class CausalStreamState:
             "prev_num_vals": dict(self.prev_num_vals),
             "welford": {k: list(v) for k, v in self._welford.items()},
             "counts": {k: dict(c) for k, c in self._counts.items()},
+            "dirichlet_counts": {
+                k: {val: [float(w_k), float(ts_k)] for val, (w_k, ts_k) in v.items()}
+                for k, v in self._dirichlet_counts.items()
+            },
+            "dirichlet_totals": {
+                k: [float(w_tot), (float(ts_tot) if ts_tot is not None else None)]
+                for k, (w_tot, ts_tot) in self._dirichlet_totals.items()
+            },
             "recent_fails": list(self._recent_fails),
             "window_24h": [[ts.isoformat(), int(f), list(vals)] for ts, f, vals in self._window_24h],
             "window_1h": [[ts.isoformat(), int(f)] for ts, f in self._window_1h],
@@ -340,6 +468,8 @@ class CausalStreamState:
             "cum_sin": self._cum_sin,
             "cum_cos": self._cum_cos,
             "hour_count": self._hour_count,
+            "tod_hist": [list(h) for h in self._tod_hist],
+            "tod_last_ts": list(self._tod_last_ts),
         }
 
     @classmethod
@@ -368,9 +498,16 @@ class CausalStreamState:
             k: (None if v is None else float(v)) for k, v in data["prev_num_vals"].items()
         }
         for k, v in data["welford"].items():
-            st._welford[k] = [float(x) for x in v]
+            vals = [float(x) for x in v]
+            if len(vals) == 3:
+                vals.append(vals[0])
+            st._welford[k] = vals
         for k, c in data["counts"].items():
             st._counts[k] = Counter({str(val): int(cnt) for val, cnt in c.items()})
+        for k, v in data.get("dirichlet_counts", {}).items():
+            st._dirichlet_counts[k] = {str(ck): (float(cv[0]), float(cv[1])) for ck, cv in v.items()}
+        for k, v in data.get("dirichlet_totals", {}).items():
+            st._dirichlet_totals[k] = (float(v[0]), float(v[1]) if v[1] is not None else None)
         st._recent_fails.extend(int(x) for x in data["recent_fails"])
         for t, f, vals in data["window_24h"]:
             ts_entry = datetime.fromisoformat(t)
@@ -400,6 +537,10 @@ class CausalStreamState:
         st._cum_sin = float(data["cum_sin"])
         st._cum_cos = float(data["cum_cos"])
         st._hour_count = int(data["hour_count"])
+        if "tod_hist" in data:
+            st._tod_hist = [[float(x) for x in h] for h in data["tod_hist"]]
+        if "tod_last_ts" in data:
+            st._tod_last_ts = [float(x) if x is not None else None for x in data["tod_last_ts"]]
         return st
 
     def _compute_hour_zscore(self, hour: int) -> float:
@@ -493,12 +634,28 @@ class CausalStreamState:
         hour_angle = 2.0 * math.pi * hour / 24.0
         weekday_angle = 2.0 * math.pi * weekday / 7.0
         if plan.has_temporal:
+            frac_hour = float(hour) + float(ts.minute) / 60.0
+            tod_group = 1 if weekday >= 6 else 0
+            ts_sec_tod = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            hist_g = self._tod_hist[tod_group]
+            if self._tod_last_ts[tod_group] is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                decay_tod = math.exp(
+                    -math.log(2.0) * max(0.0, ts_sec_tod - self._tod_last_ts[tod_group]) / DEFAULT_DECAY_HALF_LIFE_SEC
+                )
+                hist_g = [w * decay_tod for w in hist_g]
+
             features["hour_sin"] = math.sin(hour_angle)
             features["hour_cos"] = math.cos(hour_angle)
             features["weekday_sin"] = math.sin(weekday_angle)
             features["weekday_cos"] = math.cos(weekday_angle)
             features["is_weekend"] = 1.0 if weekday >= 6 else 0.0
             features["causal_hour_zscore"] = self._compute_hour_zscore(hour)
+            features["causal_tod_surprisal"] = _tod_surprisal_from_hist(hist_g, frac_hour)
+            if mutate:
+                b_tod = int(frac_hour) % 24
+                hist_g[b_tod] += 1.0
+                self._tod_hist[tod_group] = hist_g
+                self._tod_last_ts[tod_group] = ts_sec_tod
             features["log_time_delta"] = (
                 math.log1p(max(0.0, time_delta_sec)) if time_delta_sec is not None else 0.0
             )
@@ -532,9 +689,19 @@ class CausalStreamState:
                 prev_val = self.prev_num_vals[col.name]
                 features[f"delta_{key}"] = 0.0 if prev_val is None else (transformed - prev_val)
 
-                cnt, mean, m2 = self._welford[col.name]
-                if cnt >= 2.0:
-                    std = max(math.sqrt(max(0.0, m2 / cnt)), 1e-3)
+                w, mean, m2, eff_count = self._welford[col.name]
+                if self.prev_timestamp is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                    dt_w = max(0.0, (ts - self.prev_timestamp).total_seconds())
+                    decay_w = math.exp(-math.log(2.0) * dt_w / DEFAULT_DECAY_HALF_LIFE_SEC)
+                    w_decayed = w * decay_w
+                    m2_decayed = m2 * decay_w
+                else:
+                    w_decayed = w
+                    m2_decayed = m2
+
+                if eff_count >= 2.0 and w_decayed > 0.0:
+                    sigma_floor = max(1e-3, MINIMUM_COEFFICIENT_OF_VARIATION * abs(mean))
+                    std = max(math.sqrt(max(0.0, m2_decayed / w_decayed)), sigma_floor)
                     z = min(6.0, max(0.0, abs(transformed - mean) / std))
                 else:
                     z = 0.0
@@ -542,12 +709,13 @@ class CausalStreamState:
 
                 # Update Welford state AFTER scoring current event
                 if mutate:
-                    cnt += 1.0
+                    eff_count += 1.0
+                    w_new = w_decayed + 1.0
                     d1 = transformed - mean
-                    mean += d1 / cnt
+                    mean += d1 / w_new
                     d2 = transformed - mean
-                    m2 += d1 * d2
-                    self._welford[col.name] = [cnt, mean, m2]
+                    m2_new = m2_decayed + d1 * d2
+                    self._welford[col.name] = [w_new, mean, m2_new, eff_count]
                     self.prev_num_vals[col.name] = transformed
 
         # --- 3. Semantic packs ---
@@ -556,7 +724,7 @@ class CausalStreamState:
         if plan.has_ip and plan.ip_col is not None:
             ip_val = cleaned_cats.get(plan.ip_col.name, "0.0.0.0")
             features["is_private_ip"] = is_private_ip_value(ip_val)
-            subnet = extract_prefix(ip_val, IP_SUBNET_16_RE, "0.0", strip=False)
+            subnet = extract_ip_subnet(ip_val)
             prev_sub_cnt = self._counts["ip_subnet_16"][subnet]
             features["is_new_ip_subnet_16"] = 1.0 if prev_sub_cnt == 0 else 0.0
             features["hist_freq_ip_subnet_16"] = float(prev_sub_cnt) / denom
@@ -641,14 +809,36 @@ class CausalStreamState:
                 features[f"distinct_{key}_24h"] = float(cnt)
                 features[f"log_distinct_{key}_24h"] = math.log1p(cnt)
 
+            ts_sec_stream = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            ln2 = math.log(2.0)
             for col in plan.novelty_cols:
                 key = plan.col_keys[col.name]
                 val = cleaned_cats[col.name]
                 prev_cnt = self._counts[key][val]
                 features[f"is_new_{key}"] = 1.0 if prev_cnt == 0 else 0.0
                 features[f"hist_freq_{key}"] = float(prev_cnt) / denom
+
+                w_map = self._dirichlet_counts[key]
+                total_w, last_ts_w = self._dirichlet_totals[key]
+                if last_ts_w is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                    total_w = total_w * math.exp(-ln2 * max(0.0, ts_sec_stream - last_ts_w) / DEFAULT_DECAY_HALF_LIFE_SEC)
+                if val in w_map:
+                    w_k_prev, last_ts_k = w_map[val]
+                    w_k = (
+                        w_k_prev * math.exp(-ln2 * max(0.0, ts_sec_stream - last_ts_k) / DEFAULT_DECAY_HALF_LIFE_SEC)
+                        if DEFAULT_DECAY_HALF_LIFE_SEC > 0.0
+                        else w_k_prev
+                    )
+                else:
+                    w_k = 0.0
+                k_t = len(w_map)
+                p_dir = (w_k + DIRICHLET_ALPHA0) / (total_w + DIRICHLET_ALPHA0 * (k_t + 1))
+                features[f"cat_surprisal_{key}"] = min(DIRICHLET_SURPRISAL_CAP, -math.log(max(p_dir, 1e-12)))
+
                 if mutate:
                     self._counts[key][val] = prev_cnt + 1
+                    w_map[val] = (w_k + 1.0, ts_sec_stream)
+                    self._dirichlet_totals[key] = (total_w + 1.0, ts_sec_stream)
 
         # --- 5. Advance causal state ---
         if mutate:
@@ -742,6 +932,7 @@ class FeatureEngine:
         df = df.with_columns(
             (pl.col(ts_col).diff().dt.total_milliseconds() / 1000.0).alias("_time_delta_sec")
         )
+        ts_sec = df[ts_col].dt.epoch("ms").to_numpy().astype(np.float64) / 1000.0
 
         # 1. Temporal pack
         if plan.has_temporal:
@@ -751,6 +942,9 @@ class FeatureEngine:
                 pl.lit(1, dtype=pl.Int32).alias("_one_tmp"),
             ])
             causal_hour_z = _compute_causal_hour_zscore(df["_hour"].to_numpy())
+            frac_hours = df["_hour"].to_numpy().astype(np.float64) + df[ts_col].dt.minute().to_numpy().astype(np.float64) / 60.0
+            is_weekends = (df["_weekday"].to_numpy() >= 6).astype(np.int64)
+            causal_tod_surp = _compute_causal_tod_surprisal(frac_hours, is_weekends, ts_sec)
             df = df.with_columns([
                 (2.0 * np.pi * pl.col("_hour") / 24.0).sin().alias("hour_sin"),
                 (2.0 * np.pi * pl.col("_hour") / 24.0).cos().alias("hour_cos"),
@@ -758,6 +952,7 @@ class FeatureEngine:
                 (2.0 * np.pi * pl.col("_weekday") / 7.0).cos().alias("weekday_cos"),
                 (pl.col("_weekday") >= 6).cast(pl.Float64).alias("is_weekend"),
                 pl.Series("causal_hour_zscore", causal_hour_z, dtype=pl.Float64),
+                pl.Series("causal_tod_surprisal", causal_tod_surp, dtype=pl.Float64),
                 pl.col("_time_delta_sec").fill_null(0.0).clip(lower_bound=0.0).log1p().alias("log_time_delta"),
                 pl.col("_one_tmp")
                 .sum()
@@ -805,7 +1000,10 @@ class FeatureEngine:
                 deltas = np.zeros(n, dtype=np.float64)
                 if n > 1:
                     deltas[1:] = vals[1:] - vals[:-1]
-                zscores = _compute_causal_welford_zscore(vals)
+                zscores = _compute_causal_welford_zscore(
+                    vals,
+                    timestamps=ts_sec if self.plan.has_temporal else None,
+                )
                 num_exprs.append(pl.Series(base_name, vals, dtype=pl.Float64))
                 num_exprs.append(pl.Series(f"delta_{key}", deltas, dtype=pl.Float64))
                 num_exprs.append(pl.Series(f"causal_z_{key}", zscores, dtype=pl.Float64))
@@ -816,7 +1014,7 @@ class FeatureEngine:
         if plan.has_ip and plan.ip_col is not None:
             ip_list = df[plan.ip_col.name].to_list()
             priv = [is_private_ip_value(v) for v in ip_list]
-            subnets = [extract_prefix(v, IP_SUBNET_16_RE, "0.0", strip=False) for v in ip_list]
+            subnets = [extract_ip_subnet(v) for v in ip_list]
             df = df.with_columns([
                 pl.Series("is_private_ip", priv, dtype=pl.Float64),
                 pl.Series("_ip_subnet_16", subnets, dtype=pl.String),
@@ -953,6 +1151,11 @@ class FeatureEngine:
                     .cast(pl.Float64)
                     .alias(f"hist_freq_{key}")
                 )
+                surprisal_arr = _compute_causal_dirichlet_surprisal(
+                    df[col.name].to_list(),
+                    ts_sec,
+                )
+                cat_exprs.append(pl.Series(f"cat_surprisal_{key}", surprisal_arr, dtype=pl.Float64))
             if cat_exprs:
                 df = df.with_columns(cat_exprs)
 
