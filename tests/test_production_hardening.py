@@ -151,3 +151,33 @@ def test_record_feedback_reloads_evicted_user_from_store(tmp_path) -> None:
     det = StreamingDetector.from_state(store2.load("u1"))
     assert det._feedback_tags.get(9) == "false_positive"
     store2.close()
+
+
+def test_phase0_dod_1000_users_restart_parity(tmp_path) -> None:
+    """Phase 0 DoD: 1,000 synthetic users, no Parquet, LRU eviction + SQLite restart parity."""
+    profile = ecs_auth_profile()
+    db_path = tmp_path / "phase0_1k.db"
+    store = SQLiteStateStore(db_path)
+    kw = dict(profile=profile, seq_len=4, warmup_events=6, hidden_dim=8, num_layers=1)
+    mgr = DetectorManager(max_active_users=100, detector_kwargs=kw, state_store=store)
+
+    n_users = 1000
+    events_per_user = 8
+    for step in range(events_per_user):
+        for u_idx in range(n_users):
+            mgr.score_event(_ecs_ev(f"user_{u_idx:04d}", step))
+
+    assert mgr.stats()["total_events"] == n_users * events_per_user
+    assert mgr.stats()["evictions_lru"] > 0
+    mgr.flush_all()
+    assert len(store.list_users()) == n_users
+    store.close()
+
+    # Simulated process restart: fresh DetectorManager on same SQLite DB
+    store2 = SQLiteStateStore(db_path)
+    mgr2 = DetectorManager(max_active_users=100, detector_kwargs=kw, state_store=store2)
+    for u_idx in (0, 499, 999):
+        alert = mgr2.score_event(_ecs_ev(f"user_{u_idx:04d}", events_per_user))
+        assert alert.event_index == events_per_user
+        assert alert.phase == "MONITORING"
+    store2.close()

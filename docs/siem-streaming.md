@@ -15,10 +15,13 @@ flowchart LR
 
 | Module | Responsibility |
 | :--- | :--- |
-| `core/siem/schema.py` | Canonical `EventRecord` & `SIEMAlert` dataclasses plus Elasticsearch ECS (`to_ecs()`) and Splunk HEC (`to_splunk_hec()`) serializers. |
-| `core/siem/features.py` | Stateful O(1) incremental `StreamFeatureState` guaranteeing **numerical parity** with batch `core/features/engine.py`. |
+| `core/siem/schema.py` | Canonical `EventRecord` & `SIEMAlert` dataclasses plus Elasticsearch ECS (`to_ecs_dict()`) and Splunk HEC (`to_splunk_hec_dict()`) serializers. |
+| `core/features/engine.py` | Stateful O(1) incremental `CausalStreamState` guaranteeing **numerical parity** with batch `FeatureEngine`. |
 | `core/siem/adapters.py` | Pluggable `EventSource` / `AlertSink` interfaces (`ParquetReplaySource`, `InMemorySink`, `JsonlFileSink`) and `AnomalyInjectorFactory`. |
-| `core/siem/engine.py` | `StreamingDetector`, `SIEMSimulationEngine`, `preprocess_siem_stream()`, `create_siem_session()`, and `run_siem_simulation()`. |
+| `core/siem/detector.py` | `StreamingDetector`, `load_siem_meta()`, and `preprocess_siem_stream()` with `event_id` deduplication, out-of-order policies, and `weights_only=True` checkpoints. |
+| `core/siem/manager.py` | Multi-user `DetectorManager` with two-level locking, LRU + event-clock idle-TTL eviction, and store-backed feedback reload. |
+| `core/siem/state_store.py` | `StateStore` protocol and WAL-mode `SQLiteStateStore` for zero-dependency local persistence. |
+| `core/siem/engine.py` | `SIEMSimulationEngine`, `create_siem_session()`, and `run_siem_simulation()`. |
 
 ## Prequential (Test-Then-Train) Lifecycle
 
