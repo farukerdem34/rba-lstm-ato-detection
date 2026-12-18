@@ -391,3 +391,11 @@ uv run python -m cli simulate \
 | `--max-events` | `int` | `None` | Optional cap on total streamed events. |
 | `--splunk-index` | `str` | `anomaly_alerts` | Target Splunk HEC index name when `--format splunk`. |
 | `--artifacts-root` | `str` | `artifacts` | Workspace root directory. |
+
+## `worker`
+
+Run the Elasticsearch sidecar polling loop and optional FastAPI `/health`, `/metrics`, `/feedback` service:
+
+```bash
+rba-lstm worker --config deploy/worker.yaml --ensure-template
+```
