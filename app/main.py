@@ -54,5 +54,11 @@ page_help_by_title = {
 
 render_workspace_sidebar()
 
-st.title(page.title, icon=page.icon, help=page_help_by_title.get(page.title))
+with st.container(horizontal=True, vertical_alignment="center"):
+    st.title(page.title, icon=page.icon, help=page_help_by_title.get(page.title))
+    if st.session_state.get("_siem_streaming"):
+        st.markdown(
+            '<span class="rba-live-pill" style="color:#10B981;font-weight:600;">● LIVE</span>',
+            unsafe_allow_html=True,
+        )
 page.run()
