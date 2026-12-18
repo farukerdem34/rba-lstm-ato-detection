@@ -297,11 +297,17 @@ def _pick_gp_ei(
     return remaining[int(np.argmax(ei))]
 
 
-def _compute_tune_score(cfg: dict, val_errors: np.ndarray) -> tuple[float, float]:
-    """Combine Validation MSE with upper-tail tightness (p95) and overfitting gap (leakage-free)."""
+def _compute_tune_score(
+    cfg: dict,
+    val_errors: np.ndarray,
+    scoring_mode: str = "mse",
+) -> tuple[float, float]:
+    """Combine Validation MSE with upper-tail tightness (p95), log-tail dispersion, and overfitting gap."""
     val_mse = float(cfg["best_val_loss"])
     val_p95 = float(np.quantile(val_errors, 0.95)) if len(val_errors) > 0 else val_mse
+    val_p50 = float(np.quantile(val_errors, 0.50)) if len(val_errors) > 0 else val_mse
     tail_ratio = val_p95 / max(val_mse, 1e-8)
+    log_tail_dispersion = float(np.log(max(val_p95, 0.0) + 1e-9) - np.log(max(val_p50, 0.0) + 1e-9))
 
     best_ep = int(cfg.get("best_epoch", 0))
     history = cfg.get("history", [])
@@ -311,8 +317,16 @@ def _compute_tune_score(cfg: dict, val_errors: np.ndarray) -> tuple[float, float
             train_mse = float(row.get("train_mse", val_mse))
             break
     overfit_gap = max(0.0, (val_mse - train_mse) / max(train_mse, 1e-8))
-    # Softly penalize heavy validation error tails (which inflate sigma thresholds) and severe overfitting
-    tune_score = val_mse * (1.0 + 0.15 * max(0.0, tail_ratio - 1.5) + 0.10 * min(overfit_gap, 2.0))
+    if scoring_mode == "probabilistic":
+        tune_score = val_mse * (
+            1.0
+            + 0.15 * max(0.0, tail_ratio - 1.5)
+            + 0.10 * max(0.0, log_tail_dispersion)
+            + 0.10 * min(overfit_gap, 2.0)
+        )
+    else:
+        # Softly penalize heavy validation error tails (which inflate sigma thresholds) and severe overfitting
+        tune_score = val_mse * (1.0 + 0.15 * max(0.0, tail_ratio - 1.5) + 0.10 * min(overfit_gap, 2.0))
     return float(tune_score), float(val_p95)
 
 
@@ -333,6 +347,7 @@ def tune_model_hyperparams(
     patience: int = 4,
     seed: int = 42,
     device_arg: str = "auto",
+    scoring_mode: str = "mse",
     on_trial_end=None,
 ) -> tuple[dict, list[dict]]:
     """Search LSTM/GRU-Autoencoder hyperparameters via GP-EI Bayesian optimization on Validation only."""
@@ -420,7 +435,7 @@ def tune_model_hyperparams(
                     noise_std=float(n_std),
                 )
                 val_errors = np.load(os.path.join(tmp_dir, "val_errors.npy"))
-                tune_score, val_p95 = _compute_tune_score(cfg, val_errors)
+                tune_score, val_p95 = _compute_tune_score(cfg, val_errors, scoring_mode=scoring_mode)
                 val_mse = float(cfg["best_val_loss"])
                 best_ep = int(cfg["best_epoch"])
                 y_log_scores.append(math.log(max(tune_score, 1e-12)))
