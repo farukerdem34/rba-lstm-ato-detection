@@ -349,7 +349,7 @@ class CausalStreamState:
         *,
         profile: DatasetProfile | None = None,
         plan: FeaturePlan | None = None,
-    ) -> "CausalStreamState":
+    ) -> CausalStreamState:
         """Rebuild a CausalStreamState from :meth:`to_state_dict` output."""
         resolved_profile = profile if profile is not None else DatasetProfile.from_dict(data["profile"])
         resolved_plan = plan if plan is not None else build_feature_plan(resolved_profile)

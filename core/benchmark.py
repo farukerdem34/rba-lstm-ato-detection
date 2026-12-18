@@ -6,7 +6,7 @@ import os
 import platform
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -14,18 +14,27 @@ import polars as pl
 import torch
 
 from core.evaluate import compute_test_errors, evaluate_predictions
-from core.presets import rba_dataset_profile
 from core.preprocess import run_preprocessing
+from core.presets import rba_dataset_profile
 from core.schema import DatasetProfile
-from core.siem.adapters import AnomalyInjectorFactory, InMemorySink, JsonlFileSink, ParquetReplaySource
-from core.siem.engine import SIEMSimulationEngine, StreamingDetector, preprocess_siem_stream
+from core.siem.adapters import (
+    AnomalyInjectorFactory,
+    InMemorySink,
+    JsonlFileSink,
+    ParquetReplaySource,
+)
+from core.siem.engine import (
+    SIEMSimulationEngine,
+    StreamingDetector,
+    preprocess_siem_stream,
+)
 from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
 from core.train import train_model
 
 
 def _env_metadata() -> dict[str, Any]:
     return {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "python": platform.python_version(),
         "torch": torch.__version__,
         "platform": platform.platform(),
@@ -35,7 +44,7 @@ def _env_metadata() -> dict[str, Any]:
 
 def _latency_stats(latencies_ms: list[float], total_wall_sec: float) -> dict[str, Any]:
     arr = np.asarray(latencies_ms, dtype=np.float64)
-    n = int(len(arr))
+    n = len(arr)
     if n == 0:
         return {
             "events_measured": 0,

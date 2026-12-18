@@ -45,7 +45,9 @@ class ParquetReplaySource:
     ) -> None:
         self.parquet_path = parquet_path
         self.profile = profile
-        from core.preprocess import load_sorted_entity_parquet  # lazy: polars is a research extra
+        from core.preprocess import (
+            load_sorted_entity_parquet,  # lazy: polars is a research extra
+        )
 
         df = load_sorted_entity_parquet(parquet_path, profile)
         if profile.entity_col and profile.entity_col in df.columns and df.height > 0:

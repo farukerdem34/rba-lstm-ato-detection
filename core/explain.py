@@ -139,7 +139,7 @@ def scaler_from_meta(meta: dict[str, Any]) -> StandardScaler | None:
         if meta.get("scaler_var") is not None
         else scaler.scale_ ** 2
     )
-    scaler.n_features_in_ = int(len(scaler.mean_))
+    scaler.n_features_in_ = len(scaler.mean_)
     return scaler
 
 

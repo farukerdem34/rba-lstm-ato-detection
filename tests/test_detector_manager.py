@@ -14,7 +14,7 @@ from core.presets import rba_dataset_profile
 from core.siem import DetectorManager, EventRecord, StreamingDetector
 
 PROFILE = rba_dataset_profile()
-KW = dict(seq_len=4, warmup_events=8, hidden_dim=8, num_layers=1, dropout=0.0)
+KW = {"seq_len": 4, "warmup_events": 8, "hidden_dim": 8, "num_layers": 1, "dropout": 0.0}
 T0 = datetime(2024, 1, 1, 8, 0, 0)
 
 
@@ -80,7 +80,7 @@ def test_lru_cap_and_on_evict_pairs() -> None:
         assert len(mgr) <= 3
     assert [u for u, _ in evicted] == ["b", "c"]
     assert all(d is dets[u] for u, d in evicted)
-    assert set(["a", "d", "e"]) == {u for u in "abcde" if u in mgr}
+    assert {"a", "d", "e"} == {u for u in "abcde" if u in mgr}
     assert mgr.stats()["evictions_lru"] == 2
 
 

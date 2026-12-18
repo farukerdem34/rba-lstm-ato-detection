@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import time
 from collections import Counter, deque
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, Sequence, TextIO
+from typing import Any, TextIO
 
 from core.schema import DatasetProfile
 from core.siem.adapters import (
@@ -17,7 +18,7 @@ from core.siem.adapters import (
     JsonlFileSink,
     ParquetReplaySource,
 )
-from core.siem.detector import StreamingDetector, load_siem_meta, preprocess_siem_stream
+from core.siem.detector import StreamingDetector, preprocess_siem_stream
 from core.siem.schema import EventRecord, SIEMAlert
 
 

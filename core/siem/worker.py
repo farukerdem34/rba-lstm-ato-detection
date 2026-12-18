@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from core.presets import ecs_auth_profile
@@ -56,7 +56,10 @@ class SIEMWorker:
             self.source = source
             self._owns_source = False
         else:
-            from core.siem.elastic_source import ElasticsearchEventSource, SQLiteCursorStore
+            from core.siem.elastic_source import (
+                ElasticsearchEventSource,
+                SQLiteCursorStore,
+            )
 
             cursor_store = SQLiteCursorStore(config.state.db_path)
             self.source = ElasticsearchEventSource(
@@ -116,7 +119,7 @@ class SIEMWorker:
         if emitted > 0:
             self.sink.flush()
         with self._metrics_lock:
-            self.last_poll_at = datetime.now(timezone.utc).isoformat()
+            self.last_poll_at = datetime.now(UTC).isoformat()
             self.events_processed += processed
             self.duplicates_skipped += dups
             self.alerts_emitted += emitted

@@ -46,7 +46,7 @@ def _normal_events(n: int, *, start: datetime | None = None, vary: bool = False)
 
 
 def _detector(**kw) -> StreamingDetector:
-    base = dict(seq_len=5, warmup_events=30, hidden_dim=8, num_layers=1, dropout=0.0)
+    base = {"seq_len": 5, "warmup_events": 30, "hidden_dim": 8, "num_layers": 1, "dropout": 0.0}
     base.update(kw)
     return StreamingDetector.from_cold_start(**base)
 

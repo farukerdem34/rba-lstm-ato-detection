@@ -7,8 +7,9 @@ import logging
 import random
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from core.schema import DatasetProfile
 from core.siem.schema import SIEMAlert

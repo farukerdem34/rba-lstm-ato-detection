@@ -120,7 +120,7 @@ def _is_boolean_or_binary(series: pl.Series) -> bool:
         return False
     if _is_numeric_dtype(series.dtype):
         uniq = set(non_null.unique().to_list())
-        return uniq.issubset({0, 1, 0.0, 1.0}) and len(uniq) <= 2
+        return uniq.issubset({0, 1}) and len(uniq) <= 2
     if series.dtype in (pl.String, pl.Utf8):
         uniq = {str(v).strip().lower() for v in non_null.unique().to_list()}
         return len(uniq) <= 2 and uniq.issubset(_OUTCOME_STR_VALUES)
@@ -236,9 +236,7 @@ def _should_log_scale(series: pl.Series, role: str) -> bool:
         return True
     if med > 0.0 and p99 / med >= 20.0:
         return True
-    if med == 0.0 and p99 >= 100.0:
-        return True
-    return False
+    return bool(med == 0.0 and p99 >= 100.0)
 
 
 def _pick_preset_match(

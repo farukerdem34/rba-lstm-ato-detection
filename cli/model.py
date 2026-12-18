@@ -55,8 +55,8 @@ def run(args: argparse.Namespace) -> None:
             val_s = f"{val:.5f}" if isinstance(val, (int, float)) else "-"
             print(
                 f"{mark:<7} {v.get('version_id', '-'):<24} {val_s:<10} "
-                f"{str(v.get('rnn_type', '-')):<6} {str(v.get('hidden_dim', '-')):<4} "
-                f"{str(v.get('data_meta_hash') or '-'):<13} {v.get('created_at', '-')}"
+                f"{v.get('rnn_type', '-')!s:<6} {v.get('hidden_dim', '-')!s:<4} "
+                f"{v.get('data_meta_hash') or '-'!s:<13} {v.get('created_at', '-')}"
             )
     elif action == "rollback":
         try:

@@ -12,6 +12,7 @@ import torch
 
 from cli.main import main as cli_main
 from core.preprocess import run_preprocessing
+from core.presets import rba_dataset_profile
 from core.registry import (
     VersionCompatibilityError,
     list_versions,
@@ -19,7 +20,6 @@ from core.registry import (
     prune_versions,
     rollback_model,
 )
-from core.presets import rba_dataset_profile
 from core.synthetic import generate_synthetic_entity
 from core.train import train_model
 

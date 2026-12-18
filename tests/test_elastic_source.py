@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import sys
 
-import pytest
-
 from core.siem.elastic_source import ElasticsearchEventSource, SQLiteCursorStore
 
 

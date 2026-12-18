@@ -25,8 +25,8 @@ from core.autotune import suggest_preprocess_params
 from core.connectors import LocalFileConnector, SourceConnector
 from core.evaluate import compute_test_errors, run_full_evaluation, save_anomaly_plot
 from core.extract import extract_entity_events, list_candidate_entities
-from core.presets import get_preset
 from core.preprocess import run_preprocessing
+from core.presets import get_preset
 from core.profiler import AutoProfiler
 from core.registry import compute_meta_hash
 from core.schema import DatasetProfile, SourceSpec, slugify_name
@@ -366,7 +366,11 @@ class PipelineManager:
         **detector_kwargs: Any,
     ):
         """Prepare SIEM metadata (if missing or stale) and return (engine, mem_sink, siem_meta)."""
-        from core.siem.engine import create_siem_session, load_siem_meta, preprocess_siem_stream
+        from core.siem.detector import load_siem_meta
+        from core.siem.engine import (
+            create_siem_session,
+            preprocess_siem_stream,
+        )
 
         profile = self.load_profile(dataset_id)
         ws = self.workspace(dataset_id, entity_id)

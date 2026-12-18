@@ -10,7 +10,7 @@ import polars as pl
 import pytest
 
 from core.connectors import LocalFileConnector, connector_from_spec, open_lazy_frame
-from core.presets import get_preset, list_presets, rba_dataset_profile
+from core.presets import get_preset, list_presets
 from core.profiler import AutoProfiler
 from core.schema import (
     ColumnSpec,
@@ -107,8 +107,7 @@ def test_local_file_connector_csv_parquet_jsonl_and_glob(tmp_path: Path) -> None
     df.write_csv(csv_path)
     df.write_parquet(pq_path)
     with open(jsonl_path, "w", encoding="utf-8") as f:
-        for row in df.to_dicts():
-            f.write(json.dumps(row) + "\n")
+        f.writelines(json.dumps(row) + "\n" for row in df.to_dicts())
 
     for path in (csv_path, pq_path, jsonl_path):
         loaded = open_lazy_frame(str(path)).collect()

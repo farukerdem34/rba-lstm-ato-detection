@@ -111,11 +111,7 @@ def compute_split_indices(
     policy = profile.split_policy
 
     # Choose effective split strategy
-    if not has_label_col or first_anomaly_idx is None:
-        strategy = "chronological_tail"
-        filter_train_val_anomalies = False
-        anchor_idx = total_rows
-    elif policy == "chronological_tail":
+    if not has_label_col or first_anomaly_idx is None or policy == "chronological_tail":
         strategy = "chronological_tail"
         filter_train_val_anomalies = False
         anchor_idx = total_rows
@@ -169,7 +165,7 @@ def compute_split_indices(
     if anchor_idx >= 3:
         eff_buf = min(effective_buffer, max(1, anchor_idx // 4))
         val_end_idx = anchor_idx - eff_buf
-        train_end_idx = max(1, min(val_end_idx - 1, int(round(val_end_idx * train_ratio))))
+        train_end_idx = max(1, min(val_end_idx - 1, round(val_end_idx * train_ratio)))
     elif anchor_idx == 2:
         train_end_idx, val_end_idx = (1, 2) if (first_anomaly_idx is not None and strategy == "pre_anomaly_anchor") else (1, 1)
     elif anchor_idx == 1:
@@ -304,9 +300,9 @@ def run_preprocessing(
         "fast_switch_sec": int(fast_switch_sec),
         "splits": splits,
         "window_counts": {
-            "train": int(len(train_tensors[0])),
-            "val": int(len(val_tensors[0])),
-            "test": int(len(test_tensors[0])),
+            "train": len(train_tensors[0]),
+            "val": len(val_tensors[0]),
+            "test": len(test_tensors[0]),
         },
         "scaler_mean": scaler.mean_.tolist(),
         "scaler_scale": scaler.scale_.tolist(),

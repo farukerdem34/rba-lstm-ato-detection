@@ -13,7 +13,11 @@ import pandas as pd
 import polars as pl
 import torch
 
-from core.features.parsing import clean_categorical_value, normalize_binary_series, parse_timestamp_column
+from core.features.parsing import (
+    clean_categorical_value,
+    normalize_binary_series,
+    parse_timestamp_column,
+)
 from core.schema import DatasetProfile
 
 SYNTHESIZER_CHOICES = ("gaussian_copula", "ctgan", "tvae", "par", "heuristic")
@@ -193,7 +197,11 @@ def _fit_and_sample_single_table(
     epochs: int,
     seed: int,
 ) -> pd.DataFrame:
-    from sdv.single_table import CTGANSynthesizer, GaussianCopulaSynthesizer, TVAESynthesizer
+    from sdv.single_table import (
+        CTGANSynthesizer,
+        GaussianCopulaSynthesizer,
+        TVAESynthesizer,
+    )
 
     _seed_everything(seed)
     safe_batch = max(20, min(200, (len(train_df) // 10) * 10))
@@ -336,8 +344,8 @@ def fit_and_sample_normal_events(
     report: dict[str, Any] = {
         "profile_id": profile.profile_id,
         "synthesizer": synth_key,
-        "training_rows": int(len(train_df)),
-        "sampled_normal_rows": int(len(sampled)),
+        "training_rows": len(train_df),
+        "sampled_normal_rows": len(sampled),
         "cag_constraints": constraint_labels,
     }
     if evaluate:

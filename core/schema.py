@@ -116,7 +116,7 @@ class ColumnSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ColumnSpec":
+    def from_dict(cls, data: dict[str, Any]) -> ColumnSpec:
         return cls(
             name=str(data["name"]),
             dtype=str(data["dtype"]),
@@ -164,7 +164,7 @@ class RuleCondition:
         return {"feature": self.feature, "op": self.op, "value": float(self.value)}
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RuleCondition":
+    def from_dict(cls, data: dict[str, Any]) -> RuleCondition:
         return cls(
             feature=str(data["feature"]),
             op=str(data["op"]),
@@ -206,7 +206,7 @@ class CustomRuleSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "CustomRuleSpec":
+    def from_dict(cls, data: dict[str, Any]) -> CustomRuleSpec:
         return cls(
             rule_id=str(data["rule_id"]),
             label=str(data.get("label", data["rule_id"])),
@@ -250,7 +250,7 @@ class SourceSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "SourceSpec":
+    def from_dict(cls, data: dict[str, Any]) -> SourceSpec:
         return cls(
             kind=str(data.get("kind", "local")),
             path=data.get("path"),
@@ -415,7 +415,7 @@ class DatasetProfile:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "DatasetProfile":
+    def from_dict(cls, data: dict[str, Any]) -> DatasetProfile:
         source_raw = data.get("source")
         return cls(
             profile_id=str(data["profile_id"]),
@@ -440,6 +440,6 @@ class DatasetProfile:
         return path
 
     @classmethod
-    def load(cls, path: str) -> "DatasetProfile":
+    def load(cls, path: str) -> DatasetProfile:
         with open(path, "r", encoding="utf-8") as f:
             return cls.from_dict(json.load(f))

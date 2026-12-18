@@ -68,7 +68,7 @@ class DecisionConfig:
         *,
         mode: str = "sigma",
         enable_rule_escalation: bool = True,
-    ) -> "DecisionConfig":
+    ) -> DecisionConfig:
         sigma_alert = float(sigma)
         sigma_mfa = round(max(sigma_alert * 0.5, sigma_alert - 1.0), 4)
         if sigma_mfa >= sigma_alert:

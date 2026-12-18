@@ -8,8 +8,8 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
-import torch.nn as nn
 from sklearn.covariance import LedoitWolf
+from torch import nn
 from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset

@@ -6,7 +6,7 @@ import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from core.features.parsing import normalize_binary_value, parse_timestamp_value
@@ -70,7 +70,7 @@ class EventRecord:
         entity_id: str | None = None,
         source: str = "replay",
         anomaly_scenario: str | None = None,
-    ) -> "EventRecord":
+    ) -> EventRecord:
         """Build an EventRecord from any tabular row dict using DatasetProfile."""
         ts = parse_timestamp_value(row[profile.timestamp_col], profile.timestamp_format)
         if entity_id is not None:
@@ -109,7 +109,7 @@ class EventRecord:
         )
 
     @classmethod
-    def from_ecs_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> "EventRecord":
+    def from_ecs_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> EventRecord:
         """Map an Elasticsearch Common Schema (ECS) document into an EventRecord."""
         src = doc.get("source", {}) or {}
         geo = src.get("geo", {}) or {}
@@ -119,7 +119,7 @@ class EventRecord:
         event_meta = doc.get("event", {}) or {}
         host = doc.get("host", {}) or {}
 
-        ts = parse_timestamp_value(doc.get("@timestamp") or datetime.now(timezone.utc))
+        ts = parse_timestamp_value(doc.get("@timestamp") or datetime.now(UTC))
         eid = str(entity_id or user.get("name") or user.get("id") or "unknown")
         ua_os = ua.get("os", {}) or {}
         os_name = ua_os.get("full") or ua_os.get("name") or (host.get("os", {}) or {}).get("full") or "Unknown"
@@ -150,11 +150,11 @@ class EventRecord:
         )
 
     @classmethod
-    def from_splunk_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> "EventRecord":
+    def from_splunk_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> EventRecord:
         """Map a Splunk CIM/HEC event dict into an EventRecord."""
         payload = doc.get("event", doc) if isinstance(doc.get("event"), dict) else doc
         ts = parse_timestamp_value(
-            doc.get("time") or payload.get("_time") or payload.get("timestamp") or datetime.now(timezone.utc)
+            doc.get("time") or payload.get("_time") or payload.get("timestamp") or datetime.now(UTC)
         )
         eid = str(entity_id or payload.get("user") or payload.get("user_id") or payload.get("entity_id") or "unknown")
         fields = dict(payload)
@@ -306,7 +306,7 @@ class SIEMAlert:
     ) -> dict[str, Any]:
         """Format this alert as a Splunk HTTP Event Collector (HEC) JSON envelope."""
         ev = self.event
-        epoch = ev.timestamp.replace(tzinfo=timezone.utc).timestamp()
+        epoch = ev.timestamp.replace(tzinfo=UTC).timestamp()
 
         event_body: dict[str, Any] = {
             "event_id": ev.event_id,

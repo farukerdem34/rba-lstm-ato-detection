@@ -132,7 +132,7 @@ def test_record_feedback_reloads_evicted_user_from_store(tmp_path) -> None:
     store = SQLiteStateStore(tmp_path / "fb.db")
     mgr = DetectorManager(
         max_active_users=1,
-        detector_kwargs=dict(profile=profile, seq_len=4, warmup_events=8, hidden_dim=8, num_layers=1),
+        detector_kwargs={"profile": profile, "seq_len": 4, "warmup_events": 8, "hidden_dim": 8, "num_layers": 1},
         state_store=store,
     )
     for i in range(10):
@@ -158,7 +158,7 @@ def test_phase0_dod_1000_users_restart_parity(tmp_path) -> None:
     profile = ecs_auth_profile()
     db_path = tmp_path / "phase0_1k.db"
     store = SQLiteStateStore(db_path)
-    kw = dict(profile=profile, seq_len=4, warmup_events=6, hidden_dim=8, num_layers=1)
+    kw = {"profile": profile, "seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1}
     mgr = DetectorManager(max_active_users=100, detector_kwargs=kw, state_store=store)
 
     n_users = 1000

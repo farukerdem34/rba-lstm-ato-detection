@@ -8,14 +8,15 @@ import math
 import os
 import time
 from collections import Counter, OrderedDict, deque
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 from sklearn.preprocessing import StandardScaler
+from torch import nn
 
 from core.decision import DecisionConfig, decide_window
 from core.evaluate import compute_empirical_percentiles
@@ -285,7 +286,7 @@ class StreamingDetector:
         cls,
         profile: DatasetProfile | None = None,
         **kwargs: Any,
-    ) -> "StreamingDetector":
+    ) -> StreamingDetector:
         """Create a Parquet-free detector that deferred-fits scaler, vocab and model on live warmup events."""
         return cls(None, profile=profile, **kwargs)
 
@@ -405,7 +406,7 @@ class StreamingDetector:
         return buf.getvalue()
 
     @classmethod
-    def from_state(cls, payload: bytes) -> "StreamingDetector":
+    def from_state(cls, payload: bytes) -> StreamingDetector:
         """Restore a detector produced by :meth:`save_state` (``weights_only=True``; never unpickles code)."""
         try:
             env = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
@@ -725,7 +726,7 @@ class StreamingDetector:
 
     @property
     def last_timestamp(self) -> datetime:
-        return self._last_timestamp or datetime.now(timezone.utc).replace(tzinfo=None)
+        return self._last_timestamp or datetime.now(UTC).replace(tzinfo=None)
 
     @property
     def last_baseline_fields(self) -> dict[str, Any] | None:
@@ -925,7 +926,7 @@ class StreamingDetector:
                 recent_idxs = list(self._rng.choice(recent_pool, size=recent_k - 1, replace=False)) + [n - 1]
             else:
                 recent_idxs = [n - 1]
-            recent_set = set(int(i) for i in recent_idxs)
+            recent_set = {int(i) for i in recent_idxs}
             older_pool = np.array([i for i in range(n) if i not in recent_set])
             anchor_samples: list[tuple[int, np.ndarray, np.ndarray, tuple[int, ...]]] = []
             avail_slots = self.batch_size - len(recent_idxs)

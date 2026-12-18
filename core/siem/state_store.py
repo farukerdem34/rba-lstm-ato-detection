@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Self, runtime_checkable
 
 STORE_SCHEMA_VERSION = 1
 
@@ -93,7 +93,7 @@ class SQLiteStateStore:
                 self._conn.close()
                 self._conn = None
 
-    def __enter__(self) -> "SQLiteStateStore":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

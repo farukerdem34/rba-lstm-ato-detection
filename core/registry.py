@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from core.schema import atomic_write_json
@@ -118,7 +118,7 @@ def _snapshot_legacy_if_needed(model_dir: str, registry: dict[str, Any]) -> None
 
     registry["versions"].append({
         "version_id": legacy_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "best_val_loss": cfg.get("best_val_loss"),
         "best_epoch": cfg.get("best_epoch"),
         "rnn_type": cfg.get("rnn_type"),
@@ -140,7 +140,7 @@ def allocate_version_dir(model_dir: str) -> tuple[str, str]:
         atomic_write_json(_registry_path(model_dir), registry)
 
     seq = _next_version_seq(registry)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     version_id = f"v{seq:04d}_{stamp}"
     version_dir = os.path.join(_versions_root(model_dir), version_id)
     os.makedirs(version_dir, exist_ok=True)
@@ -162,7 +162,7 @@ def commit_version(
     registry = load_registry(model_dir)
     entry = {
         "version_id": version_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "best_val_loss": train_config.get("best_val_loss"),
         "best_epoch": train_config.get("best_epoch"),
         "rnn_type": train_config.get("rnn_type"),
@@ -220,8 +220,8 @@ def check_version_compatibility(
             return True, "ok"
         return (
             False,
-            f"Dataset schema hash mismatch for {version_id}: "
-            f"model={stored_hash} vs data={current_hash}.",
+            (f"Dataset schema hash mismatch for {version_id}: "
+            f"model={stored_hash} vs data={current_hash}."),
         )
 
     # Fallback for legacy versions without data_meta_hash

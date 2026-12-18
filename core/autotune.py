@@ -58,7 +58,7 @@ def _estimate_burst_length(deltas: np.ndarray, gap_sec: float = 21600.0) -> int 
     lengths = np.diff(edges)
     if len(lengths) < 2:
         return None
-    return int(round(float(np.quantile(lengths, 0.75))))
+    return round(float(np.quantile(lengths, 0.75)))
 
 
 def _p90_failure_streak(login_success: np.ndarray) -> float:
@@ -132,7 +132,7 @@ def suggest_preprocess_params(
     acf_lag = _estimate_acf_lag(probe_df, seq_len_min, seq_len_max)
     burst_len = _estimate_burst_length(probe_deltas)
     signals = [v for v in (acf_lag, burst_len) if v is not None]
-    behavioral_seq = max(signals) if signals else int(round(anchor_idx * 0.04))
+    behavioral_seq = max(signals) if signals else round(anchor_idx * 0.04)
     budget_seq_cap = max(seq_len_min, (anchor_idx - min_val_windows) // 6)
     seq_len = int(np.clip(min(behavioral_seq, budget_seq_cap), seq_len_min, seq_len_max))
 
@@ -147,7 +147,7 @@ def suggest_preprocess_params(
     # 3. Choose train_ratio to give Validation enough windows for conformal + Ledoit-Wolf calibration
     val_end_idx = max(seq_len * 2, anchor_idx - max(test_buffer, seq_len))
     avail_windows = max(1, val_end_idx - seq_len + 1)
-    target_val_windows = max(min_val_windows, min(60, int(round(0.22 * avail_windows))))
+    target_val_windows = max(min_val_windows, min(60, round(0.22 * avail_windows)))
     needed_val_rows = target_val_windows + seq_len - 1
     raw_ratio = float(np.clip(1.0 - (needed_val_rows / max(1, val_end_idx)), train_ratio_min, train_ratio_max))
     train_ratio = round(raw_ratio * 20) / 20.0
@@ -171,8 +171,8 @@ def suggest_preprocess_params(
             target_fail_win = 4
         else:
             p90_streak = _p90_failure_streak(outcome_ok)
-            noise_win = int(round(3.0 + 35.0 * fail_rate))
-            target_fail_win = max(int(math.ceil(p90_streak)) + 2, noise_win)
+            noise_win = round(3.0 + 35.0 * fail_rate)
+            target_fail_win = max(math.ceil(p90_streak) + 2, noise_win)
         fail_window = int(np.clip(target_fail_win, fail_window_min, fail_window_max))
     else:
         fail_window = int(np.clip(5, fail_window_min, fail_window_max))

@@ -6,10 +6,13 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import polars as pl
-import pytest
 
 from core.features import FeatureEngine
-from core.presets import ecs_auth_profile, rba_dataset_profile, transaction_fraud_profile
+from core.presets import (
+    ecs_auth_profile,
+    rba_dataset_profile,
+    transaction_fraud_profile,
+)
 from core.profiler import AutoProfiler
 from core.schema import ColumnSpec, DatasetProfile
 
@@ -62,7 +65,7 @@ def test_parity_rba_dataset_all_semantic_packs() -> None:
                 "Browser Name and Version": "Chrome 120.0" if i < 27 else "Unknown",
                 "OS Name and Version": "Windows 11" if i < 27 else "Windows XP",
                 "Device Type": "desktop" if i % 3 else "mobile",
-                "Login Successful": False if i in (24, 25, 26) else True,
+                "Login Successful": not i in (24, 25, 26),
                 "Is Attack IP": i >= 28,
                 "Is Account Takeover": i == 29,
             }

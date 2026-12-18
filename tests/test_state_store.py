@@ -27,7 +27,7 @@ from core.siem import (
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = rba_dataset_profile()
-KW = dict(seq_len=5, warmup_events=30, hidden_dim=8, num_layers=1)
+KW = {"seq_len": 5, "warmup_events": 30, "hidden_dim": 8, "num_layers": 1}
 T0 = datetime(2024, 3, 1, 8, 0, 0)
 
 

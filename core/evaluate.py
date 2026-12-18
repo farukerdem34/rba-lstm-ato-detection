@@ -222,7 +222,7 @@ def evaluate_predictions(
             "far": None,
             "flagged_count": int(np.sum(preds == 1)),
             "flagged_rate": float(np.mean(preds == 1)) if len(preds) else 0.0,
-            "total_windows": int(len(test_arr)),
+            "total_windows": len(test_arr),
             "anomaly_indices": [],
             "anomaly_idx": None,
             "anomaly_score": None,
@@ -287,7 +287,7 @@ def evaluate_predictions(
         "far": float(far),
         "flagged_count": int(np.sum(preds == 1)),
         "flagged_rate": float(np.mean(preds == 1)) if len(preds) else 0.0,
-        "total_windows": int(len(test_arr)),
+        "total_windows": len(test_arr),
         "anomaly_indices": anomaly_indices.tolist(),
         "anomaly_idx": anomaly_idx,
         "anomaly_score": anomaly_score,
@@ -403,7 +403,7 @@ def compute_sigma_sweep_rows(
             test_errors, val_errors, y_test, sampling="log", sigma_min=0.5, sigma_max=eff_max, steps=24
         )
     if sigmas is None:
-        linear_steps = min(60, max(23, int(round((eff_max - 0.5) / 0.25)) + 1))
+        linear_steps = min(60, max(23, round((eff_max - 0.5) / 0.25) + 1))
         return compute_threshold_sweep(
             test_errors, val_errors, y_test, sampling="linear", sigma_min=0.5, sigma_max=eff_max, steps=linear_steps
         )

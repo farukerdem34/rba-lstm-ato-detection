@@ -29,7 +29,7 @@ from core.synthetic import available_synthetic_scenarios, generate_synthetic_ent
 
 def test_siem_streaming_transactions_and_feedback_and_exports(tmp_path: Path) -> None:
     profile = transaction_fraud_profile()
-    df, pq_path, _ = generate_synthetic_entity(
+    df, _pq_path, _ = generate_synthetic_entity(
         profile,
         num_events=90,
         scenario="numeric_spike",

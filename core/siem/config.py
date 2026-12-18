@@ -59,7 +59,7 @@ class WorkerConfig:
     api: ApiConfig = field(default_factory=ApiConfig)
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "WorkerConfig":
+    def from_dict(cls, raw: dict[str, Any]) -> WorkerConfig:
         return cls(
             elastic=ElasticConfig(**(raw.get("elastic") or {})),
             state=StateConfig(**(raw.get("state") or {})),
@@ -68,7 +68,7 @@ class WorkerConfig:
         )
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "WorkerConfig":
+    def from_file(cls, path: str | Path) -> WorkerConfig:
         p = Path(path)
         text = p.read_text(encoding="utf-8")
         if p.suffix.lower() in (".yaml", ".yml"):
@@ -80,10 +80,10 @@ class WorkerConfig:
         return cls.from_dict(data).apply_env()
 
     @classmethod
-    def from_env(cls) -> "WorkerConfig":
+    def from_env(cls) -> WorkerConfig:
         return cls().apply_env()
 
-    def apply_env(self) -> "WorkerConfig":
+    def apply_env(self) -> WorkerConfig:
         env = os.environ
         if v := env.get("RBA_LSTM_ES_URL"):
             self.elastic.url = v

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -47,21 +47,21 @@ def parse_timestamp_value(value: Any, fmt: str | None = None) -> datetime:
     """Parse datetime, ISO-8601 string, custom strptime format, or epoch seconds to naive UTC datetime."""
     if isinstance(value, datetime):
         if value.tzinfo is not None:
-            return value.astimezone(timezone.utc).replace(tzinfo=None)
+            return value.astimezone(UTC).replace(tzinfo=None)
         return value
     if isinstance(value, (int, float)):
         v = float(value)
         # Support epoch milliseconds if value > 1e12
         if v > 1e12:
             v /= 1000.0
-        return datetime.fromtimestamp(v, tz=timezone.utc).replace(tzinfo=None)
+        return datetime.fromtimestamp(v, tz=UTC).replace(tzinfo=None)
 
     text = str(value).strip()
     if fmt:
         py_fmt = fmt.replace("%.f", ".%f")
         try:
             dt = datetime.strptime(text, py_fmt)
-            return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+            return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo else dt
         except ValueError:
             pass
 
@@ -69,7 +69,7 @@ def parse_timestamp_value(value: Any, fmt: str | None = None) -> datetime:
     try:
         dt = datetime.fromisoformat(iso_text)
         if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            dt = dt.astimezone(UTC).replace(tzinfo=None)
         return dt
     except ValueError:
         pass

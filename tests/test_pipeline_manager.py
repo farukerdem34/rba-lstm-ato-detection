@@ -14,7 +14,7 @@ import torch
 from core.decision import DecisionConfig, decide_window
 from core.evaluate import align_test_window_context
 from core.pipeline import PipelineManager
-from core.schema import ColumnSpec, CustomRuleSpec, DatasetProfile, RuleCondition
+from core.schema import CustomRuleSpec, RuleCondition
 
 
 def _make_transactions_csv(path: Path) -> Path:
@@ -180,7 +180,7 @@ def test_pipeline_manager_unlabeled_numeric_only_zero_categoricals(tmp_path: Pat
 def test_pipeline_manager_scattered_anomalies_excludes_train_val_positives(tmp_path: Path) -> None:
     pq_path = _make_scattered_anomaly_parquet(tmp_path / "scattered.parquet")
     mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
-    profile = mgr.register_dataset(str(pq_path), dataset_id="api_logs")
+    mgr.register_dataset(str(pq_path), dataset_id="api_logs")
 
     res = mgr.run_pipeline(
         "api_logs",

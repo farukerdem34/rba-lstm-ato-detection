@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 
 def generate_ecs_events(num_users: int = 3, events_per_user: int = 35) -> list[dict]:
-    base = datetime(2025, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
+    base = datetime(2025, 1, 1, 8, 0, 0, tzinfo=UTC)
     docs: list[dict] = []
     for u in range(num_users):
         uid = f"demo_user_{u:02d}"

@@ -1,6 +1,11 @@
 """Composable causal feature engineering with batch-stream parity."""
 
-from core.features.engine import CausalStreamState, FeatureEngine, FeaturePlan, build_feature_plan
+from core.features.engine import (
+    CausalStreamState,
+    FeatureEngine,
+    FeaturePlan,
+    build_feature_plan,
+)
 from core.features.parsing import (
     AUTO_UA_REGEX,
     LEGACY_OS_REGEX,

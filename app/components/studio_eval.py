@@ -30,7 +30,12 @@ from app.utils.i18n import (
     translate_rule_text,
     translate_tier_label,
 )
-from app.utils.ui import card_header, format_cli_command, render_cli_tip, render_kpi_metrics
+from app.utils.ui import (
+    card_header,
+    format_cli_command,
+    render_cli_tip,
+    render_kpi_metrics,
+)
 from core.autotune import find_optimal_sigma
 from core.evaluate import ModelCompatibilityError
 from core.schema import DatasetProfile
@@ -420,20 +425,19 @@ def render_evaluation_section(
                 )
     else:
         left_col, right_col = st.columns(2)
-        with left_col:
-            with st.container(border=True):
-                card_header(
-                    t("studio.error_dist_title"),
-                    t("studio.error_dist_caption"),
-                    help=TERMS["error_distribution"],
-                )
-                render_error_distribution(
-                    eval_bundle["val_errors"],
-                    eval_bundle["test_errors"],
-                    threshold=metrics["threshold"],
-                    scoring_mode=str(scoring_mode),
-                    key="studio_error_dist",
-                )
+        with left_col, st.container(border=True):
+            card_header(
+                t("studio.error_dist_title"),
+                t("studio.error_dist_caption"),
+                help=TERMS["error_distribution"],
+            )
+            render_error_distribution(
+                eval_bundle["val_errors"],
+                eval_bundle["test_errors"],
+                threshold=metrics["threshold"],
+                scoring_mode=str(scoring_mode),
+                key="studio_error_dist",
+            )
 
         with right_col:
             with st.container(border=True):

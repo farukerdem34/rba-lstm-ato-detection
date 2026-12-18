@@ -20,7 +20,13 @@ from core.siem.engine import (
     summarize_siem_alerts,
 )
 from core.siem.manager import DetectorManager
-from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert, alerts_to_jsonl, parse_timestamp
+from core.siem.schema import (
+    ANALYST_TAGS,
+    EventRecord,
+    SIEMAlert,
+    alerts_to_jsonl,
+    parse_timestamp,
+)
 from core.siem.state_store import SQLiteStateStore, StateStore
 
 __all__ = [
