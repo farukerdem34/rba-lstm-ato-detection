@@ -19,6 +19,7 @@ from core.features.parsing import (
     LEGACY_OS_RE,
     clean_categorical_value,
     extract_browser_family,
+    extract_ip_subnet,
     extract_os_family,
     extract_prefix,
     is_private_ip_value,
@@ -556,7 +557,7 @@ class CausalStreamState:
         if plan.has_ip and plan.ip_col is not None:
             ip_val = cleaned_cats.get(plan.ip_col.name, "0.0.0.0")
             features["is_private_ip"] = is_private_ip_value(ip_val)
-            subnet = extract_prefix(ip_val, IP_SUBNET_16_RE, "0.0", strip=False)
+            subnet = extract_ip_subnet(ip_val)
             prev_sub_cnt = self._counts["ip_subnet_16"][subnet]
             features["is_new_ip_subnet_16"] = 1.0 if prev_sub_cnt == 0 else 0.0
             features["hist_freq_ip_subnet_16"] = float(prev_sub_cnt) / denom
@@ -816,7 +817,7 @@ class FeatureEngine:
         if plan.has_ip and plan.ip_col is not None:
             ip_list = df[plan.ip_col.name].to_list()
             priv = [is_private_ip_value(v) for v in ip_list]
-            subnets = [extract_prefix(v, IP_SUBNET_16_RE, "0.0", strip=False) for v in ip_list]
+            subnets = [extract_ip_subnet(v) for v in ip_list]
             df = df.with_columns([
                 pl.Series("is_private_ip", priv, dtype=pl.Float64),
                 pl.Series("_ip_subnet_16", subnets, dtype=pl.String),
