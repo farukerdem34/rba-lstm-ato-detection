@@ -44,6 +44,7 @@ Detailed guides live in the `docs/` directory:
 - [**Dataset Profiles & Pipeline Manager**](docs/dataset-profiles.md) — Schema-first `DatasetProfile`, `AutoProfiler`, built-in presets, declarative rules, `PipelineManager`, and model version rollback.
 - [**ML Methodology & Data Integrity**](docs/ml-methodology.md) — Modular causal feature packs, adaptive chronological splitting, LSTM/GRU architecture, Mahalanobis scoring, 4-tier RBA decisions, and auto-tuning.
 - [**Real-Time SIEM Streaming**](docs/siem-streaming.md) — Prequential online learning, O(1) incremental causal parity, adaptive threshold guardrails, SOC analyst feedback, and ECS / Splunk HEC outputs.
+- [**SIEM Integration Guide**](docs/siem-integration-guide.md) — End-to-end guide for connecting `rba_lstm` to Elasticsearch/Kibana (or custom SIEMs), index/schema contracts, and SOC `/feedback`.
 - [**CLI Reference**](docs/cli-reference.md) — Command and flag documentation for `profile`, `pipeline`, `extract`, `synthetic`, `preprocess`, `train`, `evaluate`, `model`, `benchmark`, and `simulate`.
 - [**Benchmarks & Drift Study**](docs/benchmarks.md) — Latency/throughput (p50/p95/p99, EPS), per-scenario eval, and behavioral drift study.
 - [**Streamlit Application**](docs/streamlit-app.md) — Guided 6-step Data Pipeline, Model & Analysis, live SIEM Simulation, bilingual tooltips, and interactive CLI tip bubbles.
