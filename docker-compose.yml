@@ -1,0 +1,44 @@
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.17.0
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  rba-lstm-worker:
+    build: .
+    environment:
+      - RBA_LSTM_ES_URL=http://elasticsearch:9200
+      - RBA_LSTM_SOURCE_INDEX=logs-auth-*
+      - RBA_LSTM_ALERT_INDEX=rba-lstm-alerts
+      - RBA_LSTM_STATE_DB=/var/lib/rba-lstm/state.db
+      - RBA_LSTM_API_HOST=0.0.0.0
+      - RBA_LSTM_API_PORT=8080
+    ports:
+      - "8080:8080"
+    volumes:
+      - rba-state:/var/lib/rba-lstm
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+volumes:
+  rba-state:

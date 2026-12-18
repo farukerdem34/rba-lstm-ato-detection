@@ -1,0 +1,31 @@
+{
+  "name": "rba_lstm Account Takeover (ALERT / BLOCK)",
+  "description": "Triggers when the rba_lstm adaptive LSTM/GRU sidecar classifies an authentication event as ALERT or BLOCK.",
+  "enabled": true,
+  "type": "query",
+  "index": ["rba-lstm-alerts*"],
+  "query": "event.module: \"adaptive_lstm\" and event.kind: \"alert\" and anomaly_engine.tier: (\"ALERT\" or \"BLOCK\")",
+  "language": "kuery",
+  "interval": "1m",
+  "from": "now-5m",
+  "risk_score": 73,
+  "severity": "high",
+  "tags": ["rba_lstm", "ATO", "UEBA", "Authentication"],
+  "threat": [
+    {
+      "framework": "MITRE ATT&CK",
+      "tactic": {
+        "id": "TA0001",
+        "name": "Initial Access",
+        "reference": "https://attack.mitre.org/tactics/TA0001/"
+      },
+      "technique": [
+        {
+          "id": "T1078",
+          "name": "Valid Accounts",
+          "reference": "https://attack.mitre.org/techniques/T1078/"
+        }
+      ]
+    }
+  ]
+}

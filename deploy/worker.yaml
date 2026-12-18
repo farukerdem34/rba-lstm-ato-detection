@@ -1,0 +1,29 @@
+elastic:
+  url: "http://localhost:9200"
+  source_index: "logs-auth-*"
+  alert_index: "rba-lstm-alerts"
+  batch_size: 200
+  poll_interval_sec: 2.0
+  pit_keep_alive: "5m"
+  min_alert_tier: "ALLOW"
+
+state:
+  db_path: "/var/lib/rba-lstm/state.db"
+  max_active_users: 10000
+  idle_ttl_sec: 86400
+  flush_interval_sec: 30.0
+
+detector:
+  seq_len: 10
+  warmup_events: 30
+  hidden_dim: 32
+  num_layers: 2
+  sigma: 3.0
+  scoring_mode: "mse"
+  dedup_cache_size: 10000
+  out_of_order_policy: "score_only"
+
+api:
+  enabled: true
+  host: "0.0.0.0"
+  port: 8080

@@ -1,0 +1,2 @@
+{"id":"rba-lstm-alerts-dataview","type":"index-pattern","attributes":{"title":"rba-lstm-alerts*","timeFieldName":"@timestamp"}}
+{"id":"rba-lstm-soc-overview","type":"dashboard","attributes":{"title":"rba_lstm — SOC RBA Overview","description":"Real-time Account Takeover (ATO) anomaly scores, 4-tier RBA distribution, and top triggered rules.","panelsJSON":"[{\"panelIndex\":\"1\",\"gridData\":{\"x\":0,\"y\":0,\"w\":24,\"h\":12,\"i\":\"1\"},\"type\":\"search\",\"id\":\"rba-lstm-alerts-dataview\"}]","timeRestore":false,"version":1}}
