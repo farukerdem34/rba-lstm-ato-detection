@@ -22,6 +22,7 @@ from cli import (
     simulate,
     synthetic,
     train,
+    worker,
 )
 
 
@@ -43,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("model", "List, roll back, or prune versioned model artifacts", model),
         ("benchmark", "Run dataset-agnostic latency, per-scenario, and behavioral drift benchmarks", benchmark),
         ("simulate", "Stream single-entity events and emit SIEM alerts (ECS / Splunk HEC)", simulate),
+        ("worker", "Run the Elasticsearch sidecar worker and FastAPI feedback service", worker),
     ]
     for name, help_text, module in commands:
         sub = subparsers.add_parser(name, help=help_text, description=help_text)

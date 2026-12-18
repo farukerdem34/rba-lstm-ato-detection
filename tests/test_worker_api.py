@@ -1,0 +1,130 @@
+"""Unit & ASGI integration tests for WorkerConfig, SIEMWorker, and FastAPI service (P1.3)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from datetime import datetime, timedelta
+
+from core.siem.api import create_app
+from core.siem.config import WorkerConfig
+from core.siem.schema import EventRecord
+from core.siem.worker import SIEMWorker
+
+
+class _MockSource:
+    def __init__(self, batches: list[list[EventRecord]]) -> None:
+        self._batches = list(batches)
+
+    def poll_batch(self) -> list[EventRecord]:
+        return self._batches.pop(0) if self._batches else []
+
+
+class _MockSink:
+    def __init__(self) -> None:
+        self.alerts: list = []
+        self.flushed = 0
+
+    def emit(self, alert) -> None:
+        self.alerts.append(alert)
+
+    def flush(self) -> None:
+        self.flushed += 1
+
+    def close(self) -> None:
+        pass
+
+
+def _ecs_event(uid: str, i: int) -> EventRecord:
+    ts = datetime(2024, 6, 1, 8, 0, 0) + timedelta(hours=3 * i)
+    return EventRecord.from_ecs_dict(
+        {
+            "@timestamp": ts.isoformat() + "Z",
+            "user": {"name": uid},
+            "source": {"ip": "10.0.0.1", "geo": {"country_iso_code": "US"}, "as": {"number": "7922"}},
+            "event": {"id": f"{uid}-{i}", "outcome": "success"},
+        }
+    )
+
+
+def _asgi_call(app, method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+    headers = (
+        [(b"content-type", b"application/json"), (b"content-length", str(len(raw_body)).encode("ascii"))]
+        if body is not None
+        else []
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+    }
+    sent: list[dict] = []
+    recv_done = False
+
+    async def receive() -> dict:
+        nonlocal recv_done
+        if not recv_done:
+            recv_done = True
+            return {"type": "http.request", "body": raw_body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(msg: dict) -> None:
+        sent.append(msg)
+
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body").decode("utf-8")
+    return status, payload
+
+
+def test_config_yaml_and_env_override(tmp_path, monkeypatch) -> None:
+    cfg_file = tmp_path / "worker.yaml"
+    cfg_file.write_text("elastic:\n  source_index: custom-auth-*\napi:\n  port: 9090\n", encoding="utf-8")
+    monkeypatch.setenv("RBA_LSTM_API_PORT", "8181")
+    cfg = WorkerConfig.from_file(cfg_file)
+    assert cfg.elastic.source_index == "custom-auth-*"
+    assert cfg.api.port == 8181
+
+
+def test_worker_run_once_and_fastapi_endpoints(tmp_path) -> None:
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "w.db"), "max_active_users": 10},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+        }
+    )
+    events = [_ecs_event("alice", i) for i in range(8)]
+    sink = _MockSink()
+    worker = SIEMWorker(cfg, source=_MockSource([events]), sink=sink)
+    res = worker.run_once()
+    assert res == {"processed": 8, "duplicates_skipped": 0, "emitted": 8}
+    assert len(sink.alerts) == 8
+
+    app = create_app(worker)
+    st_h, body_h = _asgi_call(app, "GET", "/health")
+    assert st_h == 200
+    assert json.loads(body_h)["events_processed"] == 8
+
+    st_m, body_m = _asgi_call(app, "GET", "/metrics")
+    assert st_m == 200
+    assert "rba_lstm_events_processed_total 8" in body_m
+
+    st_fb, body_fb = _asgi_call(app, "POST", "/feedback", {"user_id": "alice", "event_index": 7, "tag": "false_positive"})
+    assert st_fb == 200, body_fb
+    assert json.loads(body_fb)["tag"] == "false_positive"
+
+    st_404, _ = _asgi_call(app, "POST", "/feedback", {"user_id": "ghost", "event_index": 0, "tag": "false_positive"})
+    assert st_404 == 404
+
+    st_422, _ = _asgi_call(app, "POST", "/feedback", {"user_id": "alice", "event_index": 7, "tag": "bad_tag"})
+    assert st_422 == 422
+
+    worker.shutdown()
+    assert "elasticsearch" not in sys.modules

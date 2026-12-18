@@ -1,0 +1,203 @@
+"""Long-running SIEMWorker orchestrating EventSource -> DetectorManager -> AlertSink (P1.3)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from core.presets import ecs_auth_profile
+from core.schema import DatasetProfile
+from core.siem.config import WorkerConfig
+from core.siem.manager import DetectorManager
+from core.siem.state_store import SQLiteStateStore
+
+logger = logging.getLogger(__name__)
+
+
+class SIEMWorker:
+    """Sidecar worker loop with thread-safe Prometheus metrics and graceful shutdown."""
+
+    def __init__(
+        self,
+        config: WorkerConfig,
+        *,
+        source: Any | None = None,
+        sink: Any | None = None,
+        state_store: SQLiteStateStore | None = None,
+        profile: DatasetProfile | None = None,
+    ) -> None:
+        self.config = config
+        self.profile = profile or ecs_auth_profile()
+        self._owns_store = state_store is None
+        self.state_store = state_store or SQLiteStateStore(config.state.db_path)
+
+        det_cfg = config.detector
+        self.manager = DetectorManager(
+            max_active_users=config.state.max_active_users,
+            idle_ttl_sec=config.state.idle_ttl_sec,
+            detector_kwargs={
+                "profile": self.profile,
+                "seq_len": det_cfg.seq_len,
+                "warmup_events": det_cfg.warmup_events,
+                "hidden_dim": det_cfg.hidden_dim,
+                "num_layers": det_cfg.num_layers,
+                "sigma": det_cfg.sigma,
+                "scoring_mode": det_cfg.scoring_mode,
+                "dedup_cache_size": det_cfg.dedup_cache_size,
+                "out_of_order_policy": det_cfg.out_of_order_policy,
+            },
+            state_store=self.state_store,
+        )
+
+        if source is not None:
+            self.source = source
+            self._owns_source = False
+        else:
+            from core.siem.elastic_source import ElasticsearchEventSource, SQLiteCursorStore
+
+            cursor_store = SQLiteCursorStore(config.state.db_path)
+            self.source = ElasticsearchEventSource(
+                index=config.elastic.source_index,
+                es_url=config.elastic.url,
+                api_key=config.elastic.api_key,
+                username=config.elastic.username,
+                password=config.elastic.password,
+                verify_certs=config.elastic.verify_certs,
+                batch_size=config.elastic.batch_size,
+                pit_keep_alive=config.elastic.pit_keep_alive,
+                cursor_store=cursor_store,
+            )
+            self._owns_source = True
+
+        if sink is not None:
+            self.sink = sink
+            self._owns_sink = False
+        else:
+            from core.siem.elastic_sink import ElasticsearchAlertSink
+
+            self.sink = ElasticsearchAlertSink(
+                index=config.elastic.alert_index,
+                es_url=config.elastic.url,
+                api_key=config.elastic.api_key,
+                username=config.elastic.username,
+                password=config.elastic.password,
+                verify_certs=config.elastic.verify_certs,
+                profile=self.profile,
+                min_tier=config.elastic.min_alert_tier,
+                batch_size=config.elastic.batch_size,
+            )
+            self._owns_sink = True
+
+        self._metrics_lock = threading.Lock()
+        self.running: bool = False
+        self.last_poll_at: str | None = None
+        self.events_processed: int = 0
+        self.duplicates_skipped: int = 0
+        self.alerts_emitted: int = 0
+        self.feedback_total: int = 0
+        self.poll_errors: int = 0
+
+    def run_once(self) -> dict[str, int]:
+        events = self.source.poll_batch() if hasattr(self.source, "poll_batch") else []
+        processed = 0
+        dups = 0
+        emitted = 0
+        for ev in events:
+            alert = self.manager.score_event(ev)
+            processed += 1
+            if alert.is_duplicate:
+                dups += 1
+                continue
+            self.sink.emit(alert)
+            emitted += 1
+        if emitted > 0:
+            self.sink.flush()
+        with self._metrics_lock:
+            self.last_poll_at = datetime.now(timezone.utc).isoformat()
+            self.events_processed += processed
+            self.duplicates_skipped += dups
+            self.alerts_emitted += emitted
+        return {"processed": processed, "duplicates_skipped": dups, "emitted": emitted}
+
+    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+        stop = stop_event or threading.Event()
+        self.running = True
+        last_flush = time.monotonic()
+        try:
+            while not stop.is_set():
+                try:
+                    self.run_once()
+                except Exception as exc:
+                    with self._metrics_lock:
+                        self.poll_errors += 1
+                    logger.exception("SIEMWorker poll error: %s", exc)
+                now = time.monotonic()
+                if now - last_flush >= self.config.state.flush_interval_sec:
+                    self.manager.prune_idle()
+                    self.manager.flush_all()
+                    last_flush = now
+                stop.wait(self.config.elastic.poll_interval_sec)
+        finally:
+            self.running = False
+            self.shutdown()
+
+    def submit_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
+        res = self.manager.record_feedback(user_id, event_index, tag)
+        with self._metrics_lock:
+            self.feedback_total += 1
+        return res
+
+    def health_snapshot(self) -> dict[str, Any]:
+        st = self.manager.stats()
+        with self._metrics_lock:
+            return {
+                "status": "ok",
+                "running": self.running,
+                "active_users": st["active_users"],
+                "total_events": st["total_events"],
+                "events_processed": self.events_processed,
+                "duplicates_skipped": self.duplicates_skipped,
+                "alerts_emitted": self.alerts_emitted,
+                "feedback_total": self.feedback_total,
+                "poll_errors": self.poll_errors,
+                "last_poll_at": self.last_poll_at,
+            }
+
+    def render_prometheus_metrics(self) -> str:
+        snap = self.health_snapshot()
+        lines = [
+            "# HELP rba_lstm_active_users Number of active user detectors in memory",
+            "# TYPE rba_lstm_active_users gauge",
+            f"rba_lstm_active_users {snap['active_users']}",
+            "# HELP rba_lstm_events_processed_total Total events processed by the worker",
+            "# TYPE rba_lstm_events_processed_total counter",
+            f"rba_lstm_events_processed_total {snap['events_processed']}",
+            "# HELP rba_lstm_duplicates_skipped_total Total duplicate event_ids skipped",
+            "# TYPE rba_lstm_duplicates_skipped_total counter",
+            f"rba_lstm_duplicates_skipped_total {snap['duplicates_skipped']}",
+            "# HELP rba_lstm_alerts_emitted_total Total alerts emitted to AlertSink",
+            "# TYPE rba_lstm_alerts_emitted_total counter",
+            f"rba_lstm_alerts_emitted_total {snap['alerts_emitted']}",
+            "# HELP rba_lstm_feedback_total Total SOC analyst feedback updates",
+            "# TYPE rba_lstm_feedback_total counter",
+            f"rba_lstm_feedback_total {snap['feedback_total']}",
+            "# HELP rba_lstm_poll_errors_total Total poll loop errors",
+            "# TYPE rba_lstm_poll_errors_total counter",
+            f"rba_lstm_poll_errors_total {snap['poll_errors']}",
+        ]
+        return "\n".join(lines) + "\n"
+
+    def shutdown(self) -> None:
+        try:
+            self.manager.flush_all()
+        except Exception:
+            pass
+        if self._owns_sink and hasattr(self.sink, "close"):
+            self.sink.close()
+        if self._owns_source and hasattr(self.source, "close"):
+            self.source.close()
+        if self._owns_store:
+            self.state_store.close()
