@@ -1,0 +1,257 @@
+"""Elasticsearch PIT + search_after EventSource with persistent SQLite cursor (P1.1)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import sqlite3
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from core.siem.schema import EventRecord
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CursorState:
+    last_sort: list[Any] | None = None
+    last_timestamp: str | None = None
+    pit_id: str | None = None
+
+
+class SQLiteCursorStore:
+    """WAL-mode SQLite cursor store for idempotent search_after + PIT resumption."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            self.db_path, check_same_thread=False, isolation_level=None, timeout=5.0
+        )
+        with self._lock:
+            c = self._conn
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=5000")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute(
+                "CREATE TABLE IF NOT EXISTS source_cursors ("
+                " source_name TEXT PRIMARY KEY,"
+                " cursor_json TEXT NOT NULL,"
+                " updated_at REAL NOT NULL)"
+            )
+
+    def load(self, source_name: str) -> CursorState:
+        with self._lock:
+            if self._conn is None:
+                raise RuntimeError("SQLiteCursorStore is closed.")
+            row = self._conn.execute(
+                "SELECT cursor_json FROM source_cursors WHERE source_name = ?", (source_name,)
+            ).fetchone()
+        if row is None:
+            return CursorState()
+        data = json.loads(row[0])
+        return CursorState(
+            last_sort=data.get("last_sort"),
+            last_timestamp=data.get("last_timestamp"),
+            pit_id=data.get("pit_id"),
+        )
+
+    def save(self, source_name: str, state: CursorState) -> None:
+        payload = json.dumps(
+            {
+                "last_sort": state.last_sort,
+                "last_timestamp": state.last_timestamp,
+                "pit_id": state.pit_id,
+            }
+        )
+        with self._lock:
+            if self._conn is None:
+                raise RuntimeError("SQLiteCursorStore is closed.")
+            self._conn.execute(
+                "INSERT INTO source_cursors (source_name, cursor_json, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(source_name) DO UPDATE SET cursor_json=excluded.cursor_json, updated_at=excluded.updated_at",
+                (source_name, payload, time.time()),
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
+def _is_pit_expired_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status == 404:
+        return True
+    msg = str(exc).lower()
+    return "search_context_missing" in msg or ("point in time" in msg and "not found" in msg)
+
+
+class ElasticsearchEventSource:
+    """Chronological EventSource backed by Elasticsearch PIT + search_after (bool.filter, track_total_hits=False)."""
+
+    def __init__(
+        self,
+        *,
+        index: str = "logs-auth-*",
+        client: Any | None = None,
+        es_url: str | None = None,
+        api_key: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+        verify_certs: bool = True,
+        batch_size: int = 500,
+        pit_keep_alive: str = "5m",
+        query_filter: list[dict[str, Any]] | None = None,
+        cursor_store: SQLiteCursorStore | None = None,
+        source_name: str | None = None,
+        max_retries: int = 3,
+        backoff_base_sec: float = 0.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.index = index
+        self.batch_size = max(1, int(batch_size))
+        self.pit_keep_alive = pit_keep_alive
+        self.query_filter = (
+            list(query_filter)
+            if query_filter is not None
+            else [{"term": {"event.category": "authentication"}}]
+        )
+        self.cursor_store = cursor_store
+        self.source_name = source_name or f"es:{index}"
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base_sec = max(0.0, float(backoff_base_sec))
+        self._sleep = sleep_fn
+
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+        else:
+            from elasticsearch import Elasticsearch  # lazy: elastic extra
+
+            kwargs: dict[str, Any] = {"verify_certs": verify_certs}
+            if api_key:
+                kwargs["api_key"] = api_key
+            elif username and password:
+                kwargs["basic_auth"] = (username, password)
+            self._client = Elasticsearch(es_url or "http://localhost:9200", **kwargs)
+            self._owns_client = True
+
+        self._cursor = self.cursor_store.load(self.source_name) if self.cursor_store else CursorState()
+        self._buffer: deque[EventRecord] = deque()
+        self.malformed_hits: int = 0
+
+    def peek_remaining(self) -> int | None:
+        return None  # unbounded live stream
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+    def _call_with_retry(self, fn: Callable[[], Any]) -> Any:
+        attempt = 0
+        while True:
+            try:
+                return fn()
+            except Exception as exc:
+                if _is_pit_expired_error(exc) or attempt >= self.max_retries:
+                    raise
+                delay = self.backoff_base_sec * (2**attempt) + random.uniform(0.0, 0.1 * self.backoff_base_sec)
+                attempt += 1
+                logger.warning("Elasticsearch poll retry %d/%d after error: %s", attempt, self.max_retries, exc)
+                self._sleep(delay)
+
+    def _open_pit(self) -> str:
+        resp = self._call_with_retry(
+            lambda: self._client.open_point_in_time(index=self.index, keep_alive=self.pit_keep_alive)
+        )
+        pit_id = resp["id"]
+        self._cursor.pit_id = pit_id
+        return pit_id
+
+    def _build_search_body(self, pit_id: str) -> dict[str, Any]:
+        filters = list(self.query_filter)
+        if self._cursor.last_sort is None and self._cursor.last_timestamp:
+            filters.append({"range": {"@timestamp": {"gte": self._cursor.last_timestamp}}})
+        body: dict[str, Any] = {
+            "size": self.batch_size,
+            "track_total_hits": False,
+            "pit": {"id": pit_id, "keep_alive": self.pit_keep_alive},
+            "query": {"bool": {"filter": filters}},
+            "sort": [{"@timestamp": "asc"}, {"_shard_doc": "asc"}],
+        }
+        if self._cursor.last_sort is not None:
+            body["search_after"] = list(self._cursor.last_sort)
+        return body
+
+    def poll_batch(self) -> list[EventRecord]:
+        pit_id = self._cursor.pit_id or self._open_pit()
+        body = self._build_search_body(pit_id)
+        try:
+            resp = self._call_with_retry(lambda: self._client.search(body=body))
+        except Exception as exc:
+            if not _is_pit_expired_error(exc):
+                raise
+            logger.info("PIT expired for %s; reopening from last_timestamp=%s", self.source_name, self._cursor.last_timestamp)
+            self._cursor.pit_id = None
+            self._cursor.last_sort = None
+            pit_id = self._open_pit()
+            body = self._build_search_body(pit_id)
+            resp = self._call_with_retry(lambda: self._client.search(body=body))
+
+        hits = resp.get("hits", {}).get("hits", [])
+        if "pit_id" in resp:
+            self._cursor.pit_id = resp["pit_id"]
+
+        events: list[EventRecord] = []
+        for hit in hits:
+            src = hit.get("_source")
+            if not isinstance(src, dict):
+                self.malformed_hits += 1
+                continue
+            try:
+                if "event" not in src or not isinstance(src.get("event"), dict) or not src["event"].get("id"):
+                    src = dict(src)
+                    ev_obj = dict(src.get("event") or {})
+                    if hit.get("_id"):
+                        ev_obj.setdefault("id", str(hit["_id"]))
+                    src["event"] = ev_obj
+                ev = EventRecord.from_ecs_dict(src)
+                events.append(ev)
+            except Exception as exc:
+                self.malformed_hits += 1
+                logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
+                continue
+            if hit.get("sort") is not None:
+                self._cursor.last_sort = list(hit["sort"])
+            if src.get("@timestamp") is not None:
+                self._cursor.last_timestamp = str(src["@timestamp"])
+
+        if hits and self.cursor_store is not None:
+            self.cursor_store.save(self.source_name, self._cursor)
+        return events
+
+    def next_event(self) -> EventRecord | None:
+        if not self._buffer:
+            self._buffer.extend(self.poll_batch())
+        if not self._buffer:
+            return None
+        return self._buffer.popleft()
+
+    def close(self) -> None:
+        if self._cursor.pit_id:
+            try:
+                self._client.close_point_in_time(id=self._cursor.pit_id)
+            except Exception:
+                pass
+            self._cursor.pit_id = None
+        if self._owns_client and hasattr(self._client, "close"):
+            self._client.close()
