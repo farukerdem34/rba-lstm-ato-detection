@@ -74,6 +74,51 @@ MINIMUM_COEFFICIENT_OF_VARIATION = 1e-4
 DEFAULT_DECAY_HALF_LIFE_SEC = 30.0 * 86400.0
 DIRICHLET_ALPHA0 = 0.5
 DIRICHLET_SURPRISAL_CAP = 10.0
+TOD_KAPPA = 4.0
+TOD_SURPRISAL_CAP = 8.0
+_TOD_BIN_ANGLES = [2.0 * math.pi * b / 24.0 for b in range(24)]
+_TOD_KERNEL_NORM = sum(math.exp(TOD_KAPPA * math.cos(a)) for a in _TOD_BIN_ANGLES)
+
+
+def _tod_surprisal_from_hist(hist: list[float], frac_hour: float) -> float:
+    """Compute Von Mises kernel density surprisal from a 24-bin histogram."""
+    theta = 2.0 * math.pi * frac_hour / 24.0
+    total_w = sum(hist)
+    if total_w <= 0.0:
+        return min(TOD_SURPRISAL_CAP, -math.log(1.0 / 24.0))
+    weighted_sum = 0.0
+    for b, w_b in enumerate(hist):
+        if w_b > 0.0:
+            weighted_sum += w_b * math.exp(TOD_KAPPA * math.cos(theta - _TOD_BIN_ANGLES[b]))
+    p = ((weighted_sum / _TOD_KERNEL_NORM) + (1.0 / 24.0)) / (total_w + 1.0)
+    return min(TOD_SURPRISAL_CAP, -math.log(max(p, 1e-12)))
+
+
+def _compute_causal_tod_surprisal(
+    frac_hours: np.ndarray,
+    is_weekends: np.ndarray,
+    timestamps: np.ndarray,
+    half_life_sec: float = DEFAULT_DECAY_HALF_LIFE_SEC,
+) -> np.ndarray:
+    """Strictly causal (t' < t) 2x24 exponentially decayed Von Mises ToD surprisal."""
+    n = len(frac_hours)
+    out = np.zeros(n, dtype=np.float64)
+    hists: list[list[float]] = [[0.0] * 24, [0.0] * 24]
+    last_ts: list[float | None] = [None, None]
+    ln2 = math.log(2.0)
+
+    for i in range(n):
+        fh = float(frac_hours[i])
+        g = int(is_weekends[i])
+        ts = float(timestamps[i])
+        if last_ts[g] is not None and half_life_sec > 0.0:
+            decay = math.exp(-ln2 * max(0.0, ts - last_ts[g]) / half_life_sec)
+            hists[g] = [w * decay for w in hists[g]]
+        out[i] = _tod_surprisal_from_hist(hists[g], fh)
+        b = int(fh) % 24
+        hists[g][b] += 1.0
+        last_ts[g] = ts
+    return out
 
 
 def _compute_causal_dirichlet_surprisal(
@@ -243,6 +288,7 @@ def build_feature_plan(profile: DatasetProfile) -> FeaturePlan:
             "weekday_cos",
             "is_weekend",
             "causal_hour_zscore",
+            "causal_tod_surprisal",
             "log_time_delta",
             "log_event_count_1h",
             "log_event_count_24h",
@@ -389,6 +435,9 @@ class CausalStreamState:
         self._cum_sin: float = 0.0
         self._cum_cos: float = 0.0
         self._hour_count: int = 0
+        # 2x24 (weekday/weekend) exponentially decayed ToD histogram
+        self._tod_hist: list[list[float]] = [[0.0] * 24, [0.0] * 24]
+        self._tod_last_ts: list[float | None] = [None, None]
 
     def to_state_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of the full causal state (no pickle)."""
@@ -419,6 +468,8 @@ class CausalStreamState:
             "cum_sin": self._cum_sin,
             "cum_cos": self._cum_cos,
             "hour_count": self._hour_count,
+            "tod_hist": [list(h) for h in self._tod_hist],
+            "tod_last_ts": list(self._tod_last_ts),
         }
 
     @classmethod
@@ -486,6 +537,10 @@ class CausalStreamState:
         st._cum_sin = float(data["cum_sin"])
         st._cum_cos = float(data["cum_cos"])
         st._hour_count = int(data["hour_count"])
+        if "tod_hist" in data:
+            st._tod_hist = [[float(x) for x in h] for h in data["tod_hist"]]
+        if "tod_last_ts" in data:
+            st._tod_last_ts = [float(x) if x is not None else None for x in data["tod_last_ts"]]
         return st
 
     def _compute_hour_zscore(self, hour: int) -> float:
@@ -579,12 +634,28 @@ class CausalStreamState:
         hour_angle = 2.0 * math.pi * hour / 24.0
         weekday_angle = 2.0 * math.pi * weekday / 7.0
         if plan.has_temporal:
+            frac_hour = float(hour) + float(ts.minute) / 60.0
+            tod_group = 1 if weekday >= 6 else 0
+            ts_sec_tod = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            hist_g = self._tod_hist[tod_group]
+            if self._tod_last_ts[tod_group] is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                decay_tod = math.exp(
+                    -math.log(2.0) * max(0.0, ts_sec_tod - self._tod_last_ts[tod_group]) / DEFAULT_DECAY_HALF_LIFE_SEC
+                )
+                hist_g = [w * decay_tod for w in hist_g]
+
             features["hour_sin"] = math.sin(hour_angle)
             features["hour_cos"] = math.cos(hour_angle)
             features["weekday_sin"] = math.sin(weekday_angle)
             features["weekday_cos"] = math.cos(weekday_angle)
             features["is_weekend"] = 1.0 if weekday >= 6 else 0.0
             features["causal_hour_zscore"] = self._compute_hour_zscore(hour)
+            features["causal_tod_surprisal"] = _tod_surprisal_from_hist(hist_g, frac_hour)
+            if mutate:
+                b_tod = int(frac_hour) % 24
+                hist_g[b_tod] += 1.0
+                self._tod_hist[tod_group] = hist_g
+                self._tod_last_ts[tod_group] = ts_sec_tod
             features["log_time_delta"] = (
                 math.log1p(max(0.0, time_delta_sec)) if time_delta_sec is not None else 0.0
             )
@@ -871,6 +942,9 @@ class FeatureEngine:
                 pl.lit(1, dtype=pl.Int32).alias("_one_tmp"),
             ])
             causal_hour_z = _compute_causal_hour_zscore(df["_hour"].to_numpy())
+            frac_hours = df["_hour"].to_numpy().astype(np.float64) + df[ts_col].dt.minute().to_numpy().astype(np.float64) / 60.0
+            is_weekends = (df["_weekday"].to_numpy() >= 6).astype(np.int64)
+            causal_tod_surp = _compute_causal_tod_surprisal(frac_hours, is_weekends, ts_sec)
             df = df.with_columns([
                 (2.0 * np.pi * pl.col("_hour") / 24.0).sin().alias("hour_sin"),
                 (2.0 * np.pi * pl.col("_hour") / 24.0).cos().alias("hour_cos"),
@@ -878,6 +952,7 @@ class FeatureEngine:
                 (2.0 * np.pi * pl.col("_weekday") / 7.0).cos().alias("weekday_cos"),
                 (pl.col("_weekday") >= 6).cast(pl.Float64).alias("is_weekend"),
                 pl.Series("causal_hour_zscore", causal_hour_z, dtype=pl.Float64),
+                pl.Series("causal_tod_surprisal", causal_tod_surp, dtype=pl.Float64),
                 pl.col("_time_delta_sec").fill_null(0.0).clip(lower_bound=0.0).log1p().alias("log_time_delta"),
                 pl.col("_one_tmp")
                 .sum()
