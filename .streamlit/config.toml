@@ -2,6 +2,7 @@
 # Compact padding for KPI layouts; settings appearance toggle stays available
 
 [theme]
+base = "dark"
 showWidgetBorder = true
 showSidebarBorder = true
 baseRadius = "6px"
