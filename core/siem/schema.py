@@ -194,13 +194,20 @@ class SIEMAlert:
     analyst_tag: str = "default"
     is_duplicate: bool = False
     is_out_of_order: bool = False
+    normalized_score: float | None = None
+    result_type: str = "record"
+    influencers: list[dict[str, Any]] = field(default_factory=list)
+    suppressed: bool = False
+    suppressed_by: list[str] = field(default_factory=list)
+    annotations: list[dict[str, Any]] = field(default_factory=list)
 
     def to_ecs_dict(self, *, profile: DatasetProfile | None = None) -> dict[str, Any]:
         """Format this alert as an Elastic Common Schema (ECS 8.11) JSON document."""
         ev = self.event
         ts_iso = ev.timestamp.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         severity = _TIER_TO_ECS_SEVERITY.get(self.tier, 1)
-        risk_score = round(min(100.0, max(0.0, self.percentile * 100.0)), 2)
+        raw_risk = self.normalized_score if self.normalized_score is not None else self.percentile * 100.0
+        risk_score = round(min(100.0, max(0.0, float(raw_risk))), 2)
 
         outcome_raw = ev.role_value(profile, "outcome")
         outcome_str = (
@@ -290,6 +297,16 @@ class SIEMAlert:
 
         if self.train_loss is not None:
             doc["anomaly_engine"]["train_loss"] = round(float(self.train_loss), 6)
+        doc["anomaly_engine"]["result_type"] = self.result_type
+        doc["anomaly_engine"]["suppressed"] = self.suppressed
+        if self.suppressed_by:
+            doc["anomaly_engine"]["suppressed_by"] = list(self.suppressed_by)
+        if self.annotations:
+            doc["anomaly_engine"]["annotations"] = [dict(a) for a in self.annotations]
+        if self.influencers:
+            doc["anomaly_engine"]["influencers"] = [dict(inf) for inf in self.influencers]
+        if self.normalized_score is not None:
+            doc["anomaly_engine"]["normalized_score"] = round(float(self.normalized_score), 4)
         if ev.ground_truth_anomaly is not None:
             doc["anomaly_engine"]["ground_truth_anomaly"] = ev.ground_truth_anomaly
         if ev.metadata:
@@ -345,6 +362,96 @@ class SIEMAlert:
             "index": index,
             "event": event_body,
         }
+
+
+class BucketRollupAggregator:
+    """Aggregates record-level SIEMAlerts into fixed-width time-bucket ECS summary documents."""
+
+    def __init__(self, bucket_seconds: int = 300) -> None:
+        self.bucket_seconds = max(1, int(bucket_seconds))
+        self._current_key: tuple[str, str, int] | None = None
+        self._alerts: list[SIEMAlert] = []
+
+    def _bucket_index(self, ts: datetime) -> int:
+        epoch = ts.replace(tzinfo=UTC).timestamp() if ts.tzinfo is None else ts.astimezone(UTC).timestamp()
+        return int(epoch // self.bucket_seconds)
+
+    def _build_bucket_doc(self, key: tuple[str, str, int], alerts: list[SIEMAlert]) -> dict[str, Any]:
+        dataset_id, entity_id, b_idx = key
+        start_epoch = b_idx * self.bucket_seconds
+        end_epoch = (b_idx + 1) * self.bucket_seconds
+        start_dt = datetime.fromtimestamp(start_epoch, tz=UTC)
+        end_dt = datetime.fromtimestamp(end_epoch, tz=UTC)
+
+        max_alert = max(alerts, key=lambda a: (a.tier_level, a.score))
+        max_norm = max(
+            (a.normalized_score if a.normalized_score is not None else a.percentile * 100.0)
+            for a in alerts
+        )
+        risk_score = round(min(100.0, max(0.0, float(max_norm))), 2)
+
+        inf_scores: dict[tuple[str, str], float] = {}
+        for a in alerts:
+            for inf in a.influencers:
+                f_name = str(inf.get("field", ""))
+                f_val = str(inf.get("value", ""))
+                sc = float(inf.get("influencer_score", 0.0))
+                if (f_name, f_val) not in inf_scores or sc > inf_scores[(f_name, f_val)]:
+                    inf_scores[(f_name, f_val)] = sc
+        top_influencers = [
+            {"field": f, "value": v, "influencer_score": round(s, 4)}
+            for (f, v), s in sorted(inf_scores.items(), key=lambda item: item[1], reverse=True)[:5]
+        ]
+
+        return {
+            "@timestamp": start_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "ecs": {"version": "8.11.0"},
+            "event": {
+                "id": f"bucket:{dataset_id}:{entity_id}:{b_idx}",
+                "kind": "alert" if max_alert.tier_level >= 2 else "event",
+                "outcome": "unknown",
+                "severity": _TIER_TO_ECS_SEVERITY.get(max_alert.tier, 1),
+                "risk_score": risk_score,
+                "module": "adaptive_lstm",
+                "dataset": f"adaptive_lstm.{dataset_id}",
+            },
+            "entity": {"id": entity_id},
+            "user": {"name": entity_id},
+            "anomaly_engine": {
+                "dataset_id": dataset_id,
+                "result_type": "bucket",
+                "bucket_start": start_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "bucket_end": end_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "record_count": len(alerts),
+                "anomaly_score": round(float(max_alert.score), 6),
+                "normalized_score": round(float(max_norm), 4),
+                "tier": max_alert.tier,
+                "ml_tier": max_alert.ml_tier,
+                "suppressed": all(a.suppressed for a in alerts),
+                "influencers": top_influencers,
+            },
+        }
+
+    def add(self, alert: SIEMAlert) -> dict[str, Any] | None:
+        """Add an alert; returns a completed bucket ECS doc if the bucket rolled over."""
+        b_idx = self._bucket_index(alert.event.timestamp)
+        key = (alert.dataset_id, alert.event.entity_id, b_idx)
+        flushed: dict[str, Any] | None = None
+        if self._current_key is not None and key != self._current_key and self._alerts:
+            flushed = self._build_bucket_doc(self._current_key, self._alerts)
+            self._alerts = []
+        self._current_key = key
+        self._alerts.append(alert)
+        return flushed
+
+    def flush(self) -> list[dict[str, Any]]:
+        """Flush any remaining open bucket."""
+        if self._current_key is None or not self._alerts:
+            return []
+        doc = self._build_bucket_doc(self._current_key, self._alerts)
+        self._alerts = []
+        self._current_key = None
+        return [doc]
 
 
 def alerts_to_jsonl(
