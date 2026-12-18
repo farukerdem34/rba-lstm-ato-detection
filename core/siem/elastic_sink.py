@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from core.schema import DatasetProfile
-from core.siem.schema import SIEMAlert
+from core.siem.schema import BucketRollupAggregator, SIEMAlert
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,8 @@ class ElasticsearchAlertSink:
         backoff_base_sec: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_permanent_failure: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        enable_bucket_rollup: bool = False,
+        bucket_seconds: int = 300,
     ) -> None:
         tier_key = min_tier.upper()
         if tier_key not in _TIER_ORDER:
@@ -55,6 +57,9 @@ class ElasticsearchAlertSink:
         self.backoff_base_sec = max(0.0, float(backoff_base_sec))
         self._sleep = sleep_fn
         self._on_permanent_failure = on_permanent_failure
+        self._bucket_aggregator = (
+            BucketRollupAggregator(bucket_seconds=bucket_seconds) if enable_bucket_rollup else None
+        )
 
         if client is not None:
             self._client = client
@@ -96,6 +101,10 @@ class ElasticsearchAlertSink:
         should_flush = False
         with self._lock:
             self._buffer.append((doc_id, doc))
+            if self._bucket_aggregator is not None:
+                bucket_doc = self._bucket_aggregator.add(alert)
+                if bucket_doc is not None:
+                    self._buffer.append((str(bucket_doc["event"]["id"]), bucket_doc))
             if len(self._buffer) >= self.batch_size or (time.monotonic() - self._last_flush) >= self.flush_interval_sec:
                 should_flush = True
         if should_flush:
@@ -139,6 +148,9 @@ class ElasticsearchAlertSink:
 
     def flush(self) -> None:
         with self._lock:
+            if self._bucket_aggregator is not None:
+                for bucket_doc in self._bucket_aggregator.flush():
+                    self._buffer.append((str(bucket_doc["event"]["id"]), bucket_doc))
             if not self._buffer:
                 return
             batch = self._buffer

@@ -9,7 +9,28 @@
   "interval": "1m",
   "from": "now-5m",
   "risk_score": 73,
+  "risk_score_mapping": [
+    {
+      "field": "event.risk_score",
+      "operator": "equals",
+      "value": ""
+    }
+  ],
   "severity": "high",
+  "severity_mapping": [
+    {
+      "field": "anomaly_engine.tier",
+      "operator": "equals",
+      "value": "ALERT",
+      "severity": "high"
+    },
+    {
+      "field": "anomaly_engine.tier",
+      "operator": "equals",
+      "value": "BLOCK",
+      "severity": "critical"
+    }
+  ],
   "tags": ["rba_lstm", "ATO", "UEBA", "Authentication"],
   "threat": [
     {

@@ -160,28 +160,46 @@ def explain_window(
     top_k: int = 3,
     *,
     lang: str = "en",
+    val_feat_log_mean: np.ndarray | None = None,
+    val_feat_log_std: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     """Return top-k contributing features and plain-language reasons for one window."""
     errs = np.asarray(sq_errors_row, dtype=np.float64)
     total = float(np.sum(errs))
     k = min(max(1, top_k), len(num_cols), len(errs))
-    top_indices = np.argsort(errs)[::-1][:k]
+
+    use_equalized = val_feat_log_mean is not None and val_feat_log_std is not None
+    if use_equalized:
+        mu = np.asarray(val_feat_log_mean, dtype=np.float64)
+        std = np.maximum(np.asarray(val_feat_log_std, dtype=np.float64), 1e-4)
+        eq_z = np.maximum(0.0, (np.log(errs + 1e-12) - mu) / std)
+        eq_total = float(np.sum(eq_z))
+        top_indices = np.argsort(eq_z)[::-1][:k]
+    else:
+        eq_z = None
+        eq_total = 0.0
+        top_indices = np.argsort(errs)[::-1][:k]
 
     reasons: list[dict[str, Any]] = []
     for idx in top_indices:
-        col = num_cols[int(idx)]
-        sq_err = float(errs[int(idx)])
+        i_idx = int(idx)
+        col = num_cols[i_idx]
+        sq_err = float(errs[i_idx])
         share_pct = (sq_err / total * 100.0) if total > 1e-12 else 0.0
-        raw_val = float(raw_values_row[int(idx)]) if raw_values_row is not None else None
-        reasons.append(
-            {
-                "feature": col,
-                "sq_error": sq_err,
-                "share_pct": round(share_pct, 1),
-                "raw_value": round(raw_val, 4) if raw_val is not None else None,
-                "reason": feature_reason_text(col, lang=lang),
-            }
-        )
+        raw_val = float(raw_values_row[i_idx]) if raw_values_row is not None else None
+        entry: dict[str, Any] = {
+            "feature": col,
+            "sq_error": sq_err,
+            "share_pct": round(share_pct, 1),
+            "raw_value": round(raw_val, 4) if raw_val is not None else None,
+            "reason": feature_reason_text(col, lang=lang),
+        }
+        if use_equalized and eq_z is not None:
+            z_val = float(eq_z[i_idx])
+            influence_pct = (z_val / eq_total * 100.0) if eq_total > 1e-12 else 0.0
+            entry["equalized_z"] = round(z_val, 4)
+            entry["feature_influence"] = round(influence_pct, 1)
+        reasons.append(entry)
     return reasons
 
 
@@ -193,6 +211,8 @@ def explain_all_windows(
     top_k: int = 3,
     *,
     lang: str = "en",
+    val_feat_log_mean: np.ndarray | None = None,
+    val_feat_log_std: np.ndarray | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Compute top-k feature attributions for every test window."""
     sq_errs = np.asarray(test_last_sq_errors, dtype=np.float64)
@@ -204,5 +224,15 @@ def explain_all_windows(
     explanations: list[list[dict[str, Any]]] = []
     for i in range(len(sq_errs)):
         raw_row = raw_matrix[i] if raw_matrix is not None else None
-        explanations.append(explain_window(sq_errs[i], num_cols, raw_row, top_k=top_k, lang=lang))
+        explanations.append(
+            explain_window(
+                sq_errs[i],
+                num_cols,
+                raw_row,
+                top_k=top_k,
+                lang=lang,
+                val_feat_log_mean=val_feat_log_mean,
+                val_feat_log_std=val_feat_log_std,
+            )
+        )
     return explanations

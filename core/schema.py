@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 VALID_COLUMN_DTYPES: frozenset[str] = frozenset(
@@ -36,8 +38,17 @@ VALID_FEATURE_PACKS: frozenset[str] = frozenset(
 VALID_SPLIT_POLICIES: frozenset[str] = frozenset(
     {"auto", "pre_anomaly_anchor", "chronological_filter", "chronological_tail"}
 )
-VALID_RULE_OPS: frozenset[str] = frozenset({">=", ">", "<=", "<", "==", "!="})
+VALID_RULE_OPS: frozenset[str] = frozenset(
+    {">=", ">", "<=", "<", "==", "!=", "in", "not_in", "cidr_match"}
+)
 VALID_RULE_TIERS: frozenset[str] = frozenset({"MFA", "ALERT", "BLOCK"})
+VALID_ALL_TIERS: frozenset[str] = frozenset({"ALLOW", "MFA", "ALERT", "BLOCK"})
+VALID_RULE_ACTIONS: frozenset[str] = frozenset(
+    {"escalate", "suppress", "cap_tier", "skip_model_update"}
+)
+VALID_ANNOTATION_ACTIONS: frozenset[str] = frozenset(
+    {"annotate", "suppress", "skip_model_update"}
+)
 VALID_SOURCE_KINDS: frozenset[str] = frozenset({"local", "kagglehub"})
 VALID_SOURCE_FORMATS: frozenset[str] = frozenset({"auto", "csv", "parquet", "jsonl"})
 
@@ -133,11 +144,11 @@ class ColumnSpec:
 
 @dataclass(frozen=True)
 class RuleCondition:
-    """Single numeric threshold condition evaluated post-inference on an engineered feature."""
+    """Single condition evaluated post-inference on an engineered feature or raw event field."""
 
     feature: str
     op: str
-    value: float
+    value: Any
 
     def __post_init__(self) -> None:
         if not self.feature:
@@ -147,40 +158,95 @@ class RuleCondition:
                 f"Invalid RuleCondition.op {self.op!r}. Expected one of {sorted(VALID_RULE_OPS)}."
             )
 
-    def evaluate(self, feature_val: float) -> bool:
+    def evaluate(self, feature_val: Any) -> bool:
+        if self.op in ("in", "not_in"):
+            candidates = (
+                self.value
+                if isinstance(self.value, (list, tuple, set, frozenset))
+                else [self.value]
+            )
+            str_candidates = {str(c) for c in candidates}
+            matched = feature_val in candidates or str(feature_val) in str_candidates
+            return matched if self.op == "in" else not matched
+
+        if self.op == "cidr_match":
+            if feature_val is None:
+                return False
+            try:
+                ip_obj = ipaddress.ip_address(str(feature_val).strip())
+            except ValueError:
+                return False
+            cidrs = (
+                self.value
+                if isinstance(self.value, (list, tuple, set, frozenset))
+                else [self.value]
+            )
+            for cidr in cidrs:
+                try:
+                    if ip_obj in ipaddress.ip_network(str(cidr).strip(), strict=False):
+                        return True
+                except ValueError:
+                    continue
+            return False
+
+        try:
+            lhs = float(feature_val if feature_val is not None else 0.0)
+            rhs = float(self.value)
+        except (TypeError, ValueError):
+            if self.op == "==":
+                return str(feature_val) == str(self.value)
+            if self.op == "!=":
+                return str(feature_val) != str(self.value)
+            return False
+
         if self.op == ">=":
-            return feature_val >= self.value
+            return lhs >= rhs
         if self.op == ">":
-            return feature_val > self.value
+            return lhs > rhs
         if self.op == "<=":
-            return feature_val <= self.value
+            return lhs <= rhs
         if self.op == "<":
-            return feature_val < self.value
+            return lhs < rhs
         if self.op == "==":
-            return feature_val == self.value
-        return feature_val != self.value
+            return lhs == rhs
+        return lhs != rhs
 
     def to_dict(self) -> dict[str, Any]:
-        return {"feature": self.feature, "op": self.op, "value": float(self.value)}
+        if isinstance(self.value, (list, tuple, set, frozenset)):
+            val: Any = list(self.value)
+        elif isinstance(self.value, str):
+            val = self.value
+        else:
+            val = float(self.value)
+        return {"feature": self.feature, "op": self.op, "value": val}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RuleCondition:
+        raw_val = data["value"]
+        if isinstance(raw_val, (list, tuple)):
+            val: Any = list(raw_val)
+        elif isinstance(raw_val, str):
+            val = raw_val
+        else:
+            val = float(raw_val)
         return cls(
             feature=str(data["feature"]),
             op=str(data["op"]),
-            value=float(data["value"]),
+            value=val,
         )
 
 
 @dataclass(frozen=True)
 class CustomRuleSpec:
-    """Declarative post-inference escalation rule stored in DatasetProfile."""
+    """Declarative post-inference rule stored in DatasetProfile."""
 
     rule_id: str
     label: str
     tier: str
     conditions: tuple[RuleCondition, ...]
     combinator: str = "all"
+    action: str = "escalate"
+    max_tier: str | None = None
 
     def __post_init__(self) -> None:
         if not self.rule_id:
@@ -195,24 +261,107 @@ class CustomRuleSpec:
             raise ValueError(
                 f"Invalid combinator {self.combinator!r} for rule {self.rule_id!r}; expected 'all' or 'any'."
             )
+        if self.action not in VALID_RULE_ACTIONS:
+            raise ValueError(
+                f"Invalid action {self.action!r} for rule {self.rule_id!r}; "
+                f"expected one of {sorted(VALID_RULE_ACTIONS)}."
+            )
+        if self.max_tier is not None and self.max_tier not in VALID_ALL_TIERS:
+            raise ValueError(
+                f"Invalid max_tier {self.max_tier!r} for rule {self.rule_id!r}; "
+                f"expected one of {sorted(VALID_ALL_TIERS)}."
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "rule_id": self.rule_id,
             "label": self.label,
             "tier": self.tier,
             "conditions": [c.to_dict() for c in self.conditions],
             "combinator": self.combinator,
+            "action": self.action,
         }
+        if self.max_tier is not None:
+            out["max_tier"] = self.max_tier
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CustomRuleSpec:
+        raw_max = data.get("max_tier")
         return cls(
             rule_id=str(data["rule_id"]),
             label=str(data.get("label", data["rule_id"])),
             tier=str(data["tier"]).upper(),
             conditions=tuple(RuleCondition.from_dict(c) for c in data.get("conditions", ())),
             combinator=str(data.get("combinator", "all")).lower(),
+            action=str(data.get("action", "escalate")).lower(),
+            max_tier=str(raw_max).upper() if raw_max is not None else None,
+        )
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if value is None:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class AnnotationSpec:
+    """Time-bounded scheduled annotation (travel, maintenance, pentest window)."""
+
+    name: str
+    start: str
+    end: str
+    reason: str = ""
+    action: str = "annotate"
+    entity_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("AnnotationSpec.name must be non-empty.")
+        if self.action not in VALID_ANNOTATION_ACTIONS:
+            raise ValueError(
+                f"Invalid AnnotationSpec.action {self.action!r}; "
+                f"expected one of {sorted(VALID_ANNOTATION_ACTIONS)}."
+            )
+
+    def matches(self, timestamp: Any, entity_id: str | None = None) -> bool:
+        if self.entity_id is not None and entity_id is not None and self.entity_id != entity_id:
+            return False
+        ts = _parse_iso_dt(timestamp)
+        start_dt = _parse_iso_dt(self.start)
+        end_dt = _parse_iso_dt(self.end)
+        if ts is None or start_dt is None or end_dt is None:
+            return False
+        return start_dt <= ts <= end_dt
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name,
+            "start": self.start,
+            "end": self.end,
+            "reason": self.reason,
+            "action": self.action,
+        }
+        if self.entity_id is not None:
+            out["entity_id"] = self.entity_id
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AnnotationSpec:
+        return cls(
+            name=str(data["name"]),
+            start=str(data["start"]),
+            end=str(data["end"]),
+            reason=str(data.get("reason", "")),
+            action=str(data.get("action", "annotate")).lower(),
+            entity_id=str(data["entity_id"]) if data.get("entity_id") is not None else None,
         )
 
 
