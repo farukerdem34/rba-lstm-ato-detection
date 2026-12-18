@@ -192,6 +192,8 @@ class SIEMAlert:
     model_updated: bool = False
     train_loss: float | None = None
     analyst_tag: str = "default"
+    is_duplicate: bool = False
+    is_out_of_order: bool = False
 
     def to_ecs_dict(self, *, profile: DatasetProfile | None = None) -> dict[str, Any]:
         """Format this alert as an Elastic Common Schema (ECS 8.11) JSON document."""
@@ -240,6 +242,8 @@ class SIEMAlert:
                 "phase": self.phase,
                 "model_updated": self.model_updated,
                 "analyst_tag": self.analyst_tag,
+                "is_duplicate": self.is_duplicate,
+                "is_out_of_order": self.is_out_of_order,
                 "fields": {k: _json_safe(v) for k, v in ev.fields.items()},
             },
         }

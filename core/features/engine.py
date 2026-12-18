@@ -423,8 +423,9 @@ class CausalStreamState:
         row: dict[str, Any],
         *,
         timestamp: datetime | None = None,
+        mutate: bool = True,
     ) -> tuple[dict[str, float], dict[str, str]]:
-        """Update internal causal state with one raw event dict and return (num_features, cat_values)."""
+        """Extract causal features for one event; when ``mutate=False`` internal state is left untouched."""
         plan = self.plan
         ts = (
             timestamp
@@ -448,7 +449,7 @@ class CausalStreamState:
         features: dict[str, float] = {}
 
         # --- 24h / 1h sliding window (strictly causal O(1) amortized: prev_ts < ts) ---
-        if self._pending_ts is not None and ts > self._pending_ts:
+        if mutate and self._pending_ts is not None and ts > self._pending_ts:
             for p_ts, p_fail, p_vals in self._pending_events:
                 self._window_24h.append((p_ts, p_fail, p_vals))
                 self._failed_24h += p_fail
@@ -461,24 +462,32 @@ class CausalStreamState:
 
         cutoff_24h = ts - timedelta(hours=24)
         cutoff_1h = ts - timedelta(hours=1)
-        while self._window_24h and self._window_24h[0][0] < cutoff_24h:
-            _, old_fail, old_vals = self._window_24h.popleft()
-            self._failed_24h -= old_fail
-            for idx, v in enumerate(old_vals):
-                c = self._distinct_24h_counts[idx]
-                rem = c[v] - 1
-                if rem <= 0:
-                    del c[v]
-                else:
-                    c[v] = rem
-        while self._window_1h and self._window_1h[0][0] < cutoff_1h:
-            _, old_fail = self._window_1h.popleft()
-            self._failed_1h -= old_fail
+        if mutate:
+            while self._window_24h and self._window_24h[0][0] < cutoff_24h:
+                _, old_fail, old_vals = self._window_24h.popleft()
+                self._failed_24h -= old_fail
+                for idx, v in enumerate(old_vals):
+                    c = self._distinct_24h_counts[idx]
+                    rem = c[v] - 1
+                    if rem <= 0:
+                        del c[v]
+                    else:
+                        c[v] = rem
+            while self._window_1h and self._window_1h[0][0] < cutoff_1h:
+                _, old_fail = self._window_1h.popleft()
+                self._failed_1h -= old_fail
 
-        event_count_1h = len(self._window_1h)
-        event_count_24h = len(self._window_24h)
-        failed_count_1h = self._failed_1h
-        failed_count_24h = self._failed_24h
+            event_count_1h = len(self._window_1h)
+            event_count_24h = len(self._window_24h)
+            failed_count_1h = self._failed_1h
+            failed_count_24h = self._failed_24h
+        else:
+            w1 = [f for t_ev, f in self._window_1h if cutoff_1h <= t_ev < ts]
+            w24 = [f for t_ev, f, _ in self._window_24h if cutoff_24h <= t_ev < ts]
+            event_count_1h = len(w1)
+            event_count_24h = len(w24)
+            failed_count_1h = sum(w1)
+            failed_count_24h = sum(w24)
 
         # --- 1. Temporal pack ---
         hour_angle = 2.0 * math.pi * hour / 24.0
@@ -532,13 +541,14 @@ class CausalStreamState:
                 features[f"causal_z_{key}"] = z
 
                 # Update Welford state AFTER scoring current event
-                cnt += 1.0
-                d1 = transformed - mean
-                mean += d1 / cnt
-                d2 = transformed - mean
-                m2 += d1 * d2
-                self._welford[col.name] = [cnt, mean, m2]
-                self.prev_num_vals[col.name] = transformed
+                if mutate:
+                    cnt += 1.0
+                    d1 = transformed - mean
+                    mean += d1 / cnt
+                    d2 = transformed - mean
+                    m2 += d1 * d2
+                    self._welford[col.name] = [cnt, mean, m2]
+                    self.prev_num_vals[col.name] = transformed
 
         # --- 3. Semantic packs ---
         denom = float(self.total_seen + 1)
@@ -550,7 +560,8 @@ class CausalStreamState:
             prev_sub_cnt = self._counts["ip_subnet_16"][subnet]
             features["is_new_ip_subnet_16"] = 1.0 if prev_sub_cnt == 0 else 0.0
             features["hist_freq_ip_subnet_16"] = float(prev_sub_cnt) / denom
-            self._counts["ip_subnet_16"][subnet] = prev_sub_cnt + 1
+            if mutate:
+                self._counts["ip_subnet_16"][subnet] = prev_sub_cnt + 1
 
         if plan.has_geo and plan.country_col is not None:
             cur_country = cleaned_cats.get(plan.country_col.name, "Unknown")
@@ -569,12 +580,21 @@ class CausalStreamState:
         if plan.has_outcome and plan.outcome_col is not None:
             if self.prev_outcome is None:
                 prev_failed = 0.0
-                self._recent_fails.append(0)
+                if mutate:
+                    self._recent_fails.append(0)
+                    recent_list = list(self._recent_fails)
+                else:
+                    recent_list = (list(self._recent_fails) + [0])[-self.fail_window :]
             else:
                 prev_failed = 1.0 if self.prev_outcome == 0 else 0.0
-                self._recent_fails.append(1 if self.prev_outcome == 0 else 0)
+                flag = 1 if self.prev_outcome == 0 else 0
+                if mutate:
+                    self._recent_fails.append(flag)
+                    recent_list = list(self._recent_fails)
+                else:
+                    recent_list = (list(self._recent_fails) + [flag])[-self.fail_window :]
             features["prev_failed"] = prev_failed
-            features["recent_fail_rate"] = sum(self._recent_fails) / len(self._recent_fails)
+            features["recent_fail_rate"] = sum(recent_list) / len(recent_list)
             features["failed_count_1h"] = float(failed_count_1h)
             features["failed_count_24h"] = float(failed_count_24h)
             features["log_failed_count_1h"] = math.log1p(failed_count_1h)
@@ -604,7 +624,8 @@ class CausalStreamState:
                 prev_cnt = self._counts[derived_key][derived_val]
                 features[f"is_new_{derived_key}"] = 1.0 if prev_cnt == 0 else 0.0
                 features[f"hist_freq_{derived_key}"] = float(prev_cnt) / denom
-                self._counts[derived_key][derived_val] = prev_cnt + 1
+                if mutate:
+                    self._counts[derived_key][derived_val] = prev_cnt + 1
 
         # --- 4. Categorical novelty, change, and distinct-24h ---
         if plan.has_cat_novelty:
@@ -626,25 +647,28 @@ class CausalStreamState:
                 prev_cnt = self._counts[key][val]
                 features[f"is_new_{key}"] = 1.0 if prev_cnt == 0 else 0.0
                 features[f"hist_freq_{key}"] = float(prev_cnt) / denom
-                self._counts[key][val] = prev_cnt + 1
+                if mutate:
+                    self._counts[key][val] = prev_cnt + 1
 
         # --- 5. Advance causal state ---
-        distinct_tuple = tuple(cleaned_cats[c.name] for c in plan.distinct_24h_cols)
-        is_failed_flag = 1 if (plan.outcome_col is not None and outcome_val == 0) else 0
-        if self._pending_ts is None:
-            self._pending_ts = ts
-        self._pending_events.append((ts, is_failed_flag, distinct_tuple))
-        self._cum_sin += math.sin(hour_angle)
-        self._cum_cos += math.cos(hour_angle)
-        self._hour_count += 1
-        self.total_seen += 1
+        if mutate:
+            distinct_tuple = tuple(cleaned_cats[c.name] for c in plan.distinct_24h_cols)
+            is_failed_flag = 1 if (plan.outcome_col is not None and outcome_val == 0) else 0
+            if self._pending_ts is None or ts >= self._pending_ts:
+                if self._pending_ts is None:
+                    self._pending_ts = ts
+                self._pending_events.append((ts, is_failed_flag, distinct_tuple))
+            self._cum_sin += math.sin(hour_angle)
+            self._cum_cos += math.cos(hour_angle)
+            self._hour_count += 1
+            self.total_seen += 1
 
-        if self.prev_timestamp is None or ts >= self.prev_timestamp:
-            self.prev_timestamp = ts
-            for col_name in self.prev_cat_vals:
-                self.prev_cat_vals[col_name] = cleaned_cats.get(col_name, "Unknown")
-            if plan.outcome_col is not None:
-                self.prev_outcome = outcome_val
+            if self.prev_timestamp is None or ts >= self.prev_timestamp:
+                self.prev_timestamp = ts
+                for col_name in self.prev_cat_vals:
+                    self.prev_cat_vals[col_name] = cleaned_cats.get(col_name, "Unknown")
+                if plan.outcome_col is not None:
+                    self.prev_outcome = outcome_val
 
         cat_values: dict[str, str] = {col.name: cleaned_cats[col.name] for col in plan.embed_cols}
         if plan.has_ua:

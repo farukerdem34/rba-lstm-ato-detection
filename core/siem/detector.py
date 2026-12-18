@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -144,7 +144,7 @@ _CONFIG_KEYS = (
     "decision_mode", "enable_rule_escalation", "adaptive_threshold", "adaptive_window",
     "replay_buffer_size", "batch_size", "warmup_grad_steps", "online_grad_steps", "feedback_grad_steps",
     "fn_margin_weight", "threshold_clamp_min", "threshold_clamp_max", "fn_ttl", "feedback_lr_scale",
-    "max_event_history", "max_cat_vocab", "lang",
+    "max_event_history", "max_cat_vocab", "lang", "dedup_cache_size", "out_of_order_policy",
 )
 _FITTED_META_KEYS = ("cat_dims", "vocab", "scaler_mean", "scaler_scale", "scaler_var")
 
@@ -186,11 +186,19 @@ class StreamingDetector:
         feedback_lr_scale: float = 0.5,
         max_event_history: int = 2000,
         lang: str = "en",
+        dedup_cache_size: int = 10_000,
+        out_of_order_policy: str = "allow",
     ) -> None:
         # Cold start (siem_meta=None): scaler/vocab/model are deferred-fit on the first clean warmup events.
         self._cold_start: bool = siem_meta is None
         self.max_cat_vocab: int = max(1, int(max_cat_vocab))
         self.lang: str = lang
+        if out_of_order_policy not in ("score_only", "drop", "allow"):
+            raise ValueError(
+                f"out_of_order_policy must be 'score_only', 'drop', or 'allow', got {out_of_order_policy!r}"
+            )
+        self.dedup_cache_size: int = max(0, int(dedup_cache_size))
+        self.out_of_order_policy: str = out_of_order_policy
         if siem_meta is None:
             if int(seq_len) < 2:
                 raise ValueError(f"seq_len must be >= 2, got {seq_len}")
@@ -339,6 +347,9 @@ class StreamingDetector:
             "drift_detected_count": self._drift_detected_count,
             "in_drift_recovery": self._in_drift_recovery,
             "reg_weight": self._reg_weight,
+            "seen_event_ids": list(self._seen_event_ids.keys()),
+            "duplicates_skipped": self.duplicates_skipped,
+            "out_of_order_events": self.out_of_order_events,
             "adaptive_mse_buffer": list(self._adaptive_mse_buffer),
             "adaptive_mse_ids": [list(x) for x in self._adaptive_mse_ids],
             "adaptive_maha_buffer": list(self._adaptive_maha_buffer),
@@ -468,6 +479,9 @@ class StreamingDetector:
         det._drift_detected_count = int(state.get("drift_detected_count", 0))
         det._in_drift_recovery = int(state.get("in_drift_recovery", 0))
         det._reg_weight = float(state.get("reg_weight", det._reg_weight))
+        det._seen_event_ids = OrderedDict((str(eid), None) for eid in state.get("seen_event_ids", []))
+        det.duplicates_skipped = int(state.get("duplicates_skipped", 0))
+        det.out_of_order_events = int(state.get("out_of_order_events", 0))
         slow_w = tens.get("slow_weights")
         det._slow_weights = None if slow_w is None else {k: v.clone() for k, v in slow_w.items()}
 
@@ -570,6 +584,9 @@ class StreamingDetector:
         self._anchor_capacity: int = min(32, max(4, self.replay_buffer_size // 8))
         self._slow_weights: dict[str, torch.Tensor] | None = None
         self._reg_weight: float = 1e-4
+        self._seen_event_ids: OrderedDict[str, None] = OrderedDict()
+        self.duplicates_skipped: int = 0
+        self.out_of_order_events: int = 0
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -1334,8 +1351,182 @@ class StreamingDetector:
             self._window_ids.clear()
         return count
 
+    def _remember_event_id(self, event_id: str) -> None:
+        if self.dedup_cache_size <= 0:
+            return
+        eid = str(event_id)
+        self._seen_event_ids[eid] = None
+        self._seen_event_ids.move_to_end(eid)
+        while len(self._seen_event_ids) > self.dedup_cache_size:
+            self._seen_event_ids.popitem(last=False)
+
+    def _score_out_of_order(self, event: EventRecord) -> SIEMAlert:
+        t0 = time.perf_counter()
+        if self.out_of_order_policy == "drop" or not self.is_initialized:
+            return SIEMAlert(
+                event=event,
+                event_index=-1,
+                score=0.0,
+                scoring_mode=self.scoring_mode,
+                percentile=0.0,
+                threshold=0.0,
+                tier="ALLOW",
+                tier_level=0,
+                ml_tier="ALLOW",
+                escalated=False,
+                triggered_rules=[],
+                top_reasons=[],
+                inference_ms=(time.perf_counter() - t0) * 1000.0,
+                dataset_id=self.profile.profile_id,
+                phase=self.current_phase,
+                model_updated=False,
+                is_out_of_order=True,
+            )
+
+        raw_feats, raw_num_dict = self.feature_state.update_and_extract(
+            event.fields, timestamp=event.timestamp, mutate=False
+        )
+        raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
+        scaled_num = self.scaler.transform(raw_num.reshape(1, -1))[0].astype(np.float32)
+        if self.cat_cols:
+            cat_vec = np.array(
+                [self.vocab[col].get(str(raw_num_dict[col]), 0) for col in self.cat_cols],
+                dtype=np.int64,
+            )
+        else:
+            cat_vec = np.zeros(0, dtype=np.int64)
+
+        history_num = list(self._window_num)
+        history_cat = list(self._window_cat)
+        combined_num = (history_num + [scaled_num])[-self.seq_len :]
+        combined_cat = (history_cat + [cat_vec])[-self.seq_len :]
+        is_padded = len(combined_num) < self.seq_len
+        if is_padded:
+            pad_len = self.seq_len - len(combined_num)
+            num_seq = np.concatenate(
+                [np.repeat(combined_num[0][None, :], pad_len, axis=0), np.stack(combined_num, axis=0)],
+                axis=0,
+            )
+            cat_seq = np.concatenate(
+                [np.repeat(combined_cat[0][None, :], pad_len, axis=0), np.stack(combined_cat, axis=0)],
+                axis=0,
+            )
+        else:
+            num_seq = np.stack(combined_num, axis=0)
+            cat_seq = np.stack(combined_cat, axis=0)
+
+        x_num_t = torch.from_numpy(num_seq).unsqueeze(0).float()
+        x_cat_t = torch.from_numpy(cat_seq).unsqueeze(0).long()
+        self.model.eval()
+        with torch.no_grad():
+            recon = self.model(x_num_t, x_cat_t)
+            mse_score = float(torch.mean((recon - x_num_t) ** 2).item())
+            last_res = (recon[0, -1, :] - x_num_t[0, -1, :]).numpy().astype(np.float64)
+            last_sq_err = last_res ** 2
+
+        effective_mode = self.scoring_mode
+        maha_score = self._maha_distance(last_res) if effective_mode == "mahalanobis" else None
+        has_maha = len(self._adaptive_maha_buffer) >= 5 or len(self._calibrated_maha_errors) >= 5
+        if effective_mode == "mahalanobis" and maha_score is not None and has_maha:
+            score = maha_score
+        else:
+            effective_mode = "mse"
+            score = mse_score
+
+        val_errs = self.active_val_errors
+        if len(val_errs) >= 5 and self.current_phase == "MONITORING":
+            val_mean = float(np.mean(val_errs))
+            val_std = float(np.std(val_errs))
+            percentile = float(
+                compute_empirical_percentiles(np.array([score], dtype=np.float64), val_errs)[0]
+            )
+            decision = decide_window(
+                score,
+                percentile,
+                val_mean,
+                val_std,
+                features=raw_feats,
+                config=self.decision_config,
+                thresholds=self.tier_thresholds,
+                custom_rules=self.profile.rules,
+            )
+            threshold = self.tier_thresholds["ALERT"]
+        else:
+            percentile = 0.0
+            threshold = 0.0
+            decision = decide_window(
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                features=raw_feats,
+                config=self.decision_config,
+                custom_rules=self.profile.rules,
+            )
+
+        reasons = explain_window(
+            last_sq_err,
+            self.num_cols,
+            raw_values_row=raw_num,
+            top_k=3,
+            lang=self.lang,
+        )
+        return SIEMAlert(
+            event=event,
+            event_index=-1,
+            score=score,
+            scoring_mode=effective_mode,
+            percentile=percentile,
+            threshold=threshold,
+            tier=decision["tier"],
+            tier_level=int(decision["tier_level"]),
+            ml_tier=decision["ml_tier"],
+            escalated=bool(decision["escalated"]),
+            triggered_rules=list(decision["triggered_rules"]),
+            top_reasons=reasons,
+            inference_ms=(time.perf_counter() - t0) * 1000.0,
+            dataset_id=self.profile.profile_id,
+            is_warmup_padded=is_padded,
+            phase=self.current_phase,
+            model_updated=False,
+            is_out_of_order=True,
+        )
+
     def score_event(self, event: EventRecord) -> SIEMAlert:
         """Prequential step: test incoming EventRecord first, then update model weights on normal windows."""
+        if self.dedup_cache_size > 0 and str(event.event_id) in self._seen_event_ids:
+            self.duplicates_skipped += 1
+            self._seen_event_ids.move_to_end(str(event.event_id))
+            return SIEMAlert(
+                event=event,
+                event_index=-1,
+                score=0.0,
+                scoring_mode=self.scoring_mode,
+                percentile=0.0,
+                threshold=0.0,
+                tier="ALLOW",
+                tier_level=0,
+                ml_tier="ALLOW",
+                escalated=False,
+                triggered_rules=[],
+                top_reasons=[],
+                inference_ms=0.0,
+                dataset_id=self.profile.profile_id,
+                phase=self.current_phase,
+                model_updated=False,
+                is_duplicate=True,
+            )
+
+        if (
+            self.out_of_order_policy != "allow"
+            and self._last_timestamp is not None
+            and event.timestamp < self._last_timestamp
+        ):
+            self.out_of_order_events += 1
+            self._remember_event_id(event.event_id)
+            return self._score_out_of_order(event)
+
+        self._remember_event_id(event.event_id)
         if not self.is_initialized:
             return self._score_cold_event(event)
         t0 = time.perf_counter()

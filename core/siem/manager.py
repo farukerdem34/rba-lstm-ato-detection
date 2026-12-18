@@ -146,14 +146,21 @@ class DetectorManager:
             return alert
 
     def record_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
+        uid = str(user_id)
         with self._registry_lock:
-            entry = self._entries.get(str(user_id))
+            entry = self._entries.get(uid)
         if entry is None:
-            raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
+            if self.state_store is not None and self.state_store.load(uid) is not None:
+                entry = self._acquire_entry(uid)
+            else:
+                raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
         with entry.lock:
             if entry.evicted:
                 raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
-            return entry.detector.record_feedback(event_index, tag)
+            result = entry.detector.record_feedback(event_index, tag)
+            if self.state_store is not None:
+                self.state_store.save(uid, entry.detector.save_state())
+            return result
 
     def get_detector(self, user_id: str) -> StreamingDetector | None:
         with self._registry_lock:
