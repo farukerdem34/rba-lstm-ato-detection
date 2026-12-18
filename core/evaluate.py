@@ -12,6 +12,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
+from core.scoring import OneOfNScoreModel, ScoreNormalizer
 from core.schema import DatasetProfile
 
 
@@ -172,6 +173,7 @@ def evaluate_predictions(
     y_test: np.ndarray,
     sigma: float = 3.0,
     f_beta: float = 2.0,
+    alpha: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate predictions in supervised (labeled) or unsupervised (unlabeled) mode."""
     test_arr = np.asarray(test_errors, dtype=np.float64)
@@ -180,7 +182,21 @@ def evaluate_predictions(
 
     val_mean = float(np.mean(val_arr))
     val_std = float(np.std(val_arr))
-    threshold = float(val_mean + sigma * val_std)
+    if len(val_arr) > 0:
+        prob_model = OneOfNScoreModel().fit(val_arr)
+        normalizer = ScoreNormalizer().fit(val_arr)
+        log_p_values = np.asarray(prob_model.log_pvalues(test_arr), dtype=np.float64)
+        p_values = np.exp(log_p_values)
+        normalized_scores = np.asarray(normalizer.normalize(test_arr, log_p=log_p_values), dtype=np.float64)
+    else:
+        prob_model = None
+        p_values = np.ones_like(test_arr, dtype=np.float64)
+        normalized_scores = np.zeros_like(test_arr, dtype=np.float64)
+
+    if alpha is not None and prob_model is not None:
+        threshold = float(prob_model.threshold_for_alpha(alpha))
+    else:
+        threshold = float(val_mean + sigma * val_std)
     preds = (test_arr > threshold).astype(int)
     percentiles = compute_empirical_percentiles(test_arr, val_arr)
 
@@ -210,9 +226,12 @@ def evaluate_predictions(
             "supervised": False,
             "has_labels": False,
             "sigma": float(sigma),
+            "alpha": float(alpha) if alpha is not None else None,
             "val_mean": val_mean,
             "val_std": val_std,
             "threshold": threshold,
+            "p_values": p_values,
+            "normalized_scores": normalized_scores,
             "preds": preds,
             "percentiles": percentiles,
             "score_summary": score_summary,
@@ -275,10 +294,13 @@ def evaluate_predictions(
         "supervised": has_anomaly,
         "has_labels": True,
         "sigma": float(sigma),
+        "alpha": float(alpha) if alpha is not None else None,
         "val_mean": val_mean,
         "val_std": val_std,
         "threshold": threshold,
         "preds": preds,
+        "p_values": p_values,
+        "normalized_scores": normalized_scores,
         "percentiles": percentiles,
         "score_summary": score_summary,
         "top_anomalies": top_anomalies,
@@ -426,6 +448,7 @@ def run_full_evaluation(
     processed_dir: str | None = None,
     profile: DatasetProfile | None = None,
     f_beta: float = 2.0,
+    alpha: float | None = None,
     decision_mode: str = "sigma",
     enable_rule_escalation: bool = True,
     top_k: int = 3,
@@ -450,7 +473,7 @@ def run_full_evaluation(
     if resolved_profile is None and isinstance(meta.get("profile"), dict):
         resolved_profile = DatasetProfile.from_dict(meta["profile"])
 
-    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma, f_beta=f_beta)
+    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma, f_beta=f_beta, alpha=alpha)
     scaler = load_scaler(processed_dir) if processed_dir else None
     feature_rows = build_feature_rows_from_scaled(
         eval_bundle["test_last_inputs"],

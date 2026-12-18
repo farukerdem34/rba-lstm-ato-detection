@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
 from core.registry import allocate_version_dir, commit_version, compute_meta_hash
+from core.scoring import FeatureEqualizer, OneOfNScoreModel, ScoreNormalizer
 
 
 def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> dict[str, np.ndarray]:
@@ -231,9 +232,18 @@ def train_model(
 
     torch.save(best_state_dict, os.path.join(version_dir, "best_model.pt"))
     np.save(os.path.join(version_dir, "val_errors.npy"), best_val_errors)
+    stats_payload: dict[str, np.ndarray] = {}
     if best_val_last_residuals is not None:
         maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
-        np.savez(os.path.join(version_dir, "val_error_stats.npz"), **maha_stats)
+        stats_payload.update(maha_stats)
+        equalizer = FeatureEqualizer().fit(best_val_last_residuals ** 2)
+        stats_payload["val_feat_log_mean"] = equalizer.val_feat_log_mean
+        stats_payload["val_feat_log_std"] = equalizer.val_feat_log_std
+    if stats_payload:
+        np.savez(os.path.join(version_dir, "val_error_stats.npz"), **stats_payload)
+
+    one_of_n_model = OneOfNScoreModel().fit(best_val_errors)
+    score_normalizer = ScoreNormalizer().fit(best_val_errors)
 
     train_config = {
         "version_id": version_id,
@@ -261,6 +271,8 @@ def train_model(
         "stopped_early": stopped_early,
         "best_val_loss": best_val_loss,
         "history": history,
+        "one_of_n_model": one_of_n_model.to_dict(),
+        "score_normalizer": score_normalizer.to_dict(),
     }
     with open(os.path.join(version_dir, "model_config.json"), "w", encoding="utf-8") as f:
         json.dump(train_config, f, indent=2)
