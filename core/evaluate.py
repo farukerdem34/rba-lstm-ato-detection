@@ -499,6 +499,8 @@ def run_full_evaluation(
         scaler=scaler,
         top_k=top_k,
         lang=lang,
+        val_feat_log_mean=eval_bundle.get("val_feat_log_mean"),
+        val_feat_log_std=eval_bundle.get("val_feat_log_std"),
     )
 
     metrics["decisions"] = decisions

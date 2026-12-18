@@ -1825,6 +1825,20 @@ class StreamingDetector:
             self._recalibrate_baseline()
 
         inference_ms = (time.perf_counter() - t0) * 1000.0
+        norm_score: float | None = None
+        if phase == "MONITORING":
+            try:
+                from core.scoring import ScoreNormalizer, piecewise_raw_score
+
+                ref_errs = self._active_error_buffer(effective_mode)
+                if len(ref_errs) >= 5:
+                    if not hasattr(self, "_score_normalizer") or self._score_normalizer is None:
+                        self._score_normalizer = ScoreNormalizer().fit(np.asarray(ref_errs, dtype=np.float64))
+                    raw_s = piecewise_raw_score(float(np.log(max(1e-12, 1.0 - min(0.999999, percentile)))))
+                    norm_score = float(self._score_normalizer.normalize_one(raw_s))
+            except Exception:
+                norm_score = None
+
         alert = SIEMAlert(
             event=event,
             event_index=self._event_counter,
@@ -1844,6 +1858,7 @@ class StreamingDetector:
             phase=phase,
             model_updated=model_updated,
             train_loss=train_loss,
+            normalized_score=norm_score,
         )
         self._event_counter += 1
         return alert
