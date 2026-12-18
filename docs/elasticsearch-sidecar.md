@@ -24,3 +24,9 @@ curl http://localhost:8080/health
 > - [ ] Verify `--ensure-template` creates `rba-lstm-alerts-policy` and `rba-lstm-alerts-template`.
 > - [ ] Run `deploy/scripts/seed_sample_events.py` and confirm alerts appear in `rba-lstm-alerts` and Kibana (`deploy/kibana/dashboard.ndjson`, `deploy/kibana/detection-rule.json`).
 > - [ ] Send `POST /feedback` for an alert and verify `rba_lstm_feedback_total` increments on `/metrics`.
+
+
+## Strict ECS Schema Alignment & Kibana Dynamic Mapping
+- **Strict Mapping Alignment (`deploy/elasticsearch/index-template.json`)**: Explicitly maps `anomaly_engine.top_reasons` (`feature`, `sq_error`, `share_pct`, `raw_value`, `reason`, `equalized_z`, `feature_influence`), `result_type` (`record` | `bucket` | `influencer`), `normalized_score`, `suppressed`, `suppressed_by`, `annotations`, `influencers`, `bucket_start`, `bucket_end`, and `record_count` under `"dynamic": "strict"`.
+- **Dynamic Kibana Severity (`deploy/kibana/detection-rule.json`)**: Uses `risk_score_mapping` (`event.risk_score`) and `severity_mapping` (`anomaly_engine.tier`: `ALERT` -> `high`, `BLOCK` -> `critical`).
+- **Bucket Rollup (`BucketRollupAggregator`)**: Optional `enable_bucket_rollup` in `ElasticsearchAlertSink` rolls up `record` alerts into `bucket` and `influencer` ECS documents.

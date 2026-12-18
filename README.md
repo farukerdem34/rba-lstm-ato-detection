@@ -48,3 +48,10 @@ Detailed guides live in the `docs/` directory:
 - [**CLI Reference**](docs/cli-reference.md) — Command and flag documentation for `profile`, `pipeline`, `extract`, `synthetic`, `preprocess`, `train`, `evaluate`, `model`, `benchmark`, and `simulate`.
 - [**Benchmarks & Drift Study**](docs/benchmarks.md) — Latency/throughput (p50/p95/p99, EPS), per-scenario eval, and behavioral drift study.
 - [**Streamlit Application**](docs/streamlit-app.md) — Guided 6-step Data Pipeline, Model & Analysis, live SIEM Simulation, bilingual tooltips, and interactive CLI tip bubbles.
+
+
+## Recent Elastic ML-Inspired Upgrades
+- **Causal Features**: IPv6 `/32` subnetting, time-decayed Welford + relative CV floor, Dirichlet-Multinomial `cat_surprisal_*`, and 2x24 Von Mises `causal_tod_surprisal`.
+- **Probabilistic Scoring & Calibration**: `OneOfNScoreModel` (`p_values`), 4-ceiling `0–100` `ScoreNormalizer`, `aggregate_two_signal`, and `FeatureEqualizer`.
+- **Adaptive SIEM Streaming**: `UndoableChangePointDetector`, `MultiEventPersistenceTracker`, continuous outlier weight derating, `TimeDecayedStats`, progressive cold-start ceiling, and `PopulationSketchTracker`.
+- **ECS & Decision Engine**: Strict ES mapping fix, `record`/`bucket`/`influencer` hierarchy, bidirectional post-inference rules/annotations, and dynamic Kibana `risk_score_mapping`/`severity_mapping`.

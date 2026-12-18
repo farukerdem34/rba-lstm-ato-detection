@@ -87,3 +87,11 @@ uv run python -m cli simulate \
   --format splunk \
   --output artifacts/alerts_splunk.jsonl
 ```
+
+
+## Adaptive Drift, Persistence & Population Enhancements (`core/siem/drift.py`)
+- **Undoable Change-Point Detection (`UndoableChangePointDetector`)**: Monitors non-`BLOCK`/non-rule-escalated `MONITORING` scores (solving Drift Catch-22) with 5% upper-tail trimming, probation snapshots, and automatic rollback if a hard rule or `false_negative` fires.
+- **Multi-Event Persistence & 2D Streak Model (`MultiEventPersistenceTracker`)**: Geometrically weighted sliding score with lag-1 autocorrelation ($\hat{\rho}$) SE adjustment and a 2D `[duration, mean_excess_z]` Gaussian streak detector to catch slow-and-low attacks.
+- **Continuous Outlier Weight Derating (`compute_outlier_derate_weight`)**: Smoothly down-weights borderline anomalies in online MSE updates and gates anchor promotion (`w_t >= 0.25`).
+- **Time-Decayed Stats & Progressive Cold-Start**: $\Delta t$-based exponential decay (`TimeDecayedStats`) with CV floor and a 3-stage cold-start severity ceiling (`ALLOW` -> `MFA` -> `ALERT` -> `BLOCK`).
+- **Population / Peer-Group Sketch (`PopulationSketchTracker` in `DetectorManager`)**: Fixed-memory Count-Min Sketch + bounded distinct-user tracker for causal password-spray escalation and org-wide ASN shift annotation.

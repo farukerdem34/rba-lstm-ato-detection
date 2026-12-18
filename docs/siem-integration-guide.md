@@ -73,3 +73,8 @@ uv run rba-lstm worker --config deploy/worker.yaml --ensure-template
 ## 7. Extending to Splunk or Custom SIEMs
 
 Implement the `EventSource` and `AlertSink` protocols (`core/siem/adapters.py`) using `EventRecord.from_splunk_dict()` and `SIEMAlert.to_splunk_hec_dict()` (`core/siem/schema.py`). `DetectorManager` and `StreamingDetector` remain unchanged.
+
+
+## Bidirectional Post-Inference Rules & Scheduled Annotations
+- `CustomRuleSpec` (`core/schema.py`, `core/decision.py`) supports `action` (`"escalate" | "suppress" | "cap_tier" | "skip_model_update"`), `max_tier`, and `RuleCondition` operators `in`, `not_in`, and `cidr_match` while preserving `ml_tier`, `suppressed`, and `suppressed_by` for auditability.
+- `AnnotationSpec` supports time-bounded travel, maintenance, and pen-test windows attached to `SIEMAlert.annotations`.

@@ -90,3 +90,11 @@ Ranks squared reconstruction errors at the final timestep of each window to repo
 ## Synthetic Data Generation (`core/sdv_engine.py`, `core/synthetic.py`)
 
 Supports both fast `heuristic` generation and **SDV 2.2** deep generative models (`gaussian_copula`, `ctgan`, `tvae`, `par`) enforcing `FixedCombinations` (Constraint-Augmented Generation) for geo/ASN and device/UA consistency, accompanied by official SDV quality (`Column Shapes` + `Column Pair Trends`) and diagnostic (`Data Validity` + `Structure`) reports.
+
+
+## Elastic ML-Inspired Causal & Probabilistic Enhancements
+- **IPv6-Aware Subnets (`core/features/parsing.py`)**: `extract_ip_subnet` extracts `/16` prefixes for IPv4 and `/32` ISP prefixes for IPv6.
+- **Time-Decayed Welford & Relative CV Floor (`core/features/engine.py`, `core/preprocess.py`)**: Exponentially decayed Welford Z-scores (`decay_half_life_sec = 30d`) with a relative variance floor `max(1e-3, 1e-4 * abs(mu))` (`MINIMUM_COEFFICIENT_OF_VARIATION = 1e-4`).
+- **Dirichlet-Multinomial Categorical Surprisal (`core/features/engine.py`)**: Lazy $O(1)$ time-decayed counts emit strictly causal `cat_surprisal_<key>` with symmetric prior $\alpha_0 = 0.5$.
+- **Multimodal Circular Time-of-Day Density (`core/features/engine.py`)**: $2 \times 24$ (weekday/weekend) decayed histogram with Von Mises kernel density ($\kappa = 4.0$) emitting `causal_tod_surprisal`.
+- **Bayesian `OneOfNScoreModel` & `ScoreNormalizer` (`core/scoring.py`)**: BIC-weighted mixture of Conjugate Log-Normal (Student-$t$), Shifted Gamma, and 2-component Log-GMM (`n_val >= 24`) for calibrated upper-tail `p_values`, paired with Elastic's 3-piecewise raw score and 4-ceiling `0–100` `ScoreNormalizer` plus `FeatureEqualizer` (`equalized_z`, `feature_influence`).
