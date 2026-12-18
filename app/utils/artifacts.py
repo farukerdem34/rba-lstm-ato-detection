@@ -1,9 +1,10 @@
-"""Thin Streamlit-cached wrappers around core artifact and evaluation functions."""
+"""Thin Streamlit-cached wrappers around PipelineManager and core evaluation functions."""
 
 from __future__ import annotations
 
 import json
 import os
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -12,22 +13,19 @@ import streamlit as st
 
 from app.utils.i18n import (
     format_explanation_summary_localized,
+    get_lang,
     t,
     translate_rule_text,
 )
 from core.artifacts import (
-    DEFAULT_DATA_DIR,
-    DEFAULT_LOCAL_CSV,
-    DEFAULT_MODEL_DIR,
-    DEFAULT_PROCESSED_DIR,
-    artifact_dirs_for_parquet,
+    DEFAULT_ARTIFACTS_ROOT,
     clear_model_artifacts,
-    detect_local_csv,
-    discover_parquet_files,
+    discover_dataset_ids,
+    discover_entity_slugs,
+    entity_workspace,
     has_model_artifacts,
     has_processed_artifacts,
     has_siem_artifacts,
-    siem_dir_for_parquet,
 )
 from core.evaluate import (
     align_test_window_context,
@@ -35,41 +33,13 @@ from core.evaluate import (
     compute_test_errors,
     run_full_evaluation,
 )
-from core.extract import list_all_user_ids, list_candidate_users
+from core.pipeline import PipelineManager
 from core.preprocess import build_features
+from core.schema import DatasetProfile
 
 
-@st.cache_data(show_spinner=False)
-def load_candidate_users(
-    csv_path: str,
-    min_logins: int = 100,
-    top_k: int | None = 10,
-) -> pd.DataFrame:
-    """Scan RBA CSV for ATO-containing candidate users and cache the result."""
-    return list_candidate_users(csv_path, min_logins=min_logins, top_k=top_k).to_pandas()
-
-
-@st.cache_data(show_spinner=False)
-def load_all_user_ids(csv_path: str) -> np.ndarray:
-    """Scan RBA CSV for all unique User IDs and cache them as a compact int64 array."""
-    return list_all_user_ids(csv_path).to_numpy()
-
-
-@st.cache_data(show_spinner=False)
-def load_user_parquet(parquet_path: str) -> pl.DataFrame:
-    """Load a single-user Parquet file."""
-    return pl.read_parquet(parquet_path)
-
-
-@st.cache_data(show_spinner=False)
-def load_engineered_features(
-    parquet_path: str,
-    fail_window: int = 5,
-    fast_switch_sec: int = 7200,
-) -> pl.DataFrame:
-    """Load a user Parquet file and compute causal behavioral features."""
-    raw_df = pl.read_parquet(parquet_path)
-    return build_features(raw_df, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
+def get_pipeline_manager(root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> PipelineManager:
+    return PipelineManager(root_dir=root_dir)
 
 
 def _file_mtime(path: str) -> float:
@@ -77,26 +47,93 @@ def _file_mtime(path: str) -> float:
 
 
 @st.cache_data(show_spinner=False)
-def _load_processed_meta_cached(processed_dir: str, mtime: float) -> dict:
+def _load_profile_cached(dataset_id: str, root_dir: str, mtime: float) -> dict[str, Any]:
+    _ = mtime
+    return PipelineManager(root_dir=root_dir).load_profile(dataset_id).to_dict()
+
+
+def load_dataset_profile(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> DatasetProfile:
+    from core.artifacts import dataset_profile_path
+
+    p_path = dataset_profile_path(dataset_id, root_dir)
+    return DatasetProfile.from_dict(_load_profile_cached(dataset_id, root_dir, _file_mtime(p_path)))
+
+
+@st.cache_data(show_spinner=False)
+def load_candidate_entities(
+    dataset_id: str,
+    root_dir: str = DEFAULT_ARTIFACTS_ROOT,
+    min_events: int = 20,
+    top_k: int | None = 50,
+    require_positive_label: bool = False,
+) -> pd.DataFrame:
+    mgr = PipelineManager(root_dir=root_dir)
+    return mgr.list_entities(
+        dataset_id,
+        min_events=min_events,
+        top_k=top_k,
+        require_positive_label=require_positive_label,
+    ).to_pandas()
+
+
+@st.cache_data(show_spinner=False)
+def _load_entity_parquet_cached(parquet_path: str, mtime: float) -> pl.DataFrame:
+    _ = mtime
+    return pl.read_parquet(parquet_path)
+
+
+def load_entity_parquet(parquet_path: str) -> pl.DataFrame:
+    return _load_entity_parquet_cached(parquet_path, _file_mtime(parquet_path))
+
+
+@st.cache_data(show_spinner=False)
+def _load_engineered_features_cached(
+    parquet_path: str,
+    profile_json: str,
+    fail_window: int,
+    fast_switch_sec: int,
+    mtime: float,
+) -> tuple[pl.DataFrame, list[str], list[str]]:
+    _ = mtime
+    prof = DatasetProfile.from_dict(json.loads(profile_json))
+    raw_df = pl.read_parquet(parquet_path)
+    return build_features(raw_df, prof, fail_window=fail_window, fast_switch_sec=fast_switch_sec)
+
+
+def load_engineered_features(
+    parquet_path: str,
+    profile: DatasetProfile,
+    fail_window: int = 5,
+    fast_switch_sec: int = 7200,
+) -> tuple[pl.DataFrame, list[str], list[str]]:
+    return _load_engineered_features_cached(
+        parquet_path,
+        json.dumps(profile.to_dict(), sort_keys=True),
+        fail_window,
+        fast_switch_sec,
+        _file_mtime(parquet_path),
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _load_processed_meta_cached(processed_dir: str, mtime: float) -> dict[str, Any]:
     _ = mtime
     with open(os.path.join(processed_dir, "meta.json"), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def load_processed_meta(processed_dir: str = DEFAULT_PROCESSED_DIR) -> dict:
-    """Load preprocessing metadata JSON (invalidates automatically when meta.json changes)."""
+def load_processed_meta(processed_dir: str) -> dict[str, Any]:
     return _load_processed_meta_cached(processed_dir, _file_mtime(os.path.join(processed_dir, "meta.json")))
 
 
 @st.cache_data(show_spinner=False)
-def _load_model_config_cached(model_dir: str, mtime: float) -> dict:
+def _load_model_config_cached(model_dir: str, mtime: float) -> dict[str, Any]:
     _ = mtime
     with open(os.path.join(model_dir, "model_config.json"), "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def load_model_config(model_dir: str = DEFAULT_MODEL_DIR) -> dict:
-    """Load model training configuration and loss history (invalidates on disk update)."""
+def load_model_config(model_dir: str) -> dict[str, Any]:
     return _load_model_config_cached(model_dir, _file_mtime(os.path.join(model_dir, "model_config.json")))
 
 
@@ -108,7 +145,7 @@ def _load_evaluation_bundle_cached(
     scoring_mode: str,
     meta_mtime: float,
     model_mtime: float,
-) -> dict:
+) -> dict[str, Any]:
     _ = (meta_mtime, model_mtime)
     return compute_test_errors(
         data_dir=processed_dir,
@@ -119,12 +156,11 @@ def _load_evaluation_bundle_cached(
 
 
 def load_evaluation_bundle(
-    processed_dir: str = DEFAULT_PROCESSED_DIR,
-    model_dir: str = DEFAULT_MODEL_DIR,
+    processed_dir: str,
+    model_dir: str,
     batch_size: int = 32,
     scoring_mode: str = "mse",
-) -> dict:
-    """Run model inference on test windows and cache anomaly scores (invalidates on CLI retrain)."""
+) -> dict[str, Any]:
     return _load_evaluation_bundle_cached(
         processed_dir,
         model_dir,
@@ -136,21 +172,25 @@ def load_evaluation_bundle(
 
 
 def build_test_window_table(
-    eval_bundle: dict,
+    eval_bundle: dict[str, Any],
     sigma: float,
     *,
     processed_dir: str | None = None,
+    profile: DatasetProfile | None = None,
     decision_mode: str = "sigma",
     enable_rule_escalation: bool = True,
-) -> tuple[pd.DataFrame, dict]:
-    """Format core evaluation results, localized explanations, and aligned session context for UI display."""
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Format adaptive supervised/unsupervised evaluation results and context columns for UI display."""
+    lang = get_lang()
     metrics = run_full_evaluation(
         eval_bundle,
         sigma=sigma,
         processed_dir=processed_dir,
+        profile=profile,
         decision_mode=decision_mode,
         enable_rule_escalation=enable_rule_escalation,
         top_k=3,
+        lang=lang,
     )
     test_errors = eval_bundle["test_errors"]
     y_test = eval_bundle["y_test"]
@@ -159,39 +199,48 @@ def build_test_window_table(
     percentiles = metrics["percentiles"]
     decisions = metrics["decisions"]
     explanations = metrics["explanations"]
+    has_labels = bool(metrics["has_labels"])
 
-    reason_summaries = []
+    rule_label_map = {r.rule_id: r.label for r in (profile.rules if profile is not None else ())}
+    reason_summaries: list[str] = []
     for dec, reasons in zip(decisions, explanations):
         summary = format_explanation_summary_localized(reasons, max_items=3)
         if dec["triggered_rules"]:
-            localized_rules = [translate_rule_text(r) for r in dec["triggered_rules"]]
+            localized_rules = [rule_label_map.get(r, translate_rule_text(r)) for r in dec["triggered_rules"]]
             summary = f"{summary} | {'; '.join(localized_rules)}"
         reason_summaries.append(summary)
 
     n_windows = len(test_errors)
+    if has_labels:
+        status_arr = np.where(
+            y_test == 1,
+            "Anomaly",
+            np.where(test_errors > threshold, "False alarm", "Normal"),
+        )
+    else:
+        status_arr = np.where(test_errors > threshold, "Flagged", "Normal")
+
     window_df = pd.DataFrame(
         {
             "window_idx": np.arange(n_windows, dtype=int),
             "score": np.round(test_errors, 6),
             "percentile_pct": np.round(percentiles * 100.0, 1),
-            "rba_tier": [d["tier"] for d in decisions],
+            "tier": [d["tier"] for d in decisions],
             "rule_escalated": [d["escalated"] for d in decisions],
-            "is_ato": y_test.astype(int),
+            "label": y_test.astype(int),
             "flagged": (test_errors > threshold).astype(int),
-            "status": np.where(
-                y_test == 1,
-                "ATO",
-                np.where(test_errors > threshold, "False alarm", "Normal"),
-            ),
+            "status": status_arr,
             "top_reasons": reason_summaries,
         }
     )
 
     input_parquet = meta.get("input_parquet")
-    raw_df = load_user_parquet(input_parquet) if input_parquet and os.path.isfile(input_parquet) else None
-    ctx_pd = align_test_window_context(meta, n_windows, raw_df=raw_df)
+    raw_df = load_entity_parquet(input_parquet) if input_parquet and os.path.isfile(input_parquet) else None
+    ctx_pd = align_test_window_context(meta, n_windows, profile=profile, raw_df=raw_df)
     if ctx_pd is not None:
-        window_df = pd.concat([window_df, ctx_pd], axis=1)
+        new_cols = [c for c in ctx_pd.columns if c not in window_df.columns]
+        if new_cols:
+            window_df = pd.concat([window_df, ctx_pd[new_cols]], axis=1)
 
     return window_df, metrics
 
@@ -204,7 +253,6 @@ def compute_sigma_sweep(
     sampling: str = "linear",
     sigma_max: float = 20.0,
 ) -> pd.DataFrame:
-    """Format core threshold sensitivity rows with localized detection status."""
     raw_rows = compute_sigma_sweep_rows(
         test_errors,
         val_errors,
@@ -230,10 +278,11 @@ def compute_sigma_sweep(
 
 
 def clear_artifact_caches() -> None:
-    """Clear artifact caches after generating new parquets, tensors, or models."""
     for fn in (
-        load_user_parquet,
-        load_engineered_features,
+        _load_profile_cached,
+        load_candidate_entities,
+        _load_entity_parquet_cached,
+        _load_engineered_features_cached,
         _load_processed_meta_cached,
         _load_model_config_cached,
         _load_evaluation_bundle_cached,
@@ -242,26 +291,23 @@ def clear_artifact_caches() -> None:
 
 
 __all__ = [
-    "DEFAULT_DATA_DIR",
-    "DEFAULT_LOCAL_CSV",
-    "DEFAULT_MODEL_DIR",
-    "DEFAULT_PROCESSED_DIR",
-    "artifact_dirs_for_parquet",
+    "DEFAULT_ARTIFACTS_ROOT",
     "build_test_window_table",
     "clear_artifact_caches",
     "clear_model_artifacts",
     "compute_sigma_sweep",
-    "detect_local_csv",
-    "discover_parquet_files",
+    "discover_dataset_ids",
+    "discover_entity_slugs",
+    "entity_workspace",
+    "get_pipeline_manager",
     "has_model_artifacts",
     "has_processed_artifacts",
     "has_siem_artifacts",
-    "load_all_user_ids",
-    "load_candidate_users",
+    "load_candidate_entities",
+    "load_dataset_profile",
     "load_engineered_features",
+    "load_entity_parquet",
     "load_evaluation_bundle",
     "load_model_config",
     "load_processed_meta",
-    "load_user_parquet",
-    "siem_dir_for_parquet",
 ]

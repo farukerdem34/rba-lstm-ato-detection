@@ -30,19 +30,22 @@ from app.utils.i18n import (
     translate_rule_text,
     translate_tier_label,
 )
-from app.utils.ui import card_header, render_kpi_metrics
+from app.utils.ui import card_header, format_cli_command, render_cli_tip, render_kpi_metrics
 from core.autotune import find_optimal_sigma
 from core.evaluate import ModelCompatibilityError
+from core.schema import DatasetProfile
 
 _STATUS_LABEL_KEYS = {
-    "ATO": "common.status_ato",
+    "Anomaly": "common.status_ato",
     "False alarm": "common.status_false_alarm",
+    "Flagged": "common.status_false_alarm",
     "Normal": "common.status_normal",
 }
 
 
 def render_evaluation_section(
     selected_parquet: str,
+    profile: DatasetProfile,
     processed_dir: str,
     model_dir: str,
 ) -> None:
@@ -75,6 +78,7 @@ def render_evaluation_section(
             format_func=lambda k: t(f"studio.view_{k}"),
             required=True,
             label_visibility="collapsed",
+            help=TERMS["analysis_view"],
             key="studio_analysis_view",
         )
 
@@ -104,7 +108,7 @@ def render_evaluation_section(
                 t("studio.rule_escalation_label"),
                 value=True,
                 key="studio_rule_escalation",
-                help=TERMS["rba_decision"],
+                help=TERMS["rule_escalation"],
             )
 
         if not has_maha:
@@ -137,12 +141,51 @@ def render_evaluation_section(
                 key="studio_sigma_slider",
             )
             st.session_state.sigma = sigma
+
+        eval_cmd_parts = [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "cli",
+            "evaluate",
+            "--data-dir",
+            processed_dir,
+            "--model-dir",
+            model_dir,
+            "--sigma",
+            f"{float(sigma):.1f}",
+            "--scoring-mode",
+            str(scoring_mode),
+            "--decision-mode",
+            str(decision_mode),
+            "--no-show",
+        ]
+        if not enable_rule_escalation:
+            eval_cmd_parts.append("--no-rule-escalation")
+        render_cli_tip(
+            format_cli_command(eval_cmd_parts),
+            note=t("cli_tip.evaluate_note"),
+            container=controls,
+        )
         with btn_col:
             with st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center"):
-                with st.popover(t("studio.threshold_bounds_btn"), icon=":material/tune:"):
+                with st.popover(
+                    t("studio.threshold_bounds_btn"),
+                    icon=":material/tune:",
+                    help=TERMS["threshold_bounds_popover"],
+                ):
+                    has_test_labels = any(int(v) >= 0 for v in eval_bundle["y_test"])
+                    sigma_methods = (
+                        ["validation_quantile", "test_far_constrained"]
+                        if has_test_labels
+                        else ["validation_quantile"]
+                    )
+                    if st.session_state.get("bound_sigma_method") not in sigma_methods:
+                        st.session_state["bound_sigma_method"] = "validation_quantile"
                     s_method = st.segmented_control(
                         t("studio.sigma_method_label"),
-                        options=["validation_quantile", "test_far_constrained"],
+                        options=sigma_methods,
                         default="validation_quantile",
                         format_func=lambda k: (
                             t("studio.sigma_method_val")
@@ -150,6 +193,7 @@ def render_evaluation_section(
                             else t("studio.sigma_method_test")
                         ),
                         required=True,
+                        help=TERMS["auto_sigma"],
                         key="bound_sigma_method",
                     )
                     s_bounds = st.slider(
@@ -158,6 +202,7 @@ def render_evaluation_section(
                         max_value=20.0,
                         value=(1.0, 15.0),
                         step=0.1,
+                        help=TERMS["sigma_range"],
                         key="bound_sigma_range",
                     )
                     s_target_far = st.slider(
@@ -166,6 +211,7 @@ def render_evaluation_section(
                         max_value=20.0,
                         value=5.0,
                         step=0.5,
+                        help=TERMS["target_far"],
                         key="bound_sigma_far",
                     )
                 auto_sigma_clicked = st.button(
@@ -219,6 +265,7 @@ def render_evaluation_section(
         eval_bundle,
         sigma=sigma,
         processed_dir=processed_dir,
+        profile=profile,
         decision_mode=str(decision_mode),
         enable_rule_escalation=bool(enable_rule_escalation),
     )
@@ -247,7 +294,7 @@ def render_evaluation_section(
                 window_df,
                 threshold=metrics["threshold"],
                 sigma=sigma,
-                ato_idx=metrics["ato_idx"],
+                anomaly_idx=metrics["anomaly_idx"],
                 scoring_mode=str(scoring_mode),
                 key="studio_anomaly_timeline",
             )
@@ -260,49 +307,46 @@ def render_evaluation_section(
                     t("studio.ato_summary_caption"),
                     help=TERMS["ato"],
                 )
-                if metrics["ato_idx"] is not None:
-                    ato_row = window_df.loc[window_df["window_idx"] == metrics["ato_idx"]].iloc[0]
-                    ato_dec = metrics["decisions"][metrics["ato_idx"]]
-                    ato_reasons = metrics["explanations"][metrics["ato_idx"]]
-                    ratio = metrics["ato_score"] / max(metrics["val_mean"], 1e-9)
+                top_idx = (
+                    metrics["anomaly_idx"]
+                    if metrics["anomaly_idx"] is not None
+                    else (
+                        metrics["top_anomalies"][0]["window_idx"]
+                        if metrics.get("top_anomalies")
+                        else None
+                    )
+                )
+                if top_idx is not None:
+                    focus_row = window_df.loc[window_df["window_idx"] == top_idx].iloc[0]
+                    focus_dec = metrics["decisions"][top_idx]
+                    focus_reasons = metrics["explanations"][top_idx]
+                    focus_score = float(focus_row["score"])
+                    focus_pct = float(focus_row["percentile_pct"])
+                    ratio = focus_score / max(metrics["val_mean"], 1e-9)
                     score_label = (
                         t("studio.score_label_maha")
                         if scoring_mode == "mahalanobis"
                         else t("studio.score_label_mse")
                     )
                     summary_rows = [
-                        (t("studio.row_ato_idx"), str(metrics["ato_idx"])),
-                        (score_label, f"{metrics['ato_score']:.5f}"),
-                        (
-                            t("studio.row_anomaly_pct"),
-                            format_pct(metrics["ato_percentile"] * 100.0, decimals=1),
-                        ),
+                        (t("studio.row_ato_idx"), str(top_idx)),
+                        (score_label, f"{focus_score:.5f}"),
+                        (t("studio.row_anomaly_pct"), format_pct(focus_pct, decimals=1)),
                         (t("studio.row_val_ratio"), f"{ratio:.2f}×"),
-                        (t("studio.row_rank"), f"{metrics['rank']} / {metrics['total_windows']}"),
                         (
                             t("studio.row_rba_decision"),
-                            f"{translate_tier_label(ato_dec['tier'])} (ML: {ato_dec['ml_tier']})",
-                        ),
-                        (
-                            t("studio.row_threshold_decision"),
-                            t("studio.threshold_alert_triggered")
-                            if metrics["detected"]
-                            else t("studio.threshold_missed"),
+                            f"{translate_tier_label(focus_dec['tier'])} (ML: {focus_dec['ml_tier']})",
                         ),
                     ]
-                    if ato_dec["triggered_rules"]:
-                        localized_rules = [translate_rule_text(r) for r in ato_dec["triggered_rules"]]
+                    if metrics["rank"] is not None:
+                        summary_rows.append((t("studio.row_rank"), f"{metrics['rank']} / {metrics['total_windows']}"))
+                    if focus_dec["triggered_rules"]:
+                        rule_map = {r.rule_id: r.label for r in profile.rules}
+                        localized_rules = [rule_map.get(r, translate_rule_text(r)) for r in focus_dec["triggered_rules"]]
                         summary_rows.append((t("studio.row_triggered_rules"), "; ".join(localized_rules)))
-                    for col_name, label_key in (
-                        ("Login Timestamp", "studio.ctx_timestamp"),
-                        ("Country", "studio.ctx_country"),
-                        ("City", "studio.ctx_city"),
-                        ("ASN", "studio.ctx_asn"),
-                        ("Device Type", "studio.ctx_device"),
-                        ("Is Attack IP", "studio.ctx_attack_ip"),
-                    ):
-                        if col_name in ato_row.index:
-                            summary_rows.append((t(label_key), str(ato_row[col_name])))
+                    for col_name in profile.effective_context_cols():
+                        if col_name in focus_row.index:
+                            summary_rows.append((col_name, str(focus_row[col_name])))
 
                     st.table(
                         pd.DataFrame(
@@ -320,7 +364,7 @@ def render_evaluation_section(
                                     r["feature"],
                                     format_pct(float(r["share_pct"]), decimals=1),
                                 )
-                                for r in ato_reasons
+                                for r in focus_reasons
                             ],
                             columns=[
                                 t("studio.table_col_explanation"),
@@ -405,6 +449,7 @@ def render_evaluation_section(
                     format_func=lambda v: t("studio.sweep_linear") if v == "linear" else t("studio.sweep_log"),
                     required=True,
                     label_visibility="collapsed",
+                    help=TERMS["sweep_sampling"],
                     key="studio_sweep_sampling",
                 )
                 sweep_df = compute_sigma_sweep(
@@ -437,15 +482,18 @@ def render_evaluation_section(
                 ),
                 required=True,
                 label_visibility="collapsed",
+                help=TERMS["table_sort_mode"],
                 key="studio_sort_mode",
             )
+            status_opts = ["Anomaly", "False alarm", "Normal"] if metrics["has_labels"] else ["Flagged", "Normal"]
+            default_statuses = ["Anomaly", "False alarm"] if metrics["has_labels"] else ["Flagged", "Normal"]
             f_col1, f_col2 = st.columns(2)
             with f_col1:
                 selected_statuses = st.pills(
                     t("studio.filter_status_label"),
-                    options=["ATO", "False alarm", "Normal"],
-                    default=["ATO", "False alarm"],
-                    format_func=lambda s: t(_STATUS_LABEL_KEYS[s]),
+                    options=status_opts,
+                    default=default_statuses,
+                    format_func=lambda s: t(_STATUS_LABEL_KEYS.get(s, s)),
                     selection_mode="multi",
                     help=TERMS["ato"],
                     key="studio_status_pills",
@@ -462,7 +510,7 @@ def render_evaluation_section(
 
             filtered_df = window_df[
                 window_df["status"].isin(selected_statuses)
-                & window_df["rba_tier"].isin(selected_tiers)
+                & window_df["tier"].isin(selected_tiers)
             ]
 
             if sort_mode == "score_desc":
@@ -474,6 +522,21 @@ def render_evaluation_section(
                 filtered_df,
                 hide_index=True,
                 height=380,
+                column_config={
+                    "window_idx": st.column_config.NumberColumn("window_idx", help=TERMS["col_window_idx"]),
+                    "score": st.column_config.NumberColumn("score", help=TERMS["col_score"]),
+                    "percentile_pct": st.column_config.NumberColumn(
+                        "percentile_pct", help=TERMS["anomaly_percentile"]
+                    ),
+                    "tier": st.column_config.TextColumn("tier", help=TERMS["rba_decision"]),
+                    "rule_escalated": st.column_config.CheckboxColumn(
+                        "rule_escalated", help=TERMS["col_rule_escalated"]
+                    ),
+                    "label": st.column_config.NumberColumn("label", help=TERMS["col_label"]),
+                    "flagged": st.column_config.NumberColumn("flagged", help=TERMS["col_flagged"]),
+                    "status": st.column_config.TextColumn("status", help=TERMS["col_status"]),
+                    "top_reasons": st.column_config.TextColumn("top_reasons", help=TERMS["explainability"]),
+                },
                 alt=t("studio.windows_table_alt"),
             )
 
@@ -484,5 +547,6 @@ def render_evaluation_section(
                 file_name=f"rba_lstm_test_windows_sigma_{sigma:.1f}.csv",
                 mime="text/csv",
                 icon=":material/download:",
+                help=TERMS["download_csv"],
             )
 

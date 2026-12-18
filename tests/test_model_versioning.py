@@ -19,15 +19,18 @@ from core.registry import (
     prune_versions,
     rollback_model,
 )
-from core.synthetic import generate_synthetic_user
+from core.presets import rba_dataset_profile
+from core.synthetic import generate_synthetic_entity
 from core.train import train_model
 
 
 @pytest.fixture()
 def processed_dir(tmp_path: Path) -> Path:
-    _, parquet_path = generate_synthetic_user(
+    profile = rba_dataset_profile()
+    _, parquet_path, _ = generate_synthetic_entity(
+        profile,
         output_dir=str(tmp_path),
-        num_logins=120,
+        num_events=120,
         scenario="impossible_travel",
         seed=42,
         synthesizer="heuristic",
@@ -35,6 +38,7 @@ def processed_dir(tmp_path: Path) -> Path:
     out = tmp_path / "processed"
     run_preprocessing(
         input_parquet=str(parquet_path),
+        profile=profile,
         output_dir=str(out),
         seq_len=5,
         test_buffer=10,

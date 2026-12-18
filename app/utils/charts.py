@@ -13,12 +13,12 @@ def render_anomaly_timeline(
     window_df: pd.DataFrame,
     threshold: float,
     sigma: float,
-    ato_idx: int | None = None,
+    anomaly_idx: int | None = None,
     scoring_mode: str = "mse",
     height: int = 380,
     key: str = "anomaly_timeline",
 ) -> None:
-    """Render test-set anomaly scores with threshold and ATO highlight."""
+    """Render test-set anomaly scores with threshold and top labeled anomaly highlight."""
     score_col = "score" if "score" in window_df.columns else "mse"
     is_maha = scoring_mode.lower() == "mahalanobis"
     series_name = t("charts.mahalanobis_distance") if is_maha else t("charts.reconstruction_mse")
@@ -44,17 +44,17 @@ def render_anomaly_timeline(
         },
     }
 
-    if ato_idx is not None and 0 <= ato_idx < len(chart_df):
-        ato_val = float(chart_df.loc[chart_df["window_idx"] == ato_idx, score_col].iloc[0])
+    if anomaly_idx is not None and 0 <= anomaly_idx < len(chart_df):
+        anom_val = float(chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col].iloc[0])
         series_item["markPoint"] = {
             "symbol": "pin",
             "symbolSize": 46,
             "itemStyle": {"color": "#DC2626"},
             "data": [
                 {
-                    "name": "ATO",
-                    "coord": [str(ato_idx), ato_val],
-                    "value": "ATO",
+                    "name": "Anomaly",
+                    "coord": [str(anomaly_idx), anom_val],
+                    "value": "ANOM",
                 }
             ],
         }
@@ -71,7 +71,7 @@ def render_anomaly_timeline(
     }
 
     takeaway = t("charts.timeline_alt", series_name=series_name, sigma=sigma, threshold=threshold) + (
-        t("charts.timeline_alt_ato", ato_idx=ato_idx) if ato_idx is not None else ""
+        t("charts.timeline_alt_ato", ato_idx=anomaly_idx) if anomaly_idx is not None else ""
     )
     st.echarts_chart(option, height=height, key=key, alt=takeaway)
 
@@ -244,43 +244,6 @@ def render_sigma_sensitivity(
     )
 
 
-def render_split_breakdown(
-    train_rows: int,
-    val_rows: int,
-    test_rows: int,
-    height: int = 160,
-    key: str = "split_breakdown",
-) -> None:
-    """Render chronological Train / Val / Test split sizes as a horizontal bar chart."""
-    df = pd.DataFrame(
-        {
-            "split": [t("charts.split_train"), t("charts.split_val"), t("charts.split_test")],
-            "sessions": [train_rows, val_rows, test_rows],
-        }
-    )
-    option = {
-        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
-        "grid": {"left": 140, "right": 32, "top": 12, "bottom": 28},
-        "dataset": {"source": df},
-        "xAxis": {"type": "value", "name": t("charts.session_axis")},
-        "yAxis": {"type": "category", "inverse": True},
-        "series": [
-            {
-                "type": "bar",
-                "name": t("charts.session_count_series"),
-                "encode": {"x": "sessions", "y": "split"},
-                "label": {"show": True, "position": "right"},
-            }
-        ],
-    }
-    st.echarts_chart(
-        option,
-        height=height,
-        key=key,
-        alt=t("charts.split_breakdown_alt", train=train_rows, val=val_rows, test=test_rows),
-    )
-
-
 def render_siem_live_timeline(
     stream_df: pd.DataFrame,
     thresholds: dict[str, float],
@@ -298,7 +261,7 @@ def render_siem_live_timeline(
 
     cols = ["event_idx", "score", "tier", "source"]
     has_thr_col = adaptive_threshold and "threshold" in stream_df.columns
-    has_outcome_col = "outcome" in stream_df.columns
+    has_outcome_col = "outcome" in stream_df.columns and bool((stream_df["outcome"] != "").any())
     if has_thr_col:
         cols.append("threshold")
     if has_outcome_col:
@@ -350,6 +313,58 @@ def render_siem_live_timeline(
     if has_outcome_col:
         tooltip_fields.append("outcome")
 
+    mark_areas: list[list[dict]] = []
+    mfa_thr = thresholds.get("MFA")
+    alert_thr = thresholds.get("ALERT")
+    block_thr = thresholds.get("BLOCK")
+    if (
+        mfa_thr is not None
+        and alert_thr is not None
+        and block_thr is not None
+        and np.isfinite(mfa_thr)
+        and np.isfinite(alert_thr)
+        and np.isfinite(block_thr)
+        and float(block_thr) > 0.0
+    ):
+        mfa_v = max(floor, float(mfa_thr)) if log_scale else max(0.0, float(mfa_thr))
+        alert_v = max(mfa_v, float(alert_thr))
+        block_v = max(alert_v, float(block_thr))
+        max_score = float(chart_df["score"].max()) if len(chart_df) > 0 else block_v
+        min_score = float(chart_df["score"].min()) if len(chart_df) > 0 else mfa_v
+
+        if log_scale:
+            y_bottom = max(floor, min(min_score, mfa_v) * 0.5)
+            y_top = max(max_score * 1.4, block_v * 1.8)
+        else:
+            y_bottom = 0.0
+            y_top = max(max_score * 1.12, block_v * 1.25)
+
+        zone_specs = [
+            ("ALLOW", y_bottom, mfa_v, "rgba(22, 163, 74, 0.10)", "#15803D"),
+            ("MFA", mfa_v, alert_v, "rgba(217, 119, 6, 0.12)", "#B45309"),
+            ("ALERT", alert_v, block_v, "rgba(220, 38, 38, 0.12)", "#B91C1C"),
+            ("BLOCK", block_v, y_top, "rgba(124, 45, 18, 0.15)", "#7C2D12"),
+        ]
+        for z_name, z_lo, z_hi, fill_rgba, text_color in zone_specs:
+            if z_hi > z_lo:
+                mark_areas.append(
+                    [
+                        {
+                            "name": z_name,
+                            "yAxis": round(z_lo, 6),
+                            "itemStyle": {"color": fill_rgba},
+                            "label": {
+                                "show": True,
+                                "position": "insideRight",
+                                "color": text_color,
+                                "fontSize": 11,
+                                "fontWeight": "bold",
+                            },
+                        },
+                        {"yAxis": round(z_hi, 6)},
+                    ]
+                )
+
     series_item: dict = {
         "type": "line",
         "name": series_name,
@@ -365,6 +380,11 @@ def render_siem_live_timeline(
             "data": mark_lines,
         },
     }
+    if mark_areas:
+        series_item["markArea"] = {
+            "silent": True,
+            "data": mark_areas,
+        }
     if mark_points:
         series_item["markPoint"] = {
             "symbol": "circle",

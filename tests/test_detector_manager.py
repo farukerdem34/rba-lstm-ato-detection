@@ -10,26 +10,33 @@ from pathlib import Path
 
 import torch
 
-from core.siem import DetectorManager, LoginEvent, StreamingDetector
+from core.presets import rba_dataset_profile
+from core.siem import DetectorManager, EventRecord, StreamingDetector
 
+PROFILE = rba_dataset_profile()
 KW = dict(seq_len=4, warmup_events=8, hidden_dim=8, num_layers=1, dropout=0.0)
 T0 = datetime(2024, 1, 1, 8, 0, 0)
 
 
-def _ev(uid: str, i: int, *, ts: datetime | None = None, country: str = "US") -> LoginEvent:
-    return LoginEvent(
-        timestamp=ts or T0 + timedelta(hours=20 * i),
-        user_id=uid,
-        ip_address=f"10.{len(uid)}.0.{1 + i % 3}",
-        country=country,
-        region="CA",
-        city="San Francisco",
-        asn="7922",
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
-        browser="Chrome 120",
-        os_name="Windows 10",
-        device_type="desktop",
-        login_successful=True,
+def _ev(uid: str, i: int, *, ts: datetime | None = None, country: str = "US") -> EventRecord:
+    ts_val = ts or T0 + timedelta(hours=20 * i)
+    return EventRecord.from_row(
+        {
+            "Login Timestamp": ts_val,
+            "User ID": uid,
+            "IP Address": f"10.{len(uid)}.0.{1 + i % 3}",
+            "Country": country,
+            "Region": "CA",
+            "City": "San Francisco",
+            "ASN": "7922",
+            "User Agent String": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
+            "Browser Name and Version": "Chrome 120",
+            "OS Name and Version": "Windows 10",
+            "Device Type": "desktop",
+            "Login Successful": True,
+        },
+        PROFILE,
+        entity_id=uid,
     )
 
 
@@ -40,7 +47,7 @@ def test_full_isolation_matches_standalone_detectors() -> None:
     mgr = DetectorManager(detector_kwargs=KW)
     alerts: dict[str, list] = {u: [] for u in users}
     for ev in stream:
-        alerts[ev.user_id].append(mgr.score_event(ev))
+        alerts[ev.entity_id].append(mgr.score_event(ev))
 
     for u in users:
         ref = StreamingDetector.from_cold_start(**KW)
@@ -100,7 +107,7 @@ def test_concurrent_mixed_and_same_user_events() -> None:
     assert len(alerts) == len(events)
     assert mgr.stats()["total_events"] == len(events)
     for u in users:
-        idx = sorted(a.event_index for a in alerts if a.event.user_id == u)
+        idx = sorted(a.event_index for a in alerts if a.event.entity_id == u)
         assert idx == list(range(per_user))  # no lost / duplicated per-user updates
         assert mgr.get_detector(u).feature_state.total_seen == per_user
 

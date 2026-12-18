@@ -15,35 +15,42 @@ import numpy as np
 import pytest
 import torch
 
+from core.features import CausalStreamState, FeatureEngine
+from core.presets import rba_dataset_profile
 from core.siem import (
     DetectorManager,
-    LoginEvent,
+    EventRecord,
     SQLiteStateStore,
     StateStore,
-    StreamFeatureState,
     StreamingDetector,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+PROFILE = rba_dataset_profile()
 KW = dict(seq_len=5, warmup_events=30, hidden_dim=8, num_layers=1)
 T0 = datetime(2024, 3, 1, 8, 0, 0)
 
 
-def _ev(uid: str, i: int) -> LoginEvent:
+def _ev(uid: str, i: int) -> EventRecord:
     rng = np.random.default_rng(i)
-    return LoginEvent(
-        timestamp=T0 + timedelta(hours=float(6 * i + rng.integers(0, 5))),
-        user_id=uid,
-        ip_address=f"10.0.{i % 2}.{1 + i % 4}",
-        country="US",
-        region="CA",
-        city="San Francisco" if i % 5 else "Oakland",
-        asn="7922",
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
-        browser="Chrome 120",
-        os_name="Windows 10",
-        device_type="desktop" if i % 6 else "mobile",
-        login_successful=bool(i % 9),
+    ts = T0 + timedelta(hours=float(6 * i + rng.integers(0, 5)))
+    return EventRecord.from_row(
+        {
+            "Login Timestamp": ts,
+            "User ID": uid,
+            "IP Address": f"10.0.{i % 2}.{1 + i % 4}",
+            "Country": "US",
+            "Region": "CA",
+            "City": "San Francisco" if i % 5 else "Oakland",
+            "ASN": "7922",
+            "User Agent String": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
+            "Browser Name and Version": "Chrome 120",
+            "OS Name and Version": "Windows 10",
+            "Device Type": "desktop" if i % 6 else "mobile",
+            "Login Successful": bool(i % 9),
+        },
+        PROFILE,
+        entity_id=uid,
     )
 
 
@@ -51,18 +58,22 @@ def _sig(a) -> tuple:
     return (a.event_index, a.tier, a.phase, round(a.score, 10), round(a.percentile, 10), a.model_updated)
 
 
-def _run_tail(det: StreamingDetector, events: list[LoginEvent]) -> list[tuple]:
+def _run_tail(det: StreamingDetector, events: list[EventRecord]) -> list[tuple]:
     torch.manual_seed(1234)  # dropout uses torch's process-global RNG -> align both runs
     return [_sig(det.score_event(e)) for e in events]
 
 
 def test_feature_state_roundtrip() -> None:
-    st = StreamFeatureState(fail_window=3)
+    st = FeatureEngine(PROFILE, fail_window=3).create_stream_state()
     for i in range(20):
-        st.update_and_extract(_ev("u", i))
-    clone = StreamFeatureState.from_state_dict(st.to_state_dict())
+        ev = _ev("u", i)
+        st.update_and_extract(ev.fields, timestamp=ev.timestamp)
+    clone = CausalStreamState.from_state_dict(st.to_state_dict())
     for i in range(20, 30):
-        assert st.update_and_extract(_ev("u", i)) == clone.update_and_extract(_ev("u", i))
+        ev = _ev("u", i)
+        assert st.update_and_extract(ev.fields, timestamp=ev.timestamp) == clone.update_and_extract(
+            ev.fields, timestamp=ev.timestamp
+        )
 
 
 def test_monitoring_restart_parity() -> None:
@@ -193,7 +204,7 @@ def test_concurrent_evict_reload_no_stale_state(tmp_path) -> None:
         alerts = list(pool.map(mgr.score_event, events))
     assert mgr.stats()["total_events"] == len(events)
     for u in users:
-        idx = sorted(a.event_index for a in alerts if a.event.user_id == u)
+        idx = sorted(a.event_index for a in alerts if a.event.entity_id == u)
         assert idx == list(range(per_user)), (u, idx)  # stale reload would duplicate / skip indices
     mgr.flush_all()
     for u in users:

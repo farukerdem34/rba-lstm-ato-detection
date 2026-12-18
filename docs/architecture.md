@@ -1,76 +1,140 @@
 # Architecture
 
-`rba_lstm` is organized into **three modular parts** with strict, one-way dependency boundaries:
+`rba_lstm` is an **Adaptive Sequential Anomaly Detection Pipeline Manager** organized into **three modular layers** with strict, one-way dependency boundaries:
 
 ```mermaid
 flowchart LR
-    CLI["cli/ (CLI Layer)"] --> CORE["core/ (ML & Data Library)"]
+    CLI["cli/ (CLI Layer)"] --> CORE["core/ (ML, Schema & Streaming Library)"]
     APP["app/ (Streamlit UI)"] --> CORE
     CORE --> DATA[("data/*.parquet")]
-    CORE --> ART[("artifacts/")]
+    CORE --> ART[("artifacts/datasets/<dataset_id>/entities/<entity_slug>/")]
 ```
 
 - **`core/`** has zero dependencies on `cli/`, `app/`, `argparse`, or `streamlit`.
-- **`cli/`** depends only on `core/` and provides thin `argparse` command wrappers.
-- **`app/`** depends only on `core/` (and its own `app/utils/` helpers) and never imports from `cli/`.
+- **`cli/`** depends only on `core/` and provides thin `argparse` command wrappers (all 10 subcommands).
+- **`app/`** depends only on `core/` (and its own `app/components/` and `app/utils/` helpers) and never imports from `cli/`.
 
 ## Repository Layout
 
 ```text
 rba_lstm/
-├── core/                         # Pure ML & data-processing library
+├── core/                         # Pure ML, schema, decision & streaming library
 │   ├── __init__.py               # Public API re-exports
-│   ├── extract.py                # Raw RBA CSV scanning & single-user export
-│   ├── synthetic.py              # Realistic synthetic single-user generator
-│   ├── preprocess.py             # Causal feature engineering, splitting, 3D windowing
-│   ├── model.py                  # RBADataset & LSTMAutoencoder (PyTorch)
-│   ├── train.py                  # Device resolution & early-stopping training loop
-│   ├── evaluate.py               # Test error scoring, metrics & static plotting
-│   └── autotune.py               # Automated preprocessing, HP search & sigma tuning
-├── cli/                          # Command-line interface
-│   ├── __init__.py
-│   ├── __main__.py               # Entrypoint for `python -m cli`
-│   ├── main.py                   # Unified subcommand dispatcher
-│   ├── extract.py                # `extract` subcommand / standalone script
-│   ├── synthetic.py              # `synthetic` subcommand / standalone script
-│   ├── preprocess.py             # `preprocess` subcommand / standalone script
-│   ├── train.py                  # `train` subcommand / standalone script
-│   └── evaluate.py               # `evaluate` subcommand / standalone script
+│   ├── schema.py                 # DatasetProfile, ColumnSpec, CustomRuleSpec, schema_hash
+│   ├── profiler.py               # AutoProfiler (CSV, Parquet, JSONL/glob inference)
+│   ├── presets.py                # Built-in domain presets (rba_dataset, ecs_auth, splunk_cim, transactions)
+│   ├── connectors.py             # Lazy Polars loaders for CSV, Parquet, JSONL/NDJSON, Kaggle RBA
+│   ├── artifacts.py              # EntityWorkspace layout & artifact discovery/cleanup
+│   ├── pipeline.py               # Unified PipelineManager (register, freshness, run, stream session)
+│   ├── extract.py                # Lazy candidate entity discovery & chronological Parquet export
+│   ├── synthetic.py              # Profile-driven heuristic & SDV synthetic entity generator
+│   ├── sdv_engine.py             # SDV 2.2 synthesizers (GaussianCopula, CTGAN, TVAE, PAR) + CAG
+│   ├── features/
+│   │   ├── engine.py             # Modular causal FeaturePlan & batch feature computation
+│   │   └── parsing.py            # Timestamps, binary normalization, UA/IP parsing helpers
+│   ├── preprocess.py             # Adaptive chronological splitting, Train-only scaling, 3D windowing
+│   ├── model.py                  # RBADataset & LSTMAutoencoder (LSTM/GRU + Entity Embeddings)
+│   ├── train.py                  # Device resolution, early stopping, denoising, ReduceLROnPlateau
+│   ├── registry.py               # Versioned model checkpoints, compatibility checks, rollback, prune
+│   ├── evaluate.py               # MSE & Mahalanobis scoring, supervised/unsupervised metrics, plots
+│   ├── decision.py               # 4-tier RBA decision engine (ALLOW/MFA/ALERT/BLOCK) & rule escalation
+│   ├── explain.py                # Per-feature reconstruction error attribution & plain-language reasons
+│   ├── autotune.py               # Bounded preprocess suggestion, HP search & sigma calibration
+│   ├── benchmark.py              # Latency/EPS, per-scenario evaluation & behavioral drift study
+│   └── siem/
+│       ├── schema.py             # EventRecord, SIEMAlert, Elasticsearch ECS & Splunk HEC mappers
+│       ├── features.py           # O(1) incremental StreamFeatureState with batch parity
+│       ├── adapters.py           # ParquetReplaySource, InMemorySink, JsonlFileSink, AnomalyInjectorFactory
+│       └── engine.py             # StreamingDetector, SIEMSimulationEngine & prequential runner
+├── cli/                          # Unified CLI (`uv run python -m cli <subcommand>`)
+│   ├── __main__.py / main.py     # Subcommand dispatcher
+│   ├── _profile.py               # Profile resolution helper (JSON path, preset, or dataset ID)
+│   ├── profile.py                # `profile` (presets, inspect)
+│   ├── pipeline.py               # `pipeline` (register, datasets, entities, status, run)
+│   ├── extract.py                # `extract`
+│   ├── synthetic.py              # `synthetic`
+│   ├── preprocess.py             # `preprocess`
+│   ├── train.py                  # `train`
+│   ├── evaluate.py               # `evaluate`
+│   ├── model.py                  # `model` (list, rollback, prune)
+│   ├── benchmark.py              # `benchmark` (latency, scenarios, drift, all)
+│   └── simulate.py               # `simulate`
 ├── app/                          # Multipage Streamlit web application
-│   ├── __init__.py
 │   ├── main.py                   # Entrypoint (`uv run streamlit run app/main.py`)
 │   ├── app_pages/
-│   │   ├── model_studio.py       # Preprocessing, training, evaluation & inspection
-│   │   └── data_explorer.py      # User extraction, synthetic data & feature preview
-│   └── utils/
-│       ├── __init__.py
-│       ├── artifacts.py          # Cached loaders & per-user artifact path resolution
-│       ├── charts.py             # Interactive charts (timeline, loss, distribution, sigma)
-│       ├── glossary.py           # Contextual Turkish tooltips & metric definitions
-│       └── ui.py                 # Shared state, sidebar status, cards & KPI row
-├── docs/                         # Detailed project documentation
+│   │   ├── data_explorer.py      # Guided 6-step Data Pipeline (Register -> Profile -> Extract/Synth -> Preview -> Launch)
+│   │   ├── model_studio.py       # Step 6A: Batch preprocessing, training & anomaly analysis
+│   │   └── siem_simulation.py    # Step 6B: Live auto-streaming SIEM & SOC feedback dashboard
+│   ├── components/
+│   │   ├── studio_preprocess.py  # Preprocessing card + auto-bounds + CLI tip
+│   │   ├── studio_train.py       # Training card + HP search + version rollback + CLI tip
+│   │   └── studio_eval.py        # Evaluation controls, KPIs, ECharts plots, window inspector + CLI tip
+│   ├── utils/
+│   │   ├── artifacts.py          # Cached workspace loaders & evaluation helpers
+│   │   ├── charts.py             # Apache ECharts builders (timeline, loss, histogram, sigma, live SIEM)
+│   │   ├── glossary.py           # Localized tooltip lookup (`TERMS`)
+│   │   ├── i18n.py               # Bilingual TOML translator (`en` / `tr`)
+│   │   └── ui.py                 # 6-step workflow gate, progress bar, sidebar, KPI cards, CLI tip popover
+│   └── locales/
+│       ├── en.toml               # English UI & glossary catalog
+│       └── tr.toml               # Turkish UI & glossary catalog
+├── docs/                         # Project documentation
+├── tests/                        # Unit, integration, i18n & Streamlit AppTest suite
 ├── .streamlit/config.toml        # Streamlit theme and server configuration
-├── data/                         # Extracted and synthetic single-user Parquet files
-└── artifacts/                    # Processed tensors, trained models, and plots
+├── data/                         # Standalone extracted/synthetic Parquet files
+└── artifacts/                    # Managed datasets, entity workspaces & versioned checkpoints
 ```
 
 ## Core Module Responsibilities (`core/`)
 
-| Module | Public Symbols | Responsibility |
+| Module | Key Symbols | Responsibility |
 | :--- | :--- | :--- |
-| `core/extract.py` | `resolve_csv_path`, `list_candidate_users`, `extract_user_sessions` | Lazily scans the Kaggle RBA CSV via Polars `LazyFrame`, ranks ATO-bearing users, and writes chronologically sorted Parquet files. |
-| `core/synthetic.py` | `SCENARIO_CHOICES`, `generate_synthetic_user` | Synthesizes single-user chronological login histories with configurable ATO attack scenarios (`impossible_travel`, `credential_stuffing`, `new_device_night`). |
-| `core/preprocess.py` | `build_features`, `compute_split_indices`, `create_windows`, `run_preprocessing` | Computes causal behavioral features, performs chronological Train/Val/Test splitting with a pre-ATO buffer, fits `StandardScaler` and categorical vocabularies on Train only, and saves 3D PyTorch tensors. |
-| `core/model.py` | `RBADataset`, `LSTMAutoencoder` | Defines the PyTorch dataset and the sequence-to-sequence LSTM-Autoencoder with learned categorical entity embeddings. |
-| `core/train.py` | `available_devices`, `resolve_device`, `train_model` | Trains exclusively on normal sessions with `MSELoss`, Adam, and early stopping; persists `best_model.pt`, `val_errors.npy`, and `model_config.json`. |
-| `core/evaluate.py` | `compute_test_errors`, `evaluate_predictions`, `save_anomaly_plot` | Computes per-window test reconstruction errors, calibrates threshold ($\mu + \sigma \cdot s$), computes ranking/AUC/FAR metrics, and optionally saves a static Matplotlib chart. |
-| `core/autotune.py` | `suggest_preprocess_params`, `tune_model_hyperparams`, `find_optimal_sigma` | Provides bounded, leakage-free parameter recommendations, validation-MSE hyperparameter search, and automated sigma selection. |
+| `core/schema.py` | `DatasetProfile`, `ColumnSpec`, `CustomRuleSpec`, `RuleCondition` | Defines dataset schemas, semantic roles, feature packs, split policies, declarative rules, and deterministic `schema_hash()`. |
+| `core/profiler.py` | `AutoProfiler` | Samples CSV, Parquet, JSONL, or glob sources to infer column types, semantic roles, embedding eligibility, and skewness (`log_scale`). |
+| `core/presets.py` | `list_presets`, `get_preset` | Ships curated profiles for `rba_dataset`, `ecs_auth`, `splunk_cim`, and `transactions`. |
+| `core/connectors.py` | `scan_source`, `resolve_rba_csv_path` | Provides lazy Polars `LazyFrame` scanning across CSV, Parquet, JSONL/NDJSON, glob patterns, and KaggleHub RBA downloads. |
+| `core/artifacts.py` | `EntityWorkspace`, `entity_workspace`, `discover_dataset_ids` | Defines isolated directory paths per `(dataset_id, entity_slug)` and checks/clears stage artifacts. |
+| `core/pipeline.py` | `PipelineManager` | Orchestrates dataset registration, entity extraction, freshness checks, batch pipeline execution, and SIEM stream session creation. |
+| `core/features/` | `build_feature_plan`, `compute_causal_features` | Computes generic and semantic-pack causal features with zero future leakage and batch-stream numerical parity. |
+| `core/preprocess.py` | `compute_split_indices`, `create_windows`, `run_preprocessing` | Performs adaptive chronological splitting, Train-only scaling/vocab fitting, and 3D PyTorch tensor export. |
+| `core/model.py` | `RBADataset`, `LSTMAutoencoder` | Sequence-to-sequence Autoencoder supporting `lstm` and `gru` backbones with learned categorical entity embeddings. |
+| `core/train.py` | `available_devices`, `resolve_device`, `train_model` | Trains exclusively on normal Train windows with grad clipping, optional denoising noise, `ReduceLROnPlateau`, and early stopping; commits versioned checkpoints. |
+| `core/registry.py` | `list_versions`, `rollback_model`, `prune_versions` | Manages atomic versioned checkpoints under `model/versions/<version_id>/` with `data_meta_hash` compatibility guards. |
+| `core/evaluate.py` | `compute_test_errors`, `run_full_evaluation`, `save_anomaly_plot` | Computes scalar MSE or Ledoit-Wolf Mahalanobis scores, supervised/unsupervised metrics, RBA decisions, and per-feature explanations. |
+| `core/decision.py` | `decide_window`, `decide_batch`, `summarize_decisions` | Maps ML scores to `ALLOW`, `MFA`, `ALERT`, `BLOCK` with max-protective post-inference rule escalation (never used as training labels). |
+| `core/explain.py` | `explain_window_errors`, `format_explanation_summary` | Ranks final-timestep per-feature squared errors to surface the top-K contributing anomaly signals. |
+| `core/autotune.py` | `suggest_preprocess_params`, `tune_model_hyperparams`, `find_optimal_sigma` | Provides leakage-free preprocessing recommendations, validation-MSE HP search, and conformal/FAR-constrained sigma calibration. |
+| `core/sdv_engine.py` | `SYNTHESIZER_CHOICES`, `generate_sdv_data` | Runs SDV 2.2 synthesizers with `FixedCombinations` (CAG) constraints and official SDV quality/diagnostic reports. |
+| `core/synthetic.py` | `SCENARIO_CHOICES`, `available_synthetic_scenarios`, `generate_synthetic_entity` | Synthesizes profile-compatible single-entity Parquet datasets with domain or generic anomaly injection. |
+| `core/siem/` | `StreamingDetector`, `SIEMSimulationEngine`, `StreamFeatureState`, `AnomalyInjectorFactory` | Real-time prequential online learning, incremental O(1) causal features, adaptive thresholds, SOC analyst feedback, and ECS/Splunk JSONL output. |
+| `core/benchmark.py` | `run_latency_benchmark`, `run_scenario_eval`, `run_drift_study` | Measures CPU/GPU latency & EPS throughput, per-scenario batch/SIEM detection, and behavioral drift resilience. |
 
-## Data & Artifact Layout
+## Managed Workspace & Artifact Layout
 
-- **Input datasets (`data/`):** Single-user chronological Parquet files (`user_<id>.parquet` or `synthetic_user_<id>.parquet`).
-- **CLI default artifacts:**
-  - `artifacts/processed/`: `train.pt`, `val.pt`, `test.pt`, `scaler.pkl`, `meta.json`
-  - `artifacts/model/`: `best_model.pt`, `val_errors.npy`, `model_config.json`
-  - `artifacts/anomaly_scores.png`: Static test reconstruction-error plot
-- **Streamlit isolated artifacts:** The Streamlit app scopes artifacts per selected Parquet stem via `artifact_dirs_for_parquet()` (`artifacts/<parquet_stem>/processed/` and `artifacts/<parquet_stem>/model/`) so switching users never overwrites another user's model or tensors.
+`PipelineManager` isolates every dataset and extracted entity under `artifacts/datasets/` so multiple datasets and entities never overwrite one another:
+
+```text
+artifacts/
+├── uploads/<dataset_id>/                   # User-uploaded raw files (Streamlit Step 1)
+└── datasets/<dataset_id>/
+    ├── profile.json                        # Saved DatasetProfile (with schema_hash & rules)
+    └── entities/<entity_slug>/
+        ├── events.parquet                  # Chronological single-entity events
+        ├── processed/
+        │   ├── train.pt / val.pt / test.pt # 3D sliding-window tensors
+        │   ├── scaler.pkl                  # Train-only StandardScaler
+        │   └── meta.json                   # Feature lists, vocab, split strategy, schema hash
+        ├── model/
+        │   ├── best_model.pt               # Active checkpoint (loaded with weights_only=True)
+        │   ├── model_config.json           # Architecture, training history & active version_id
+        │   ├── val_errors.npy              # Normal validation MSEs
+        │   ├── val_error_stats.npz         # Ledoit-Wolf mean & precision for Mahalanobis scoring
+        │   ├── registry.json               # Version registry manifest
+        │   └── versions/<version_id>/      # Immutable historical checkpoint snapshots
+        ├── siem/
+        │   └── siem_meta.json              # Stream scaler, vocab, and profile snapshot
+        └── eval/
+            └── anomaly_scores.png          # Optional static evaluation plot
+```
+
+Standalone CLI commands (`preprocess`, `train`, `evaluate`, `model`) also continue to support custom flat directories such as `artifacts/processed` and `artifacts/model`.

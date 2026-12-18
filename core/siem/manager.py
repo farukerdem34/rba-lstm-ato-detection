@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
-from core.siem.engine import StreamingDetector
-from core.siem.schema import LoginEvent, SIEMAlert
+from core.siem.detector import StreamingDetector
+from core.siem.schema import EventRecord, SIEMAlert
 from core.siem.state_store import StateStore
 
 
@@ -30,7 +30,7 @@ class _Entry:
 
 
 class DetectorManager:
-    """Route LoginEvents to per-user StreamingDetectors (cold-started on first sight)."""
+    """Route EventRecords to per-entity StreamingDetectors (cold-started on first sight)."""
 
     def __init__(
         self,
@@ -131,8 +131,8 @@ class DetectorManager:
                     barrier.set()
 
     # ------------------------------------------------------------------ public API
-    def score_event(self, event: LoginEvent) -> SIEMAlert:
-        user_id = str(event.user_id)
+    def score_event(self, event: EventRecord) -> SIEMAlert:
+        user_id = str(event.entity_id)
         while True:
             entry = self._acquire_entry(user_id)
             with entry.lock:

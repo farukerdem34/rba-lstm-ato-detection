@@ -1,857 +1,750 @@
-"""SIEM Data Stream Simulation page — standalone online-learning single-user SOC console."""
+"""Step 6B — Real-Time SIEM Simulation: automatic live streaming, prequential online learning, and SOC feedback."""
 
 from __future__ import annotations
 
 import json
-import os
-from datetime import timedelta
 
 import pandas as pd
 import streamlit as st
 
-from app.utils.artifacts import has_siem_artifacts, siem_dir_for_parquet
+from app.utils.artifacts import get_pipeline_manager
 from app.utils.charts import render_siem_live_timeline
-from app.utils.i18n import (
-    format_explanation_summary_localized,
-    t,
-    translate_rule_text,
-    translate_tier_label,
+from app.utils.glossary import TERMS
+from app.utils.i18n import get_lang, t, translate_feature_reason, translate_rule_text
+from app.utils.ui import (
+    card_header,
+    compute_workflow_state,
+    enforce_workflow_gate,
+    format_cli_command,
+    render_cli_tip,
+    render_step_progress_bar,
 )
-from app.utils.ui import card_header, render_parquet_selector
 from core.siem import (
-    InMemorySink,
-    ParquetReplaySource,
-    SIEMAlert,
-    SIEMSimulationEngine,
-    SyntheticAttackFactory,
+    ANALYST_TAGS,
+    AnomalyInjectorFactory,
     alerts_to_jsonl,
-    create_siem_session,
-    load_siem_meta,
-    preprocess_siem_stream,
     summarize_siem_alerts,
 )
 
-# ---------------------------------------------------------------------------
-# Session-state helpers
-# ---------------------------------------------------------------------------
-
-
-def _clear_tag_keys() -> None:
-    for key in [k for k in st.session_state if k.startswith("siem_analyst_tag_")]:
-        st.session_state.pop(key, None)
-
-
-def _clear_siem_state() -> None:
-    for key in (
-        "siem_engine",
-        "siem_sink",
-        "siem_context_key",
-        "siem_running",
-        "siem_selected_idx",
-        "siem_last_feedback",
-    ):
-        st.session_state.pop(key, None)
-    _clear_tag_keys()
-
-
-def _ensure_engine(
-    parquet_path: str,
-    siem_dir: str,
-    *,
-    hidden_dim: int,
-    lr: float,
-    sigma: float,
-    scoring_mode: str,
-    decision_mode: str,
-    enable_rule_escalation: bool,
-    adaptive_threshold: bool,
-    adaptive_window: int,
-    threshold_clamp_min: float,
-    threshold_clamp_max: float,
-    fn_ttl: int,
-    feedback_lr_scale: float,
-    auto_soc_analyst: bool,
-) -> tuple[SIEMSimulationEngine, InMemorySink]:
-    meta_path = os.path.join(siem_dir, "siem_meta.json")
-    meta_mtime = os.path.getmtime(meta_path) if os.path.isfile(meta_path) else 0.0
-    ctx_key = (parquet_path, siem_dir, meta_mtime, hidden_dim, round(lr, 6))
-    if (
-        st.session_state.get("siem_context_key") != ctx_key
-        or "siem_engine" not in st.session_state
-        or "siem_sink" not in st.session_state
-    ):
-        siem_meta = load_siem_meta(siem_dir)
-        engine, sink = create_siem_session(
-            parquet_path,
-            siem_meta,
-            max_memory_events=2000,
-            auto_soc_analyst=auto_soc_analyst,
-            hidden_dim=hidden_dim,
-            lr=lr,
-            sigma=sigma,
-            scoring_mode=scoring_mode,
-            decision_mode=decision_mode,
-            enable_rule_escalation=enable_rule_escalation,
-            adaptive_threshold=adaptive_threshold,
-            adaptive_window=adaptive_window,
-            threshold_clamp_min=threshold_clamp_min,
-            threshold_clamp_max=threshold_clamp_max,
-            fn_ttl=fn_ttl,
-            feedback_lr_scale=feedback_lr_scale,
-        )
-
-        st.session_state.siem_engine = engine
-        st.session_state.siem_sink = sink
-        st.session_state.siem_context_key = ctx_key
-        st.session_state.siem_running = False
-        st.session_state.siem_selected_idx = None
-    else:
-        engine = st.session_state.siem_engine
-        sink = st.session_state.siem_sink
-        engine.detector.configure(
-            sigma=sigma,
-            scoring_mode=scoring_mode,
-            decision_mode=decision_mode,
-            enable_rule_escalation=enable_rule_escalation,
-            adaptive_threshold=adaptive_threshold,
-            adaptive_window=adaptive_window,
-            threshold_clamp_min=threshold_clamp_min,
-            threshold_clamp_max=threshold_clamp_max,
-            fn_ttl=fn_ttl,
-            feedback_lr_scale=feedback_lr_scale,
-        )
-        engine.auto_soc_analyst = bool(auto_soc_analyst)
-    return engine, sink
-
-
-def _format_tag_short(tag: str) -> str:
-    if tag == "false_positive":
-        return t("siem.tag_short_fp")
-    if tag == "false_negative":
-        return t("siem.tag_short_fn")
-    return t("siem.tag_short_default")
-
-
-def _outcome_for_alert(a: SIEMAlert) -> str:
-    if a.analyst_tag == "false_positive":
-        return "FP"
-    if a.analyst_tag == "false_negative":
-        return "FN"
-    ev = a.event
-    has_gt = ev.ground_truth_ato is not None or ev.is_attack_ip is not None or ev.source == "injected"
-    is_attack = bool(ev.ground_truth_ato) or bool(ev.is_attack_ip) or ev.source == "injected"
-    if a.tier in ("ALERT", "BLOCK"):
-        return "FP" if (has_gt and not is_attack) else "TP"
-    if has_gt and is_attack and a.tier == "ALLOW":
-        return "FN"
-    return ""
-
-
-def _alerts_to_dataframe(alerts: list[SIEMAlert]) -> pd.DataFrame:
-    rows = []
-    for a in alerts:
-        ev = a.event
-        summary = format_explanation_summary_localized(a.top_reasons, max_items=2)
-        if a.triggered_rules:
-            loc_rules = [translate_rule_text(r) for r in a.triggered_rules]
-            summary = f"{summary} | {'; '.join(loc_rules)}"
-        rows.append(
-            {
-                "event_idx": a.event_index,
-                "timestamp": ev.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                "phase": a.phase,
-                "tier": a.tier,
-                "tier_label": translate_tier_label(a.tier),
-                "source": ev.source,
-                "scenario": ev.attack_scenario or "-",
-                "country": ev.country,
-                "asn": ev.asn,
-                "ip_address": ev.ip_address,
-                "device": ev.device_type,
-                "login_ok": ev.login_successful,
-                "score": round(a.score, 6),
-                "threshold": round(a.threshold, 6),
-                "percentile_pct": round(a.percentile * 100.0, 1),
-                "model_updated": a.model_updated,
-                "analyst_tag": _format_tag_short(a.analyst_tag),
-                "outcome": _outcome_for_alert(a),
-                "escalated": a.escalated,
-                "latency_ms": round(a.inference_ms, 2),
-                "reasons": summary,
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-# ---------------------------------------------------------------------------
-# Page body — Step 1: Standalone SIEM Preprocessing & Online Model Config
-# ---------------------------------------------------------------------------
+root = st.session_state.artifacts_root
+mgr = get_pipeline_manager(root)
 
 st.caption(t("siem.page_caption"))
 
+ds_id, ent_slug, profile, ws = enforce_workflow_gate()
+render_step_progress_bar(compute_workflow_state())
+
+session_sig = f"{ds_id}:{ent_slug}:{profile.schema_hash()}"
+if st.session_state.get("_siem_sig") != session_sig:
+    st.session_state["_siem_sig"] = session_sig
+    st.session_state.pop("_siem_engine", None)
+    st.session_state.pop("_siem_sink", None)
+    st.session_state.pop("_siem_meta", None)
+    st.session_state.pop("_siem_init_notice", None)
+    st.session_state["_siem_streaming"] = False
+
 with st.container(border=True):
-    sel_col, prep_col = st.columns([1.15, 2.05], vertical_alignment="bottom")
-    with sel_col:
-        selected_parquet = render_parquet_selector(key="siem_parquet_selector")
+    ctrl = card_header(
+        f"{profile.name} (`{ds_id}`) · `{ent_slug}`",
+        t("siem.workspace_caption"),
+        badge=f":green-badge[:material/check_circle: {profile.schema_hash()}]",
+        help=TERMS["schema_hash"],
+    )
+    if ctrl.button(
+        t("workflow.change_data_btn"),
+        icon=":material/arrow_back:",
+        help=TERMS["workflow_back_pipeline"],
+        key="siem_back_data",
+    ):
+        st.session_state["_siem_streaming"] = False
+        st.switch_page("app_pages/data_explorer.py")
 
-    siem_dir = siem_dir_for_parquet(selected_parquet)
-    has_parquet = bool(selected_parquet and os.path.isfile(selected_parquet))
+is_initialized = "_siem_engine" in st.session_state and "_siem_sink" in st.session_state
 
-    with prep_col:
-        p1, p2, p3, p4, p5 = st.columns([0.85, 0.95, 0.9, 0.9, 1.15], vertical_alignment="bottom")
-        with p1:
-            seq_len = int(
-                st.number_input(
-                    t("siem.seq_len_label"),
-                    min_value=2,
-                    max_value=50,
-                    value=10,
-                    step=1,
-                    key="siem_seq_len",
-                )
-            )
-        with p2:
-            warmup_events = int(
-                st.number_input(
-                    t("siem.warmup_events_label"),
-                    min_value=5,
-                    max_value=500,
-                    value=30,
-                    step=5,
-                    key="siem_warmup_events",
-                )
-            )
-        with p3:
-            hidden_dim = int(
-                st.selectbox(
-                    t("siem.hidden_dim_label"),
-                    options=[16, 32, 64],
-                    index=1,
-                    key="siem_hidden_dim",
-                )
-            )
-        with p4:
-            lr = float(
-                st.number_input(
-                    t("siem.lr_label"),
-                    min_value=0.0001,
-                    max_value=0.05,
-                    value=0.005,
-                    step=0.001,
-                    format="%.4f",
-                    key="siem_lr",
-                )
-            )
-        with p5:
-            if st.button(
-                t("siem.preprocess_btn"),
-                icon=":material/tune:",
-                type="primary",
-                width="stretch",
-                disabled=not has_parquet,
-                key="siem_preprocess_btn",
-            ):
-                assert selected_parquet is not None and siem_dir is not None
-                try:
-                    with st.spinner(t("siem.preprocess_spinner")):
-                        preprocess_siem_stream(
-                            selected_parquet,
-                            output_dir=siem_dir,
-                            seq_len=seq_len,
-                            warmup_events=warmup_events,
-                        )
-                    _clear_siem_state()
-                    st.toast(t("siem.preprocess_ok"), icon=":material/check_circle:")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(t("siem.preprocess_err", error=str(exc)))
+# ------------------------------------------------------------------
+# Stream & Online Detector Configuration + Auto-Stream Controls
+# ------------------------------------------------------------------
+with st.container(border=True):
+    if is_initialized:
+        eng_preview = st.session_state["_siem_engine"]
+        if eng_preview.is_exhausted:
+            init_badge = f":green-badge[:material/task_alt: {t('siem.stream_completed_badge')}]"
+        elif st.session_state.get("_siem_streaming", False):
+            init_badge = f":green-badge[:material/sensors: {t('siem.stream_live_badge')}]"
+        else:
+            init_badge = f":blue-badge[:material/pause_circle: {t('siem.stream_paused_badge')}]"
+    else:
+        init_badge = f":orange-badge[:material/radio_button_unchecked: {t('siem.stream_not_init_badge')}]"
+    cfg_ctrl = card_header(
+        t("siem.config_title"),
+        t("siem.config_caption"),
+        badge=init_badge,
+        help=TERMS["siem_config"],
+    )
 
-    ready = bool(has_parquet and has_siem_artifacts(siem_dir))
-    if not ready:
-        st.info(t("siem.not_ready_notice"), icon=":material/info:")
-        _clear_siem_state()
-        st.stop()
-
-    assert selected_parquet is not None and siem_dir is not None
-
-    c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.0, 0.9], vertical_alignment="bottom")
+    c1, c2, c3, c4 = st.columns(4)
     with c1:
-        scoring_mode = st.segmented_control(
-            t("siem.scoring_mode_label"),
-            options=["mse", "mahalanobis"],
-            default="mse",
-            format_func=lambda m: "MSE" if m == "mse" else "Mahalanobis",
-            key="siem_scoring_mode",
-            width="stretch",
-        ) or "mse"
+        seq_len = st.number_input(
+            "seq_len",
+            min_value=2,
+            max_value=30,
+            value=8,
+            help=TERMS["seq_len"],
+            key="siem_seq_len",
+        )
+        warmup_events = st.number_input(
+            "Warmup events",
+            min_value=5,
+            max_value=200,
+            value=30,
+            help=TERMS["siem_warmup"],
+            key="siem_warmup",
+        )
     with c2:
-        decision_mode = st.segmented_control(
-            t("siem.decision_mode_label"),
-            options=["sigma", "percentile"],
-            default="sigma",
-            format_func=lambda m: "Sigma" if m == "sigma" else t("siem.percentile_opt"),
-            key="siem_decision_mode",
-            width="stretch",
-        ) or "sigma"
+        hidden_dim = st.selectbox(
+            "Hidden dim",
+            options=[16, 32, 64],
+            index=1,
+            help=TERMS["hidden_dim"],
+            key="siem_hidden",
+        )
+        rnn_type = st.segmented_control(
+            "Backbone",
+            options=["lstm", "gru"],
+            default="lstm",
+            required=True,
+            help=TERMS["rnn_type"],
+            key="siem_rnn",
+        )
     with c3:
-        sigma = st.number_input(
-            t("siem.sigma_label"),
-            min_value=0.5,
-            max_value=20.0,
+        sigma = st.slider(
+            "Sigma",
+            min_value=1.0,
+            max_value=10.0,
             value=3.0,
             step=0.25,
-            key="siem_sigma_input",
+            help=TERMS["threshold_sigma"],
+            key="siem_sigma",
+        )
+        scoring_mode = st.segmented_control(
+            "Scoring",
+            options=["mse", "mahalanobis"],
+            default="mse",
+            required=True,
+            help=TERMS["scoring_mode"],
+            key="siem_scoring",
         )
     with c4:
-        speed_eps = int(
-            st.number_input(
-                t("siem.speed_label"),
-                min_value=1,
-                value=2,
-                step=1,
-                key="siem_speed_eps",
-            )
+        events_per_tick = st.select_slider(
+            t("siem.speed_events_label"),
+            options=[1, 2, 3, 5, 10, 20],
+            value=3,
+            help=TERMS["siem_events_per_tick"],
+            key="siem_events_per_tick",
+        )
+        tick_interval = st.select_slider(
+            t("siem.speed_interval_label"),
+            options=[0.25, 0.5, 1.0, 2.0],
+            value=0.5,
+            format_func=lambda s: f"{s}s",
+            help=TERMS["siem_tick_interval"],
+            key="siem_tick_interval",
         )
 
-    rule_col, adapt_col, soc_col, win_col = st.columns([1.05, 1.0, 1.05, 0.75], vertical_alignment="bottom")
-    with rule_col:
-        enable_rules = st.toggle(
-            t("siem.rule_escalation_label"),
+    opt_c1, opt_c2, opt_c3 = st.columns(3)
+    with opt_c1:
+        adaptive_threshold = st.toggle(
+            "Adaptive threshold",
             value=True,
+            help=TERMS["siem_adaptive_threshold"],
+            key="siem_adaptive",
+        )
+    with opt_c2:
+        enable_rule_escalation = st.toggle(
+            t("studio.rule_escalation_label"),
+            value=True,
+            help=TERMS["rule_escalation"],
             key="siem_rule_escalation",
         )
-    with adapt_col:
-        adaptive_threshold = st.toggle(
-            t("siem.adaptive_threshold_label"),
-            value=True,
-            key="siem_adaptive_threshold",
-        )
-    with soc_col:
-        auto_soc_analyst = st.toggle(
-            t("siem.auto_soc_label"),
-            value=True,
+    with opt_c3:
+        auto_soc = st.toggle(
+            "Auto SOC feedback",
+            value=False,
             help=t("siem.auto_soc_help"),
-            key="siem_auto_soc_analyst",
-        )
-    with win_col:
-        adaptive_window = int(
-            st.number_input(
-                t("siem.adaptive_window_label"),
-                min_value=10,
-                max_value=2000,
-                value=100,
-                step=10,
-                disabled=not adaptive_threshold,
-                key="siem_adaptive_window",
-            )
+            key="siem_auto_soc",
         )
 
-    with st.expander(t("siem.guardrails_title"), expanded=False):
-        g1, g2, g3, g4 = st.columns(4)
-        with g1:
-            threshold_clamp_min = float(
-                st.number_input(
-                    t("siem.clamp_min_label"),
-                    min_value=0.1,
-                    max_value=1.0,
-                    value=0.5,
-                    step=0.1,
-                    disabled=not adaptive_threshold,
-                    key="siem_clamp_min",
-                )
-            )
-        with g2:
-            threshold_clamp_max = float(
-                st.number_input(
-                    t("siem.clamp_max_label"),
-                    min_value=max(1.0, threshold_clamp_min),
-                    max_value=10.0,
-                    value=3.0,
-                    step=0.25,
-                    disabled=not adaptive_threshold,
-                    key="siem_clamp_max",
-                )
-            )
-        with g3:
-            fn_ttl = int(
-                st.number_input(
-                    t("siem.fn_ttl_label"),
-                    min_value=0,
-                    max_value=200,
-                    value=20,
-                    step=5,
-                    key="siem_fn_ttl",
-                )
-            )
-        with g4:
-            feedback_lr_scale = float(
-                st.number_input(
-                    t("siem.feedback_lr_scale_label"),
-                    min_value=0.1,
-                    max_value=2.0,
-                    value=0.5,
-                    step=0.1,
-                    key="siem_feedback_lr_scale",
-                )
-            )
-
-    engine, sink = _ensure_engine(
-        selected_parquet,
-        siem_dir,
-        hidden_dim=hidden_dim,
-        lr=lr,
-        sigma=sigma,
-        scoring_mode=scoring_mode,
-        decision_mode=decision_mode,
-        enable_rule_escalation=enable_rules,
-        adaptive_threshold=adaptive_threshold,
-        adaptive_window=adaptive_window,
-        threshold_clamp_min=threshold_clamp_min,
-        threshold_clamp_max=threshold_clamp_max,
-        fn_ttl=fn_ttl,
-        feedback_lr_scale=feedback_lr_scale,
-        auto_soc_analyst=auto_soc_analyst,
+    sim_cmd_parts = [
+        "uv",
+        "run",
+        "python",
+        "-m",
+        "cli",
+        "simulate",
+        "--parquet",
+        ws.events_path,
+        "--profile",
+        ds_id,
+        "--seq-len",
+        str(int(seq_len)),
+        "--warmup-events",
+        str(int(warmup_events)),
+        "--hidden-dim",
+        str(int(hidden_dim)),
+        "--num-layers",
+        "1",
+        "--rnn-type",
+        str(rnn_type),
+        "--sigma",
+        f"{float(sigma):.2f}",
+        "--scoring-mode",
+        str(scoring_mode),
+        "--adaptive-threshold" if adaptive_threshold else "--no-adaptive-threshold",
+        "--format",
+        "ecs",
+        "--output",
+        "-",
+    ]
+    if not enable_rule_escalation:
+        sim_cmd_parts.append("--no-rule-escalation")
+    render_cli_tip(
+        format_cli_command(sim_cmd_parts),
+        note=t("cli_tip.siem_config_note"),
+        container=cfg_ctrl,
     )
 
-    total_replay = engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
-    st.caption(
-        t(
-            "siem.baseline_caption",
-            user_id=getattr(engine.source, "user_id", "-"),
-            warmup=engine.detector.warmup_events,
-            replay=total_replay,
-            seq_len=engine.detector.seq_len,
+    btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
+    with btn_c1:
+        init_clicked = st.button(
+            t("siem.init_start_btn"),
+            type="primary",
+            icon=":material/play_circle:",
+            help=TERMS["siem_init_btn"],
+            width="stretch",
+            key="siem_btn_init",
         )
-    )
 
-# ---------------------------------------------------------------------------
-# Stream playback & live attack injection controls
-# ---------------------------------------------------------------------------
+    if init_clicked:
+        try:
+            with st.spinner(t("siem.init_spinner")):
+                engine, mem_sink, siem_meta = mgr.create_stream_session(
+                    ds_id,
+                    ent_slug,
+                    seq_len=int(seq_len),
+                    warmup_events=int(warmup_events),
+                    hidden_dim=int(hidden_dim),
+                    num_layers=1,
+                    rnn_type=str(rnn_type),
+                    sigma=float(sigma),
+                    scoring_mode=str(scoring_mode),
+                    enable_rule_escalation=bool(enable_rule_escalation),
+                    adaptive_threshold=bool(adaptive_threshold),
+                    auto_soc_analyst=bool(auto_soc),
+                    max_memory_events=5000,
+                    force_preprocess=True,
+                    lang=get_lang(),
+                )
+            st.session_state["_siem_engine"] = engine
+            st.session_state["_siem_sink"] = mem_sink
+            st.session_state["_siem_meta"] = siem_meta
+            st.session_state["_siem_streaming"] = True
+            st.session_state["_siem_init_notice"] = t(
+                "siem.init_success",
+                entity=ent_slug,
+                total=siem_meta["total_rows"],
+                seq_len=siem_meta["seq_len"],
+                warmup=siem_meta["warmup_events"],
+                n_feats=len(siem_meta["num_cols"]),
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc), title=t("siem.init_err_title"))
 
-with st.container(border=True):
-    ctrl_col, inject_col = st.columns([1.15, 1.85], vertical_alignment="center")
+    if st.session_state.get("_siem_init_notice"):
+        st.success(st.session_state.pop("_siem_init_notice"), icon=":material/check_circle:")
 
-    with ctrl_col:
-        st.markdown(f"**{t('siem.playback_heading')}**")
-        b1, b2, b3 = st.columns(3)
-        is_running = bool(st.session_state.get("siem_running", False))
-        with b1:
-            if is_running:
-                if st.button(
-                    t("siem.pause_btn"),
-                    icon=":material/pause:",
-                    type="primary",
-                    width="stretch",
-                    key="siem_pause_btn",
-                ):
-                    st.session_state.siem_running = False
-                    st.rerun()
-            else:
-                if st.button(
-                    t("siem.play_btn"),
-                    icon=":material/play_arrow:",
-                    type="primary",
-                    width="stretch",
-                    disabled=engine.is_exhausted,
-                    key="siem_play_btn",
-                ):
-                    st.session_state.siem_running = True
-                    st.rerun()
-        with b2:
-            if st.button(
-                t("siem.step_btn"),
+    if not is_initialized:
+        with btn_c2:
+            st.button(
+                t("siem.pause_btn"),
+                icon=":material/pause:",
+                help=TERMS["siem_pause_resume_btn"],
+                width="stretch",
+                disabled=True,
+                key="siem_pause_dis",
+            )
+        with btn_c3:
+            st.button(
+                t("siem.step_1_btn"),
                 icon=":material/skip_next:",
+                help=TERMS["siem_step_1_btn"],
+                width="stretch",
+                disabled=True,
+                key="siem_step1_dis",
+            )
+        with btn_c4:
+            st.button(
+                t("siem.reset_btn"),
+                icon=":material/restart_alt:",
+                help=TERMS["siem_reset_btn"],
+                width="stretch",
+                disabled=True,
+                key="siem_reset_dis",
+            )
+        st.info(t("siem.click_init_first"), icon=":material/info:")
+        st.stop()
+
+    engine = st.session_state["_siem_engine"]
+    mem_sink = st.session_state["_siem_sink"]
+    engine.detector.configure(
+        sigma=float(sigma),
+        scoring_mode=str(scoring_mode),
+        enable_rule_escalation=bool(enable_rule_escalation),
+        adaptive_threshold=bool(adaptive_threshold),
+    )
+    engine.auto_soc_analyst = bool(auto_soc)
+
+    is_streaming = bool(st.session_state.get("_siem_streaming", False)) and not engine.is_exhausted
+
+    with btn_c2:
+        if is_streaming:
+            if st.button(
+                t("siem.pause_btn"),
+                icon=":material/pause:",
+                help=TERMS["siem_pause_resume_btn"],
+                width="stretch",
+                key="siem_btn_pause",
+            ):
+                st.session_state["_siem_streaming"] = False
+                st.rerun()
+        else:
+            if st.button(
+                t("siem.resume_btn"),
+                icon=":material/play_arrow:",
+                help=TERMS["siem_pause_resume_btn"],
                 width="stretch",
                 disabled=engine.is_exhausted,
-                key="siem_step_btn",
+                key="siem_btn_resume",
             ):
-                st.session_state.siem_running = False
-                engine.step()
-        with b3:
+                st.session_state["_siem_streaming"] = True
+                st.rerun()
+    with btn_c3:
+        if st.button(
+            t("siem.step_1_btn"),
+            icon=":material/skip_next:",
+            help=TERMS["siem_step_1_btn"],
+            width="stretch",
+            disabled=engine.is_exhausted or is_streaming,
+            key="siem_step_1",
+        ):
+            engine.step()
+            st.rerun()
+    with btn_c4:
+        if st.button(
+            t("siem.reset_btn"),
+            icon=":material/restart_alt:",
+            help=TERMS["siem_reset_btn"],
+            width="stretch",
+            key="siem_reset",
+        ):
+            engine.reset()
+            mem_sink.clear()
+            st.session_state["_siem_streaming"] = False
+            st.rerun()
+
+# ------------------------------------------------------------------
+# Profile-Aware & Generic Live Anomaly Injector
+# ------------------------------------------------------------------
+with st.container(border=True):
+    inj_ctrl = card_header(t("siem.inject_title"), t("siem.inject_caption"), help=TERMS["siem_injector"])
+    avail_scenarios = AnomalyInjectorFactory.available_scenarios(profile)
+    default_inj_scen = avail_scenarios[0] if avail_scenarios else "impossible_travel"
+    inj_cli = format_cli_command(
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "cli",
+            "simulate",
+            "--parquet",
+            ws.events_path,
+            "--profile",
+            ds_id,
+            "--inject",
+            default_inj_scen,
+            "--format",
+            "ecs",
+            "--output",
+            "-",
+        ]
+    )
+    render_cli_tip(inj_cli, note=t("cli_tip.siem_inject_note"), container=inj_ctrl)
+    with st.container(horizontal=True):
+        for scen in avail_scenarios:
+            scen_help_key = f"siem_scen_{scen}"
+            scen_help = TERMS[scen_help_key] if scen_help_key in TERMS else TERMS["siem_injector"]
             if st.button(
-                t("siem.reset_btn"),
-                icon=":material/replay:",
-                width="stretch",
-                key="siem_reset_btn",
+                scen.replace("_", " ").capitalize(),
+                icon=":material/bolt:",
+                help=scen_help,
+                key=f"inj_{scen}",
             ):
-                st.session_state.siem_running = False
-                sink.clear()
-                engine.reset()
-                st.session_state.siem_selected_idx = None
-                st.session_state.pop("siem_last_feedback", None)
-                _clear_tag_keys()
+                injected = AnomalyInjectorFactory.generate(
+                    scen,
+                    profile=profile,
+                    entity_id=engine.source.entity_id,
+                    last_timestamp=engine.detector.last_timestamp,
+                    baseline_fields=engine.detector.last_baseline_fields,
+                )
+                engine.inject(injected)
+                for _ in range(len(injected)):
+                    engine.step()
+                st.toast(f"Injected & scored {len(injected)} event(s) ({scen})")
                 st.rerun()
 
-    with inject_col:
-        st.markdown(f"**{t('siem.inject_heading')}**")
-        i1, i2, i3 = st.columns(3)
-        uid = getattr(engine.source, "user_id", "unknown")
-        with i1:
-            if st.button(
-                t("siem.inject_impossible_travel"),
-                icon=":material/flight_takeoff:",
-                width="stretch",
-                key="siem_inj_travel",
-            ):
-                evs = SyntheticAttackFactory.impossible_travel(
-                    user_id=uid,
-                    last_timestamp=engine.detector.last_timestamp,
-                    home_country=engine.detector.home_country,
-                )
-                engine.inject(evs)
-                if not st.session_state.get("siem_running", False):
-                    engine.step()
-        with i2:
-            if st.button(
-                t("siem.inject_brute_force"),
-                icon=":material/gpp_maybe:",
-                width="stretch",
-                key="siem_inj_bf",
-            ):
-                evs = SyntheticAttackFactory.brute_force_burst(
-                    user_id=uid,
-                    last_timestamp=engine.detector.last_timestamp,
-                    home_country=engine.detector.home_country,
-                )
-                engine.inject(evs)
-                if not st.session_state.get("siem_running", False):
-                    engine.step()
-        with i3:
-            if st.button(
-                t("siem.inject_bot_ua"),
-                icon=":material/smart_toy:",
-                width="stretch",
-                key="siem_inj_bot",
-            ):
-                evs = SyntheticAttackFactory.bot_legacy_ua(
-                    user_id=uid,
-                    last_timestamp=engine.detector.last_timestamp,
-                    home_country=engine.detector.home_country,
-                )
-                engine.inject(evs)
-                if not st.session_state.get("siem_running", False):
-                    engine.step()
-
-    custom_exp = st.expander(t("siem.custom_injector_title"), expanded=False, on_change="rerun")
+    custom_exp = st.expander(t("siem.custom_json_title"), on_change="rerun")
     if custom_exp.open:
         with custom_exp:
-            default_json = json.dumps(
-                {
-                    "@timestamp": (engine.detector.last_timestamp + timedelta(minutes=2)).strftime(
-                        "%Y-%m-%dT%H:%M:%SZ"
-                    ),
-                    "source": {
-                        "ip": "198.51.100.77",
-                        "as": {"number": 64512},
-                        "geo": {"country_iso_code": "BR", "city_name": "Sao Paulo"},
-                    },
-                    "user_agent": {
-                        "original": "curl/8.4.0",
-                        "name": "curl",
-                        "os": {"full": "Linux"},
-                        "device": {"name": "bot"},
-                    },
-                    "event": {"outcome": "success"},
-                },
-                indent=2,
+            sample_payload = {
+                c.name: (engine.detector.last_baseline_fields or {}).get(
+                    c.name, 0 if c.dtype == "numeric" else "custom_val"
+                )
+                for c in profile.feature_columns()[:6]
+            }
+            raw_json = st.text_area(
+                t("siem.custom_json_label"),
+                value=json.dumps(sample_payload, indent=2, default=str),
+                height=140,
+                help=TERMS["siem_custom_json"],
+                key="siem_custom_payload",
             )
-            with st.form("siem_custom_event_form"):
-                raw_payload = st.text_area(
-                    t("siem.custom_json_label"),
-                    value=default_json,
-                    height=180,
-                )
-                submitted = st.form_submit_button(
-                    t("siem.custom_inject_btn"),
-                    icon=":material/send:",
-                )
-            if submitted:
+            if st.button(
+                t("siem.inject_custom_btn"),
+                icon=":material/send:",
+                help=TERMS["siem_inject_custom_btn"],
+                key="siem_inject_custom",
+            ):
                 try:
-                    parsed = json.loads(raw_payload)
-                    custom_ev = SyntheticAttackFactory.from_custom_payload(
-                        parsed,
-                        user_id=uid,
-                        default_timestamp=engine.detector.last_timestamp + timedelta(minutes=2),
+                    payload = json.loads(raw_json)
+                    ev = AnomalyInjectorFactory.from_custom_payload(
+                        payload,
+                        profile=profile,
+                        entity_id=engine.source.entity_id,
+                        default_timestamp=engine.detector.last_timestamp,
+                        baseline_fields=engine.detector.last_baseline_fields,
                     )
-                    engine.inject(custom_ev)
-                    if not st.session_state.get("siem_running", False):
-                        engine.step()
-                    st.success(t("siem.custom_inject_ok"))
+                    engine.inject(ev)
+                    engine.step()
+                    st.success(t("siem.custom_injected_ok"))
+                    st.rerun()
                 except Exception as exc:
-                    st.error(t("siem.custom_inject_err", error=str(exc)))
+                    st.error(str(exc))
 
-# ---------------------------------------------------------------------------
-# Live auto-refreshing SOC Dashboard fragment
-# ---------------------------------------------------------------------------
-
-# Batch multiple events per 200ms UI tick when speed_eps > 5 so unbounded ev/s stays smooth
-tick_sec = max(0.2, 1.0 / float(speed_eps))
-events_per_tick = max(1, round(float(speed_eps) * tick_sec))
-run_interval = tick_sec if st.session_state.get("siem_running", False) else None
+# ------------------------------------------------------------------
+# Automatic Live Streaming Fragment (ticks without full page reload)
+# ------------------------------------------------------------------
+run_every = float(tick_interval) if is_streaming else None
 
 
-@st.fragment(run_every=run_interval)
-def _render_live_soc_dashboard() -> None:
-    if st.session_state.get("siem_running", False):
-        for _ in range(events_per_tick):
-            alert = engine.step()
-            if alert is None:
-                st.session_state.siem_running = False
-                st.rerun(scope="app")
+@st.fragment(run_every=run_every)
+def _live_siem_stream_fragment() -> None:
+    eng = st.session_state["_siem_engine"]
+    sink = st.session_state["_siem_sink"]
+
+    if st.session_state.get("_siem_streaming", False) and not eng.is_exhausted:
+        for _ in range(int(events_per_tick)):
+            if eng.is_exhausted:
                 break
+            eng.step()
+        if eng.is_exhausted:
+            st.session_state["_siem_streaming"] = False
+            st.rerun(scope="app")
 
     alerts = sink.alerts
-    total_replay_n = (
-        engine.source.total_replay_events if isinstance(engine.source, ParquetReplaySource) else 0
-    )
-    remaining_n = engine.remaining_source_events or 0
-    replayed_n = max(0, total_replay_n - remaining_n)
+    stats = summarize_siem_alerts(alerts)
+    remaining = eng.remaining_source_events or 0
+    total_expected = stats["total_processed"] + remaining
 
-    # Progress & status bar
-    if total_replay_n > 0:
+    if total_expected > 0:
         st.progress(
-            min(1.0, replayed_n / total_replay_n),
+            min(1.0, stats["total_processed"] / total_expected),
             text=t(
-                "siem.progress_text",
-                replayed=replayed_n,
-                total=total_replay_n,
-                queued=engine.pending_injections,
+                "siem.stream_progress_text",
+                processed=stats["total_processed"],
+                total=total_expected,
+                phase=eng.detector.current_phase,
             ),
         )
 
-    # KPI Row
-    stats = summarize_siem_alerts(alerts)
-    total_proc = stats["total_processed"]
-    n_high = stats["high_alerts"]
-    n_mfa = stats["mfa_count"]
-    avg_ms = stats["avg_inference_ms"]
-    cur_phase = engine.detector.current_phase
-    train_steps = engine.detector.train_steps
-    last_loss = engine.detector.last_train_loss
-    loss_delta = f"loss {last_loss:.4f}" if last_loss is not None else None
-    cur_thr = engine.detector.tier_thresholds["ALERT"]
-    thr_delta: str | None = None
-    if engine.detector.adaptive_threshold and cur_phase == "MONITORING":
-        delta_val = cur_thr - engine.detector.static_alert_threshold
-        thr_delta = f"{delta_val:+.4f}"
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        t("siem.metric_processed"),
+        f"{stats['total_processed']} / {total_expected}",
+        delta=eng.detector.current_phase,
+        delta_color="off",
+        help=TERMS["siem_metric_processed"],
+        border=True,
+        height="stretch",
+    )
+    k2.metric(
+        t("siem.metric_high_alerts"),
+        str(stats["high_alerts"]),
+        help=TERMS["siem_metric_high_alerts"],
+        border=True,
+        height="stretch",
+    )
+    k3.metric(
+        t("siem.metric_train_steps"),
+        str(eng.detector.train_steps),
+        help=TERMS["siem_metric_train_steps"],
+        border=True,
+        height="stretch",
+    )
+    k4.metric(
+        t("siem.metric_latency"),
+        f"{stats['avg_inference_ms']:.2f} ms",
+        help=TERMS["siem_metric_latency"],
+        border=True,
+        height="stretch",
+    )
 
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric(t("siem.kpi_processed"), f"{total_proc}", delta=cur_phase, delta_color="off")
-    k2.metric(t("siem.kpi_train_steps"), f"{train_steps}", delta=loss_delta, delta_color="off")
-    k3.metric(t("siem.kpi_alerts"), f"{n_high}")
-    k4.metric(t("siem.kpi_mfa"), f"{n_mfa}")
-    k5.metric(t("siem.kpi_threshold"), f"{cur_thr:.4f}", delta=thr_delta, delta_color="off")
-    k6.metric(t("siem.kpi_latency"), f"{avg_ms:.2f} ms")
+    tc = stats["tier_counts"]
+    st.markdown(
+        f":green-badge[ALLOW: {tc.get('ALLOW', 0)}] "
+        f":blue-badge[MFA: {tc.get('MFA', 0)}] "
+        f":orange-badge[ALERT: {tc.get('ALERT', 0)}] "
+        f":red-badge[BLOCK: {tc.get('BLOCK', 0)}] "
+        f":gray-badge[{t('studio.rba_rule_escalated_badge', count=stats['escalated_count'])}]",
+        help=TERMS["rba_decision"],
+    )
 
     if not alerts:
-        st.info(t("siem.empty_stream_hint"), icon=":material/sensors:")
+        st.info(t("siem.empty_stream_info"), icon=":material/info:")
         return
 
-    stream_df = _alerts_to_dataframe(alerts)
+    display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
+    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
+    rows = []
+    ctx_cols = profile.effective_context_cols()
+    for a in visible_alerts:
+        has_label = a.event.ground_truth_anomaly is not None or a.event.source == "injected"
+        if not has_label:
+            outcome = ""
+        else:
+            is_gt = bool(a.event.ground_truth_anomaly) or a.event.source == "injected"
+            if is_gt and a.tier in ("ALERT", "BLOCK", "MFA"):
+                outcome = "TP"
+            elif is_gt and a.tier == "ALLOW":
+                outcome = "FN"
+            elif (not is_gt) and a.tier in ("ALERT", "BLOCK"):
+                outcome = "FP"
+            else:
+                outcome = "TN"
+        rec = {
+            "event_idx": a.event_index,
+            "timestamp": a.event.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "score": round(a.score, 5),
+            "threshold": round(a.threshold, 5),
+            "tier": a.tier,
+            "phase": a.phase,
+            "source": a.event.source,
+            "scenario": a.event.anomaly_scenario or "",
+            "outcome": outcome,
+            "analyst_tag": a.analyst_tag,
+            "rules": ", ".join(translate_rule_text(r) for r in a.triggered_rules),
+            "top_reason": translate_feature_reason(a.top_reasons[0]["feature"]) if a.top_reasons else "",
+        }
+        for c in ctx_cols:
+            if c != profile.timestamp_col and c in a.event.fields:
+                rec[c] = str(a.event.fields[c])
+        rows.append(rec)
 
-    # Live Anomaly Timeline Chart
+    stream_df = pd.DataFrame(rows)
+
     with st.container(border=True):
-        hdr_col, win_ctrl_col, unlim_col, log_col = st.columns(
-            [2.2, 0.85, 0.65, 0.65], vertical_alignment="bottom"
-        )
-        with hdr_col:
-            card_header(
-                t("siem.chart_title"),
-                caption=t("siem.chart_caption", mode=engine.detector.scoring_mode.upper()),
+        card_header(t("siem.timeline_title"), t("siem.timeline_caption"), help=TERMS["siem_timeline"])
+        ctrl_c1, ctrl_c2 = st.columns([3, 1], vertical_alignment="bottom")
+        with ctrl_c1:
+            max_chart_events = st.segmented_control(
+                t("siem.chart_max_events_label"),
+                options=[50, 100, 250, 500, 1000, 0],
+                default=250,
+                format_func=lambda n: t("siem.chart_max_events_all") if n == 0 else str(n),
+                required=True,
+                help=TERMS["siem_chart_max_events"],
+                key="siem_chart_max_events",
             )
-        with unlim_col:
-            chart_unlimited = st.toggle(
-                t("siem.chart_unlimited_label"),
+        with ctrl_c2:
+            log_scale = st.toggle(
+                t("siem.chart_log_mse_label") if scoring_mode == "mse" else t("siem.chart_log_scale_label"),
                 value=False,
-                key="siem_chart_unlimited",
-            )
-        with win_ctrl_col:
-            chart_window = int(
-                st.number_input(
-                    t("siem.chart_window_label"),
-                    min_value=10,
-                    value=50,
-                    step=10,
-                    disabled=chart_unlimited,
-                    key="siem_chart_window",
-                )
-            )
-        with log_col:
-            chart_log_scale = st.toggle(
-                t("siem.chart_log_scale_label"),
-                value=False,
+                help=TERMS["siem_chart_log_scale"],
                 key="siem_chart_log_scale",
             )
-
-        plot_df = stream_df if chart_unlimited else stream_df.tail(chart_window)
+        chart_stream_df = (
+            stream_df.tail(int(max_chart_events))
+            if max_chart_events and int(max_chart_events) > 0
+            else stream_df
+        )
         render_siem_live_timeline(
-            plot_df,
-            thresholds=engine.detector.tier_thresholds,
-            scoring_mode=engine.detector.scoring_mode,
-            adaptive_threshold=engine.detector.adaptive_threshold,
-            log_scale=chart_log_scale,
-            key="siem_live_timeline_chart",
+            chart_stream_df,
+            thresholds=eng.detector.tier_thresholds,
+            scoring_mode=str(scoring_mode),
+            adaptive_threshold=bool(adaptive_threshold),
+            log_scale=bool(log_scale),
+            key="siem_live_chart",
         )
 
-    # SOC Alert Feed + SIEM Payload Inspector
-    feed_col, payload_col = st.columns([1.45, 1.0], vertical_alignment="top")
-
-    with feed_col:
-        with st.container(border=True):
-            card_header(
-                t("siem.feed_title"),
-                caption=t("siem.feed_caption"),
-            )
-            tier_filter = st.pills(
-                t("siem.tier_filter_label"),
-                options=["ALLOW", "MFA", "ALERT", "BLOCK"],
-                default=["ALLOW", "MFA", "ALERT", "BLOCK"],
-                selection_mode="multi",
-                key="siem_tier_filter",
-            )
-            filtered_df = stream_df[stream_df["tier"].isin(tier_filter)] if tier_filter else stream_df.iloc[0:0]
-            display_df = filtered_df.iloc[::-1][
-                [
-                    "event_idx",
-                    "timestamp",
-                    "phase",
-                    "tier_label",
-                    "analyst_tag",
-                    "source",
-                    "country",
-                    "asn",
-                    "ip_address",
-                    "score",
-                    "percentile_pct",
-                    "reasons",
-                ]
-            ]
-            st.dataframe(
-                display_df,
-                hide_index=True,
-                width="stretch",
-                height=380,
-                column_config={
-                    "event_idx": st.column_config.NumberColumn("#", width="small"),
-                    "timestamp": st.column_config.TextColumn(t("siem.col_time")),
-                    "phase": st.column_config.TextColumn(t("siem.col_phase"), width="small"),
-                    "tier_label": st.column_config.TextColumn(t("siem.col_tier")),
-                    "analyst_tag": st.column_config.TextColumn(t("siem.col_tag"), width="small"),
-                    "source": st.column_config.TextColumn(t("siem.col_source"), width="small"),
-                    "country": st.column_config.TextColumn(t("siem.col_country"), width="small"),
-                    "asn": st.column_config.TextColumn("ASN", width="small"),
-                    "ip_address": st.column_config.TextColumn("IP"),
-                    "score": st.column_config.NumberColumn(t("siem.col_score"), format="%.5f"),
-                    "percentile_pct": st.column_config.NumberColumn(t("siem.col_pct"), format="%.1f%%"),
-                    "reasons": st.column_config.TextColumn(t("siem.col_reasons"), width="large"),
-                },
-            )
-
-    with payload_col:
-        with st.container(border=True):
-            card_header(
-                t("siem.payload_title"),
-                caption=t("siem.payload_caption"),
-            )
-            siem_fmt = st.segmented_control(
-                t("siem.format_label"),
-                options=["ecs", "splunk"],
-                default="ecs",
-                format_func=lambda f: "Elasticsearch ECS" if f == "ecs" else "Splunk HEC",
-                key="siem_payload_format",
-                width="stretch",
-            ) or "ecs"
-
-            alerts_by_idx = {a.event_index: a for a in alerts}
-            alert_indices = list(alerts_by_idx.keys())
-            chosen_idx = st.selectbox(
-                t("siem.inspect_event_label"),
-                options=list(reversed(alert_indices)),
-                index=0,
-                format_func=lambda idx: (
-                    f"#{idx} · {alerts_by_idx[idx].tier} · {_format_tag_short(alerts_by_idx[idx].analyst_tag)} · "
-                    f"{alerts_by_idx[idx].event.country} ({alerts_by_idx[idx].event.ip_address})"
+    with st.container(border=True):
+        feed_ctrl = card_header(t("siem.feed_title"), t("siem.feed_caption"), help=TERMS["siem_feed"])
+        export_cli = "\n".join(
+            [
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "simulate",
+                        "--parquet",
+                        ws.events_path,
+                        "--profile",
+                        ds_id,
+                        "--format",
+                        "ecs",
+                        "--output",
+                        f"{ds_id}_{ent_slug}_ecs.jsonl",
+                    ]
                 ),
-                key="siem_inspect_event_select",
+                format_cli_command(
+                    [
+                        "uv",
+                        "run",
+                        "python",
+                        "-m",
+                        "cli",
+                        "simulate",
+                        "--parquet",
+                        ws.events_path,
+                        "--profile",
+                        ds_id,
+                        "--format",
+                        "splunk",
+                        "--output",
+                        f"{ds_id}_{ent_slug}_splunk_hec.jsonl",
+                    ]
+                ),
+            ]
+        )
+        render_cli_tip(export_cli, note=t("cli_tip.siem_export_note"), container=feed_ctrl)
+        st.dataframe(
+            stream_df.iloc[::-1].head(200),
+            hide_index=True,
+            height=340,
+            column_config={
+                "event_idx": st.column_config.NumberColumn("event_idx", help=TERMS["siem_col_event_idx"]),
+                "timestamp": st.column_config.TextColumn("timestamp", help=TERMS["siem_col_timestamp"]),
+                "score": st.column_config.NumberColumn("score", help=TERMS["col_score"]),
+                "threshold": st.column_config.NumberColumn("threshold", help=TERMS["threshold_sigma"]),
+                "tier": st.column_config.TextColumn("tier", help=TERMS["rba_decision"]),
+                "phase": st.column_config.TextColumn("phase", help=TERMS["siem_col_phase"]),
+                "source": st.column_config.TextColumn("source", help=TERMS["siem_col_source"]),
+                "scenario": st.column_config.TextColumn("scenario", help=TERMS["siem_injector"]),
+                "outcome": st.column_config.TextColumn("outcome", help=TERMS["siem_col_outcome"]),
+                "analyst_tag": st.column_config.TextColumn("analyst_tag", help=TERMS["siem_col_analyst_tag"]),
+                "rules": st.column_config.TextColumn("rules", help=TERMS["rule_escalation"]),
+                "top_reason": st.column_config.TextColumn("top_reason", help=TERMS["explainability"]),
+            },
+            alt="Live auto-streaming scored SIEM alerts with dynamic entity context and reasons",
+        )
+
+        fb_result: dict | None = None
+        fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+        with fb_c1:
+            fb_idx = st.selectbox(
+                t("siem.feedback_event_label"),
+                options=[a.event_index for a in reversed(alerts[-100:])],
+                help=TERMS["siem_feedback_event"],
+                key="siem_fb_idx",
             )
-            inspected = alerts_by_idx[int(chosen_idx)]
-
-            # SOC Analyst Feedback Tagging (TP/TN Default, False Positive, False Negative)
-            tag_labels = {
-                "default": t("siem.tag_default"),
-                "false_positive": t("siem.tag_fp"),
-                "false_negative": t("siem.tag_fn"),
-            }
-            selected_tag = st.segmented_control(
-                t("siem.analyst_tag_label"),
-                options=["default", "false_positive", "false_negative"],
-                default=inspected.analyst_tag,
-                format_func=lambda v: tag_labels[v],
-                key=f"siem_analyst_tag_{int(chosen_idx)}",
-                width="stretch",
-            ) or "default"
-
+        with fb_c2:
+            fb_tag = st.segmented_control(
+                t("siem.feedback_tag_label"),
+                options=list(ANALYST_TAGS),
+                default="false_positive",
+                required=True,
+                help=TERMS["siem_feedback_tag"],
+                key="siem_fb_tag",
+            )
+        with fb_c3:
             if st.button(
-                t("siem.apply_tag_btn"),
-                icon=":material/fact_check:",
+                t("siem.feedback_apply_btn"),
+                type="primary",
+                help=TERMS["siem_feedback_apply"],
                 width="stretch",
-                key=f"siem_apply_tag_{int(chosen_idx)}",
+                key="siem_fb_apply",
             ):
-                fb_res = engine.tag_event(int(chosen_idx), selected_tag)
-                st.session_state.siem_last_feedback = fb_res
-                st.rerun(scope="fragment")
+                fb_result = eng.tag_event(int(fb_idx), str(fb_tag))
 
-            last_fb = st.session_state.get("siem_last_feedback")
-            if last_fb and last_fb.get("event_index") == int(chosen_idx):
-                fb_tag = last_fb["tag"]
-                if fb_tag == "false_positive":
-                    st.success(
-                        t(
-                            "siem.feedback_fp_ok",
-                            idx=last_fb["event_index"],
-                            before=last_fb["score_before"],
-                            after=last_fb["score_after"],
-                            thr_before=last_fb["threshold_before"],
-                            thr_after=last_fb["threshold_after"],
-                        ),
-                        icon=":material/check_circle:",
-                    )
-                elif fb_tag == "false_negative":
-                    st.warning(
-                        t(
-                            "siem.feedback_fn_ok",
-                            idx=last_fb["event_index"],
-                            before=last_fb["score_before"],
-                            after=last_fb["score_after"],
-                            thr_before=last_fb["threshold_before"],
-                            thr_after=last_fb["threshold_after"],
-                        ),
-                        icon=":material/gpp_bad:",
-                    )
-                else:
-                    st.info(
-                        t(
-                            "siem.feedback_default_ok",
-                            idx=last_fb["event_index"],
-                            after=last_fb["score_after"],
-                        ),
-                        icon=":material/verified:",
-                    )
+        if fb_result is not None:
+            tag_applied = fb_result["tag"]
+            if tag_applied == "false_positive":
+                st.success(
+                    t(
+                        "siem.feedback_fp_ok",
+                        idx=fb_result["event_index"],
+                        before=fb_result["score_before"],
+                        after=fb_result["score_after"],
+                        thr_before=fb_result["threshold_before"],
+                        thr_after=fb_result["threshold_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
+            elif tag_applied == "false_negative":
+                st.success(
+                    t(
+                        "siem.feedback_fn_ok",
+                        idx=fb_result["event_index"],
+                        before=fb_result["score_before"],
+                        after=fb_result["score_after"],
+                        thr_before=fb_result["threshold_before"],
+                        thr_after=fb_result["threshold_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
+            else:
+                st.success(
+                    t(
+                        "siem.feedback_default_ok",
+                        idx=fb_result["event_index"],
+                        after=fb_result["score_after"],
+                    ),
+                    icon=":material/check_circle:",
+                )
 
-            payload_dict = (
-                inspected.to_ecs_dict() if siem_fmt == "ecs" else inspected.to_splunk_hec_dict()
-            )
-            st.json(payload_dict, expanded=2)
-
+        ex_c1, ex_c2 = st.columns(2)
+        with ex_c1:
             st.download_button(
-                t("siem.download_jsonl_btn", fmt="ECS" if siem_fmt == "ecs" else "Splunk HEC"),
-                data=lambda: alerts_to_jsonl(alerts, siem_fmt),
-                file_name=f"siem_alerts_{siem_fmt}.jsonl",
+                t("siem.export_ecs_btn"),
+                data=lambda: alerts_to_jsonl(sink.alerts, "ecs", profile=profile).encode("utf-8"),
+                file_name=f"{ds_id}_{ent_slug}_ecs.jsonl",
                 mime="application/x-ndjson",
                 icon=":material/download:",
+                help=TERMS["siem_export_ecs"],
                 width="stretch",
-                key="siem_download_jsonl",
+            )
+        with ex_c2:
+            st.download_button(
+                t("siem.export_splunk_btn"),
+                data=lambda: alerts_to_jsonl(sink.alerts, "splunk", profile=profile).encode("utf-8"),
+                file_name=f"{ds_id}_{ent_slug}_splunk_hec.jsonl",
+                mime="application/x-ndjson",
+                icon=":material/download:",
+                help=TERMS["siem_export_splunk"],
+                width="stretch",
             )
 
 
-_render_live_soc_dashboard()
+_live_siem_stream_fragment()

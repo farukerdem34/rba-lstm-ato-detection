@@ -79,18 +79,14 @@ def t(key: str, *, lang: str | None = None, **kwargs: Any) -> str:
 
 
 def translate_feature_reason(feature_name: str, *, lang: str | None = None) -> str:
-    """Return a localized plain-language explanation for a numeric feature name."""
+    """Return a localized plain-language explanation for any generic or semantic feature name."""
+    from core.explain import feature_reason_text
+
     active = normalize_lang(lang) if lang is not None else get_lang()
     features_table = load_translations(active).get("features", {})
     if isinstance(features_table, dict) and feature_name in features_table:
         return str(features_table[feature_name])
-    if feature_name.startswith("is_new_"):
-        entity = feature_name.removeprefix("is_new_").replace("_", " ")
-        return t("features.is_new_fallback", lang=active, entity=entity)
-    if feature_name.startswith("hist_freq_"):
-        entity = feature_name.removeprefix("hist_freq_").replace("_", " ")
-        return t("features.hist_freq_fallback", lang=active, entity=entity)
-    return t("features.generic_fallback", lang=active, feature=feature_name)
+    return feature_reason_text(feature_name, lang=active)
 
 
 def translate_rule_text(rule_text: str, *, lang: str | None = None) -> str:

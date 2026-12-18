@@ -1,7 +1,8 @@
-"""SDV-powered realistic single-user synthetic RBA authentication dataset generator."""
+"""Schema-agnostic & profile-aware synthetic sequential dataset generator (heuristic + SDV)."""
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timedelta
 from typing import Any
@@ -10,580 +11,268 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
+from core.presets import rba_dataset_profile
+from core.schema import DatasetProfile
 from core.sdv_engine import (
     SYNTHESIZER_CHOICES,
-    fit_and_sample_normal_sessions,
-    load_sdv_report,
+    fit_and_sample_normal_events,
     prepare_normal_training_frame,
     save_sdv_report,
 )
+from core.siem.adapters import AnomalyInjectorFactory
 
-HOME_PROFILES = [
-    {
-        "country": "TR",
-        "region": "Istanbul",
-        "city": "Istanbul",
-        "asn": 9121,
-        "subnet": "88.242",
-        "mobile_asn": 16135,
-        "mobile_subnet": "176.234",
-        "alt_asn": 34984,
-        "alt_subnet": "95.70",
-        "alt_city": "Ankara",
-        "alt_region": "Ankara",
-        "base_rtt": 24.0,
-    },
-    {
-        "country": "DE",
-        "region": "Berlin",
-        "city": "Berlin",
-        "asn": 3320,
-        "subnet": "87.152",
-        "mobile_asn": 3209,
-        "mobile_subnet": "95.90",
-        "alt_asn": 8881,
-        "alt_subnet": "92.226",
-        "alt_city": "Munich",
-        "alt_region": "Bavaria",
-        "base_rtt": 21.0,
-    },
-    {
-        "country": "GB",
-        "region": "England",
-        "city": "London",
-        "asn": 2856,
-        "subnet": "81.149",
-        "mobile_asn": 12576,
-        "mobile_subnet": "82.132",
-        "alt_asn": 5089,
-        "alt_subnet": "86.18",
-        "alt_city": "Manchester",
-        "alt_region": "England",
-        "base_rtt": 20.0,
-    },
-    {
-        "country": "US",
-        "region": "California",
-        "city": "San Francisco",
-        "asn": 7922,
-        "subnet": "73.162",
-        "mobile_asn": 21928,
-        "mobile_subnet": "172.58",
-        "alt_asn": 7018,
-        "alt_subnet": "107.142",
-        "alt_city": "San Jose",
-        "alt_region": "California",
-        "base_rtt": 26.0,
-    },
-    {
-        "country": "NL",
-        "region": "North Holland",
-        "city": "Amsterdam",
-        "asn": 1136,
-        "subnet": "84.81",
-        "mobile_asn": 31615,
-        "mobile_subnet": "145.131",
-        "alt_asn": 33915,
-        "alt_subnet": "77.163",
-        "alt_city": "Rotterdam",
-        "alt_region": "South Holland",
-        "base_rtt": 19.0,
-    },
-    {
-        "country": "FR",
-        "region": "Ile-de-France",
-        "city": "Paris",
-        "asn": 3215,
-        "subnet": "90.84",
-        "mobile_asn": 15557,
-        "mobile_subnet": "176.158",
-        "alt_asn": 12322,
-        "alt_subnet": "82.65",
-        "alt_city": "Lyon",
-        "alt_region": "Auvergne-Rhone-Alpes",
-        "base_rtt": 22.0,
-    },
-]
-
-NORMAL_DEVICES = [
-    {
-        "device": "desktop",
-        "browser": "Chrome 122.0.6261",
-        "os": "Mac OS X 14.3",
-        "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3_1) AppleWebKit/537.36 Chrome/122.0.6261.94 Safari/537.36",
-        "weight": 0.58,
-    },
-    {
-        "device": "mobile",
-        "browser": "Mobile Safari 17.3",
-        "os": "iOS 17.3",
-        "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 Version/17.3 Mobile/15E148 Safari/604.1",
-        "weight": 0.28,
-    },
-    {
-        "device": "desktop",
-        "browser": "Chrome 122.0.6261",
-        "os": "Windows 11",
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.6261.94 Safari/537.36",
-        "weight": 0.10,
-    },
-    {
-        "device": "tablet",
-        "browser": "Mobile Safari 17.3",
-        "os": "iPadOS 17.3",
-        "ua": "Mozilla/5.0 (iPad; CPU OS 17_3 like Mac OS X) AppleWebKit/605.1.15 Version/17.3 Mobile/15E148 Safari/604.1",
-        "weight": 0.04,
-    },
-]
-
-ATTACKER_PROFILES = [
-    {
-        "country": "RU",
-        "region": "Moscow",
-        "city": "Moscow",
-        "asn": 49505,
-        "subnet": "185.220",
-        "device": "desktop",
-        "browser": "Firefox 78.0",
-        "os": "Linux Ubuntu",
-        "ua": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:78.0) Gecko/20100101 Firefox/78.0",
-    },
-    {
-        "country": "BR",
-        "region": "Sao Paulo",
-        "city": "Sao Paulo",
-        "asn": 28573,
-        "subnet": "177.92",
-        "device": "mobile",
-        "browser": "Chrome Mobile 83.0",
-        "os": "Android 10",
-        "ua": "Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 Chrome/83.0.4103.106 Mobile Safari/537.36",
-    },
-    {
-        "country": "CN",
-        "region": "Beijing",
-        "city": "Beijing",
-        "asn": 4134,
-        "subnet": "114.249",
-        "device": "desktop",
-        "browser": "Edge 84.0",
-        "os": "Windows 10",
-        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/84.0.4147.89 Safari/537.36 Edg/84.0.522.40",
-    },
-    {
-        "country": "RO",
-        "region": "Bucharest",
-        "city": "Bucharest",
-        "asn": 9009,
-        "subnet": "89.38",
-        "device": "desktop",
-        "browser": "HeadlessChrome 120.0",
-        "os": "Windows 7",
-        "ua": "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 HeadlessChrome/120.0.6099.109 Safari/537.36",
-        "is_bot": True,
-    },
-    {
-        "country": "NG",
-        "region": "Lagos",
-        "city": "Lagos",
-        "asn": 37148,
-        "subnet": "197.210",
-        "device": "desktop",
-        "browser": "python-requests 2.31",
-        "os": "Linux x86_64",
-        "ua": "python-requests/2.31.0",
-        "is_bot": True,
-    },
-]
-
-SCENARIO_CHOICES = (
-    "impossible_travel",
-    "credential_stuffing",
-    "new_device_night",
-    "bot_takeover",
-    "session_hijack",
+GENERIC_SCENARIOS: tuple[str, ...] = (
+    "numeric_spike",
+    "unseen_category_burst",
+    "cadence_shift",
 )
+AUTH_SCENARIOS: tuple[str, ...] = (
+    "impossible_travel",
+    "brute_force_burst",
+    "bot_legacy_ua",
+)
+SCENARIO_CHOICES: tuple[str, ...] = (*AUTH_SCENARIOS, *GENERIC_SCENARIOS)
 
 
-def _random_ip(rng: np.random.Generator, subnet: str) -> str:
-    return f"{subnet}.{int(rng.integers(1, 255))}.{int(rng.integers(1, 255))}"
+def available_synthetic_scenarios(profile: DatasetProfile) -> list[str]:
+    """Return all synthetic anomaly scenarios compatible with the given DatasetProfile."""
+    return AnomalyInjectorFactory.available_scenarios(profile)
 
 
-def _format_ts(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
-
-
-def _build_persona_seed_corpus(
-    rng: np.random.Generator,
+def _generate_heuristic_normal_rows(
+    profile: DatasetProfile,
     num_rows: int,
-    noise_level: float,
-) -> pl.DataFrame:
-    """Create a realistic multi-modal circadian behavioral seed corpus for standalone SDV fitting."""
-    home = HOME_PROFILES[int(rng.integers(0, len(HOME_PROFILES)))]
-    dev_weights = np.array([d["weight"] for d in NORMAL_DEVICES], dtype=np.float64)
-    dev_weights /= dev_weights.sum()
-
-    current_ts = datetime(2024, 1, 5, 9, 15, 0)
-    rows: list[dict[str, Any]] = []
-
-    for i in range(num_rows):
-        if i > 0:
-            is_burst = rng.random() < 0.14
-            if is_burst:
-                delta_sec = float(rng.uniform(45.0, 900.0))
-                current_ts = current_ts + timedelta(seconds=delta_sec)
-            else:
-                gap_hours = float(np.clip(rng.gamma(shape=1.6, scale=5.5), 0.75, 36.0))
-                candidate = current_ts + timedelta(hours=gap_hours)
-                is_wknd = candidate.weekday() >= 5
-                # Multi-modal circadian rhythm (morning / afternoon / evening)
-                if candidate.hour < 7 or candidate.hour > 23:
-                    peaks = [11, 15, 21] if is_wknd else [9, 14, 20]
-                    target_h = int(np.clip(rng.normal(rng.choice(peaks), 1.4), 7, 23))
-                    candidate = candidate.replace(
-                        hour=target_h,
-                        minute=int(rng.integers(0, 60)),
-                        second=int(rng.integers(0, 60)),
-                    )
-                    if candidate <= current_ts:
-                        candidate += timedelta(days=1)
-                current_ts = candidate.replace(microsecond=int(rng.integers(0, 1000)) * 1000)
-
-        is_wknd = current_ts.weekday() >= 5
-        # Slightly more mobile sessions on weekends
-        w = dev_weights.copy()
-        if is_wknd:
-            w[1] *= 1.45
-            w /= w.sum()
-        dev = NORMAL_DEVICES[int(rng.choice(len(NORMAL_DEVICES), p=w))]
-
-        # Correlate network/ASN/RTT with device type & noise_level
-        roll = rng.random()
-        if dev["device"] == "mobile" and roll < 0.65:
-            asn = home["mobile_asn"]
-            subnet = home["mobile_subnet"]
-            city, region = home["city"], home["region"]
-            rtt = float(np.clip(rng.lognormal(np.log(home["base_rtt"] * 2.1), 0.25), 15.0, 220.0))
-        elif roll < noise_level:
-            asn = home["alt_asn"]
-            subnet = home["alt_subnet"]
-            city, region = home["alt_city"], home["alt_region"]
-            rtt = float(np.clip(rng.lognormal(np.log(home["base_rtt"] * 2.6), 0.30), 18.0, 260.0))
-        else:
-            asn = home["asn"]
-            subnet = home["subnet"]
-            city, region = home["city"], home["region"]
-            rtt = float(np.clip(rng.lognormal(np.log(home["base_rtt"]), 0.20), 10.0, 120.0))
-
-        # Slightly higher typo failure rate on mobile
-        fail_prob = 0.045 if dev["device"] == "mobile" else 0.02
-        login_ok = bool(rng.random() > fail_prob)
-
-        rows.append({
-            "index": i,
-            "Login Timestamp": _format_ts(current_ts),
-            "User ID": 0,
-            "Round-Trip Time [ms]": round(rtt, 1),
-            "IP Address": _random_ip(rng, subnet),
-            "Country": home["country"],
-            "Region": region,
-            "City": city,
-            "ASN": int(asn),
-            "User Agent String": dev["ua"],
-            "Browser Name and Version": dev["browser"],
-            "OS Name and Version": dev["os"],
-            "Device Type": dev["device"],
-            "Login Successful": login_ok,
-            "Is Attack IP": False,
-            "Is Account Takeover": False,
-        })
-
-    return pl.DataFrame(rows).sort("Login Timestamp")
-
-
-def _select_attacker_profile(
+    *,
+    entity_id: str,
     rng: np.random.Generator,
-    home_countries: set[str],
-    scenario: str,
-) -> dict[str, Any]:
-    if scenario == "bot_takeover":
-        candidates = [p for p in ATTACKER_PROFILES if p.get("is_bot") and p["country"] not in home_countries]
-        if not candidates:
-            candidates = [p for p in ATTACKER_PROFILES if p.get("is_bot")]
-    else:
-        candidates = [p for p in ATTACKER_PROFILES if not p.get("is_bot") and p["country"] not in home_countries]
-        if not candidates:
-            candidates = [p for p in ATTACKER_PROFILES if p["country"] not in home_countries] or ATTACKER_PROFILES
-    return candidates[int(rng.integers(0, len(candidates)))]
-
-
-def _reconstruct_normal_rows(
-    sampled_df: pd.DataFrame,
-    uid: int,
-    rng: np.random.Generator,
-    start_ts: datetime,
+    start_time: datetime,
 ) -> list[dict[str, Any]]:
-    """Convert SDV-sampled normal feature rows into chronological 16-column RBA session dicts."""
-    current_ts = start_ts
-    sticky_ips: dict[str, str] = {}
+    """Synthesize a realistic normal behavioral baseline matching any DatasetProfile."""
+    ts = start_time
+    home_country = "US"
+    home_city = "Austin"
+    home_region = "TX"
+    home_asn = "15169"
+    home_ips = [f"10.24.1.{i}" for i in range(10, 15)]
+    normal_uas = [
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0", "Chrome 120.0", "Windows 11", "desktop"),
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_2) Safari/17.2", "Safari 17.2", "macOS 14", "desktop"),
+    ]
+
+    # Pick stable baseline distributions for arbitrary custom numeric & categorical columns
+    custom_num_params: dict[str, tuple[float, float]] = {}
+    custom_cat_pools: dict[str, list[str]] = {}
+    for col in profile.feature_columns():
+        if col.dtype == "numeric":
+            if col.role == "amount" or col.log_scale:
+                custom_num_params[col.name] = (45.0, 12.0)
+            else:
+                custom_num_params[col.name] = (float(rng.uniform(15.0, 80.0)), 4.0)
+        elif col.dtype == "categorical" and col.role == "none":
+            pool_sz = 4 if col.embed else 8
+            custom_cat_pools[col.name] = [f"{col.slug}_normal_{k}" for k in range(pool_sz)]
+
     rows: list[dict[str, Any]] = []
+    for _ in range(num_rows):
+        delta_sec = int(max(120, rng.lognormal(mean=8.1, sigma=0.55)))
+        ts = ts + timedelta(seconds=delta_sec)
+        # Bias toward entity's regular working hours (08:00-19:00) without moving backwards
+        if ts.hour > 19:
+            ts = (ts + timedelta(days=1)).replace(hour=int(rng.integers(9, 18)))
+        elif ts.hour < 8:
+            ts = ts.replace(hour=int(rng.integers(9, 18)))
 
-    for i, row in sampled_df.reset_index(drop=True).iterrows():
-        if i > 0:
-            delta_sec = float(np.clip(np.expm1(float(row["log_delta_sec"])), 10.0, 86400.0 * 4))
-            candidate = current_ts + timedelta(seconds=delta_sec)
-            # Gently steer multi-hour gaps toward the SDV-sampled circadian hour_of_day
-            if delta_sec >= 3600.0:
-                target_hour = int(np.clip(round(float(row["hour_of_day"])), 0, 23))
-                adjusted = candidate.replace(hour=target_hour)
-                if adjusted <= current_ts:
-                    adjusted += timedelta(days=1)
-                candidate = adjusted
-            current_ts = candidate.replace(microsecond=int(rng.integers(0, 1000)) * 1000)
+        ua_str, br_str, os_str, dev_str = normal_uas[int(rng.integers(0, len(normal_uas)))]
+        row: dict[str, Any] = {profile.timestamp_col: ts}
+        if profile.entity_col:
+            row[profile.entity_col] = entity_id
 
-        subnet = str(row["ip_subnet_16"])
-        # 80% IP stickiness within the same /16 subnet, 20% DHCP/mobile rotation
-        if subnet not in sticky_ips or rng.random() < 0.20:
-            sticky_ips[subnet] = _random_ip(rng, subnet)
-        ip_addr = sticky_ips[subnet]
+        for col in profile.columns:
+            if col.name in (profile.timestamp_col, profile.entity_col):
+                continue
+            if col.name == profile.label_col:
+                row[col.name] = 0
+            elif col.role == "attack_ip":
+                row[col.name] = False
+            elif col.dtype == "ignore":
+                continue
+            elif col.role == "ip":
+                row[col.name] = home_ips[int(rng.integers(0, len(home_ips)))]
+            elif col.role == "country":
+                row[col.name] = home_country
+            elif col.role == "region":
+                row[col.name] = home_region
+            elif col.role == "city":
+                row[col.name] = home_city
+            elif col.role == "asn":
+                row[col.name] = home_asn
+            elif col.role == "user_agent":
+                row[col.name] = ua_str
+            elif col.role == "browser":
+                row[col.name] = br_str
+            elif col.role == "os":
+                row[col.name] = os_str
+            elif col.role == "device":
+                row[col.name] = dev_str
+            elif col.role == "outcome":
+                row[col.name] = bool(rng.random() > 0.03)
+            elif col.dtype == "binary":
+                row[col.name] = bool(rng.random() > 0.15)
+            elif col.dtype == "numeric":
+                mu, sd = custom_num_params[col.name]
+                val = float(rng.normal(mu, sd))
+                if col.log_scale:
+                    val = max(1.0, val)
+                row[col.name] = round(val, 4)
+            else:
+                pool = custom_cat_pools.get(col.name, ["normal_a", "normal_b"])
+                row[col.name] = pool[int(rng.integers(0, len(pool)))]
 
-        try:
-            asn_int = int(float(row["ASN"]))
-        except (ValueError, TypeError):
-            asn_int = 0
-
-        rows.append({
-            "index": int(i),
-            "Login Timestamp": _format_ts(current_ts),
-            "User ID": int(uid),
-            "Round-Trip Time [ms]": round(float(row["Round-Trip Time [ms]"]), 1),
-            "IP Address": ip_addr,
-            "Country": str(row["Country"]),
-            "Region": str(row["Region"]),
-            "City": str(row["City"]),
-            "ASN": asn_int,
-            "User Agent String": str(row["User Agent String"]),
-            "Browser Name and Version": str(row["Browser Name and Version"]),
-            "OS Name and Version": str(row["OS Name and Version"]),
-            "Device Type": str(row["Device Type"]),
-            "Login Successful": bool(row["Login Successful"]),
-            "Is Attack IP": False,
-            "Is Account Takeover": False,
-        })
-
+        rows.append(row)
     return rows
 
 
-def _inject_ato_sequence(
-    normal_rows: list[dict[str, Any]],
+def _reconstruct_from_sdv_samples(
+    sampled_df: pd.DataFrame,
+    profile: DatasetProfile,
     *,
-    uid: int,
-    ato_position: float,
-    scenario: str,
-    rng: np.random.Generator,
+    entity_id: str,
+    start_time: datetime,
 ) -> list[dict[str, Any]]:
-    """Insert a realistic scenario-specific ATO event (and optional pre-attack probes) chronologically."""
-    total_target = len(normal_rows)
-    ato_idx = int(total_target * ato_position)
-
-    pre_fail_map = {
-        "impossible_travel": 0,
-        "credential_stuffing": 4,
-        "new_device_night": 0,
-        "bot_takeover": 4,
-        "session_hijack": 0,
-    }
-    pre_fail_count = pre_fail_map[scenario]
-    insert_at = max(1, min(ato_idx - pre_fail_count, len(normal_rows) - 2))
-
-    home_countries = {r["Country"] for r in normal_rows[:insert_at]}
-    attacker = _select_attacker_profile(rng, home_countries, scenario)
-
-    before_rows = normal_rows[:insert_at]
-    after_rows = normal_rows[insert_at + pre_fail_count + 1 :]
-
-    prev_ts = datetime.strptime(before_rows[-1]["Login Timestamp"], "%Y-%m-%d %H:%M:%S.%f")
-    current_ts = prev_ts
-    attack_rows: list[dict[str, Any]] = []
-
-    # Pre-attack failed attempts (credential stuffing / bot takeover / impossible travel probe)
-    for _ in range(pre_fail_count):
-        step_sec = float(rng.integers(8, 45)) if scenario == "bot_takeover" else float(rng.integers(20, 110))
-        current_ts = current_ts + timedelta(seconds=step_sec)
-        attack_rows.append({
-            "index": 0,
-            "Login Timestamp": _format_ts(current_ts),
-            "User ID": int(uid),
-            "Round-Trip Time [ms]": round(float(rng.uniform(140.0, 420.0)), 1),
-            "IP Address": _random_ip(rng, attacker["subnet"]),
-            "Country": attacker["country"],
-            "Region": attacker["region"],
-            "City": attacker["city"],
-            "ASN": int(attacker["asn"]),
-            "User Agent String": attacker["ua"],
-            "Browser Name and Version": attacker["browser"],
-            "OS Name and Version": attacker["os"],
-            "Device Type": attacker["device"],
-            "Login Successful": False,
-            "Is Attack IP": True,
-            "Is Account Takeover": False,
-        })
-
-    # ATO event timestamp according to scenario
-    if scenario == "impossible_travel":
-        current_ts = current_ts + timedelta(seconds=float(rng.integers(180, 1200)))
-    elif scenario in ("credential_stuffing", "bot_takeover"):
-        current_ts = current_ts + timedelta(seconds=float(rng.integers(12, 75)))
-    elif scenario == "session_hijack":
-        current_ts = current_ts + timedelta(seconds=float(rng.integers(120, 480)))
-    else:  # new_device_night
-        next_day = current_ts + timedelta(days=1)
-        current_ts = next_day.replace(
-            hour=int(rng.integers(2, 5)),
-            minute=int(rng.integers(0, 60)),
-            second=int(rng.integers(0, 60)),
-            microsecond=int(rng.integers(0, 1000)) * 1000,
-        )
-
-    attack_rows.append({
-        "index": 0,
-        "Login Timestamp": _format_ts(current_ts),
-        "User ID": int(uid),
-        "Round-Trip Time [ms]": round(float(rng.uniform(135.0, 410.0)), 1),
-        "IP Address": _random_ip(rng, attacker["subnet"]),
-        "Country": attacker["country"],
-        "Region": attacker["region"],
-        "City": attacker["city"],
-        "ASN": int(attacker["asn"]),
-        "User Agent String": attacker["ua"],
-        "Browser Name and Version": attacker["browser"],
-        "OS Name and Version": attacker["os"],
-        "Device Type": attacker["device"],
-        "Login Successful": True,
-        "Is Attack IP": True,
-        "Is Account Takeover": True,
-    })
-
-    # Shift post-ATO normal rows forward if needed so strict chronological order is preserved
-    if after_rows:
-        first_after_ts = datetime.strptime(after_rows[0]["Login Timestamp"], "%Y-%m-%d %H:%M:%S.%f")
-        min_after_ts = current_ts + timedelta(hours=float(rng.uniform(2.0, 8.0)))
-        if first_after_ts <= min_after_ts:
-            shift = min_after_ts - first_after_ts
-            shifted_after = []
-            for r in after_rows:
-                r_copy = dict(r)
-                dt = datetime.strptime(r["Login Timestamp"], "%Y-%m-%d %H:%M:%S.%f") + shift
-                r_copy["Login Timestamp"] = _format_ts(dt)
-                shifted_after.append(r_copy)
-            after_rows = shifted_after
-
-    combined = before_rows + attack_rows + after_rows
-    for idx, r in enumerate(combined):
-        r["index"] = idx
-    return combined
+    ts = start_time
+    rows: list[dict[str, Any]] = []
+    for _, srow in sampled_df.iterrows():
+        delta_sec = max(30.0, math.expm1(float(srow["log_delta_sec"])))
+        ts = ts + timedelta(seconds=delta_sec)
+        row: dict[str, Any] = {profile.timestamp_col: ts}
+        if profile.entity_col:
+            row[profile.entity_col] = entity_id
+        for col in profile.columns:
+            if col.name in (profile.timestamp_col, profile.entity_col):
+                continue
+            if col.name == profile.label_col:
+                row[col.name] = 0
+            elif col.role == "attack_ip":
+                row[col.name] = False
+            elif col.dtype == "ignore":
+                continue
+            elif col.name in sampled_df.columns:
+                val = srow[col.name]
+                if col.dtype == "numeric":
+                    row[col.name] = float(val)
+                elif col.dtype == "binary":
+                    row[col.name] = bool(val)
+                else:
+                    row[col.name] = str(val)
+        rows.append(row)
+    return rows
 
 
-def generate_synthetic_user(
-    user_id: int | None = None,
-    num_logins: int = 400,
-    ato_position: float = 0.75,
-    scenario: str = "impossible_travel",
-    noise_level: float = 0.05,
-    seed: int = 42,
-    output_dir: str = "data",
+def generate_synthetic_entity(
+    profile: DatasetProfile | None = None,
     *,
-    synthesizer: str = "gaussian_copula",
+    num_events: int = 300,
+    scenario: str | None = None,
+    entity_id: str = "synth_entity_01",
+    seed: int = 42,
+    output_path: str | None = None,
+    output_dir: str = "data",
+    synthesizer: str = "heuristic",
     reference_parquet: str | None = None,
-    epochs: int = 50,
-    evaluate: bool = True,
-) -> tuple[pl.DataFrame, str]:
-    """Generate a realistic single-user chronological RBA Parquet dataset using SDV 2.2.0.
-
-    Supports learning normal behavior from a real reference user Parquet (`reference_parquet`)
-    or from a rich multi-modal persona seed corpus, with SDV CAG FixedCombinations constraints
-    and official SDV QualityReport / DiagnosticReport sidecar output.
-    """
-    if num_logins < 100:
-        raise ValueError("num_logins en az 100 olmalıdır.")
-    if not 0.4 <= ato_position <= 0.9:
-        raise ValueError("ato_position 0.4 ile 0.9 arasında olmalıdır.")
-    if scenario not in SCENARIO_CHOICES:
-        raise ValueError(f"Geçersiz senaryo: {scenario}. Seçenekler: {SCENARIO_CHOICES}")
+    sdv_epochs: int = 40,
+    evaluate_sdv: bool = True,
+) -> tuple[pl.DataFrame, str, dict[str, Any] | None]:
+    """Generate a realistic single-entity Parquet dataset for ANY DatasetProfile."""
+    prof = profile or rba_dataset_profile()
     synth_key = synthesizer.lower()
     if synth_key not in SYNTHESIZER_CHOICES:
-        raise ValueError(f"Geçersiz synthesizer: {synthesizer}. Seçenekler: {SYNTHESIZER_CHOICES}")
+        raise ValueError(f"Unsupported synthesizer {synthesizer!r}. Choose from {SYNTHESIZER_CHOICES}.")
+
+    avail = available_synthetic_scenarios(prof)
+    chosen_scenario = scenario or avail[0]
+    if chosen_scenario not in avail:
+        raise ValueError(
+            f"Scenario {chosen_scenario!r} is not supported for profile {prof.profile_id!r}. "
+            f"Available: {avail}."
+        )
 
     rng = np.random.default_rng(seed)
-    uid = int(user_id) if user_id is not None else int(9_000_000 + rng.integers(100_000, 999_999))
+    start_time = datetime(2025, 1, 15, 9, 0, 0)
+    probe_injected = AnomalyInjectorFactory.generate(
+        chosen_scenario,
+        profile=prof,
+        entity_id=entity_id,
+        last_timestamp=start_time,
+    )
+    n_anom = len(probe_injected)
+    n_normal = max(25, int(num_events) - n_anom)
 
+    sdv_report: dict[str, Any] | None = None
     if synth_key == "heuristic":
-        seed_df = _build_persona_seed_corpus(rng, num_rows=num_logins, noise_level=noise_level)
-        normal_rows = seed_df.to_dicts()
-        for r in normal_rows:
-            r["User ID"] = int(uid)
-        report: dict[str, Any] = {
-            "synthesizer": "heuristic",
-            "reference_source": "standalone_persona",
-            "scenario": scenario,
-            "num_logins": int(num_logins),
-        }
+        normal_rows = _generate_heuristic_normal_rows(
+            prof, n_normal, entity_id=entity_id, rng=rng, start_time=start_time
+        )
     else:
-        if reference_parquet:
-            if not os.path.isfile(reference_parquet):
-                raise FileNotFoundError(f"Referans Parquet dosyası bulunamadı: {reference_parquet}")
+        if reference_parquet is not None:
             ref_df = pl.read_parquet(reference_parquet)
-            reference_source = os.path.basename(reference_parquet)
         else:
-            ref_df = _build_persona_seed_corpus(
-                rng,
-                num_rows=max(320, num_logins),
-                noise_level=noise_level,
+            seed_rows = _generate_heuristic_normal_rows(
+                prof, max(120, n_normal), entity_id=entity_id, rng=rng, start_time=start_time
             )
-            reference_source = "standalone_persona"
-
-        train_pd = prepare_normal_training_frame(ref_df)
-        sampled_normal_pd, report = fit_and_sample_normal_sessions(
+            ref_df = pl.DataFrame(seed_rows)
+        train_pd = prepare_normal_training_frame(ref_df, prof)
+        sampled_pd, sdv_report = fit_and_sample_normal_events(
             train_pd,
-            num_rows=num_logins,
+            prof,
+            num_rows=n_normal,
             synthesizer=synth_key,
-            epochs=epochs,
+            epochs=sdv_epochs,
             seed=seed,
-            evaluate=evaluate,
+            evaluate=evaluate_sdv,
         )
-        report["reference_source"] = reference_source
-        report["scenario"] = scenario
-        report["num_logins"] = int(num_logins)
-
-        normal_rows = _reconstruct_normal_rows(
-            sampled_normal_pd,
-            uid=uid,
-            rng=rng,
-            start_ts=datetime(2024, 1, 5, 9, 15, 0),
+        normal_rows = _reconstruct_from_sdv_samples(
+            sampled_pd, prof, entity_id=entity_id, start_time=start_time
         )
 
-    all_rows = _inject_ato_sequence(
-        normal_rows,
-        uid=uid,
-        ato_position=ato_position,
-        scenario=scenario,
-        rng=rng,
+    # Inject scenario anomaly strictly after the latest normal event
+    last_normal = max(normal_rows, key=lambda r: r[prof.timestamp_col])
+    last_ts: datetime = last_normal[prof.timestamp_col]
+    injected_events = AnomalyInjectorFactory.generate(
+        chosen_scenario,
+        profile=prof,
+        entity_id=entity_id,
+        last_timestamp=last_ts,
+        baseline_fields=last_normal,
     )
 
-    df = pl.DataFrame(all_rows).sort("Login Timestamp")
-    os.makedirs(output_dir, exist_ok=True)
-    output_path = os.path.join(output_dir, f"synthetic_user_{uid}.parquet")
+    anom_rows: list[dict[str, Any]] = []
+    for ev in injected_events:
+        row = dict(ev.fields)
+        row[prof.timestamp_col] = ev.timestamp
+        if prof.entity_col:
+            row[prof.entity_col] = entity_id
+        if prof.label_col:
+            row[prof.label_col] = 1 if ev.ground_truth_anomaly else 0
+        if (atk_col := prof.column_by_role("attack_ip")) is not None:
+            row[atk_col.name] = bool(ev.metadata.get("is_attack_ip", False))
+        anom_rows.append(row)
+
+    # Ensure every row has identical key schema
+    all_rows = normal_rows + anom_rows
+    df = pl.DataFrame(all_rows).sort(prof.timestamp_col)
+
+    if output_path is None:
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, f"synthetic_{prof.profile_id}_{chosen_scenario}_{entity_id}.parquet")
+    else:
+        parent = os.path.dirname(os.path.abspath(output_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
     df.write_parquet(output_path)
-    save_sdv_report(output_path, report)
-    return df, output_path
+    if sdv_report is not None:
+        report_path = os.path.splitext(output_path)[0] + "_sdv_report.json"
+        save_sdv_report(sdv_report, report_path)
+        sdv_report["report_path"] = report_path
 
-
-__all__ = [
-    "ATTACKER_PROFILES",
-    "HOME_PROFILES",
-    "NORMAL_DEVICES",
-    "SCENARIO_CHOICES",
-    "SYNTHESIZER_CHOICES",
-    "generate_synthetic_user",
-    "load_sdv_report",
-]
+    return df, output_path, sdv_report

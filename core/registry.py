@@ -10,6 +10,8 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Any
 
+from core.schema import atomic_write_json
+
 REGISTRY_FILENAME = "registry.json"
 VERSIONS_DIRNAME = "versions"
 REQUIRED_ARTIFACT_FILES = ("best_model.pt", "val_errors.npy", "model_config.json")
@@ -24,6 +26,7 @@ class VersionCompatibilityError(ValueError):
 def compute_meta_hash(meta: dict[str, Any]) -> str:
     """Return a stable short SHA-256 hash of schema-defining dataset metadata."""
     payload = {
+        "profile_hash": meta.get("profile_hash"),
         "num_cols": list(meta.get("num_cols", [])),
         "cat_dims": [int(d) for d in meta.get("cat_dims", [])],
         "seq_len": meta.get("seq_len"),
@@ -38,20 +41,6 @@ def _registry_path(model_dir: str) -> str:
 
 def _versions_root(model_dir: str) -> str:
     return os.path.join(model_dir, VERSIONS_DIRNAME)
-
-
-def _atomic_write_json(path: str, data: dict[str, Any]) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp_", suffix=".json")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, path)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
 
 
 def _atomic_copy_file(src: str, dst: str) -> None:
@@ -148,7 +137,7 @@ def allocate_version_dir(model_dir: str) -> tuple[str, str]:
     registry = load_registry(model_dir)
     _snapshot_legacy_if_needed(model_dir, registry)
     if registry["versions"] and not os.path.exists(_registry_path(model_dir)):
-        _atomic_write_json(_registry_path(model_dir), registry)
+        atomic_write_json(_registry_path(model_dir), registry)
 
     seq = _next_version_seq(registry)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -188,7 +177,7 @@ def commit_version(
     ]
     registry["versions"].append(entry)
     registry["active_version"] = version_id
-    _atomic_write_json(_registry_path(model_dir), registry)
+    atomic_write_json(_registry_path(model_dir), registry)
     return entry
 
 
@@ -280,7 +269,7 @@ def rollback_model(
     _mirror_version_to_root(model_dir, version_dir)
 
     registry["active_version"] = version_id
-    _atomic_write_json(_registry_path(model_dir), registry)
+    atomic_write_json(_registry_path(model_dir), registry)
     result = dict(target)
     result["is_active"] = True
     return result
@@ -314,5 +303,5 @@ def prune_versions(model_dir: str, keep_last: int = 5) -> list[str]:
             pruned.append(vid)
 
     registry["versions"] = remaining
-    _atomic_write_json(_registry_path(model_dir), registry)
+    atomic_write_json(_registry_path(model_dir), registry)
     return pruned

@@ -1,80 +1,73 @@
-"""Pluggable SIEM EventSource and AlertSink adapters plus live attack event factories."""
+"""Pluggable SIEM EventSource/AlertSink adapters and profile-aware + generic anomaly injectors."""
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
 
-from core.siem.schema import LoginEvent, SIEMAlert, parse_timestamp
+from core.schema import DatasetProfile
+from core.siem.schema import EventRecord, SIEMAlert, parse_timestamp
 
 
 @runtime_checkable
 class EventSource(Protocol):
-    """Protocol for any single-user login event stream source (Parquet, Elastic, Splunk, Kafka)."""
+    """Protocol for any single-entity event stream source (Parquet, Elastic, Splunk, Kafka)."""
 
-    def peek_remaining(self) -> int | None:
-        """Return number of remaining events if bounded, or None for unbounded live streams."""
-        ...
-
-    def next_event(self) -> LoginEvent | None:
-        """Return the next chronological LoginEvent, or None when exhausted."""
-        ...
-
-    def reset(self) -> None:
-        """Reset stream cursor to the beginning (if supported)."""
-        ...
+    def peek_remaining(self) -> int | None: ...
+    def next_event(self) -> EventRecord | None: ...
+    def reset(self) -> None: ...
 
 
 @runtime_checkable
 class AlertSink(Protocol):
-    """Protocol for any SIEM alert destination (in-memory UI feed, JSONL file, Elastic/Splunk HTTP)."""
+    """Protocol for any SIEM alert destination (in-memory UI feed, JSONL file, HTTP sink)."""
 
-    def emit(self, alert: SIEMAlert) -> None:
-        """Consume a scored SIEMAlert."""
-        ...
-
-    def flush(self) -> None:
-        """Flush buffered alerts."""
-        ...
-
-    def close(self) -> None:
-        """Release underlying resources."""
-        ...
+    def emit(self, alert: SIEMAlert) -> None: ...
+    def flush(self) -> None: ...
+    def close(self) -> None: ...
 
 
 class ParquetReplaySource:
-    """Chronological single-user Parquet replay source with Train+Val warm-up split support."""
+    """Chronological single-entity Parquet replay source driven by DatasetProfile."""
 
     def __init__(
         self,
         parquet_path: str,
+        profile: DatasetProfile,
         *,
         val_end_idx: int = 0,
         replay_all: bool = False,
     ) -> None:
         self.parquet_path = parquet_path
-        from core.preprocess import load_sorted_user_parquet  # lazy: polars is a research extra
+        self.profile = profile
+        from core.preprocess import load_sorted_entity_parquet  # lazy: polars is a research extra
 
-        df = load_sorted_user_parquet(parquet_path)
-        uid = str(df["User ID"][0]) if "User ID" in df.columns and df.height > 0 else Path(parquet_path).stem
-        self.user_id = uid
+        df = load_sorted_entity_parquet(parquet_path, profile)
+        if profile.entity_col and profile.entity_col in df.columns and df.height > 0:
+            eid = str(df[profile.entity_col][0])
+        else:
+            eid = Path(parquet_path).stem
+        self.entity_id = eid
 
         all_rows = df.to_dicts()
         split_idx = 0 if replay_all else max(0, min(int(val_end_idx), len(all_rows)))
-        self._warmup_events: list[LoginEvent] = [
-            LoginEvent.from_rba_row(r, user_id=uid, source="replay") for r in all_rows[:split_idx]
+        self._warmup_events: list[EventRecord] = [
+            EventRecord.from_row(r, profile, entity_id=eid, source="replay")
+            for r in all_rows[:split_idx]
         ]
-        self._replay_events: list[LoginEvent] = [
-            LoginEvent.from_rba_row(r, user_id=uid, source="replay") for r in all_rows[split_idx:]
+        self._replay_events: list[EventRecord] = [
+            EventRecord.from_row(r, profile, entity_id=eid, source="replay")
+            for r in all_rows[split_idx:]
         ]
         self._cursor = 0
 
     @property
-    def warmup_events(self) -> list[LoginEvent]:
+    def warmup_events(self) -> list[EventRecord]:
         return list(self._warmup_events)
 
     @property
@@ -88,7 +81,7 @@ class ParquetReplaySource:
     def peek_remaining(self) -> int | None:
         return max(0, len(self._replay_events) - self._cursor)
 
-    def next_event(self) -> LoginEvent | None:
+    def next_event(self) -> EventRecord | None:
         if self._cursor >= len(self._replay_events):
             return None
         ev = self._replay_events[self._cursor]
@@ -99,160 +92,366 @@ class ParquetReplaySource:
         self._cursor = 0
 
 
-class SyntheticAttackFactory:
-    """Builds realistic live attack LoginEvents relative to a user's latest timestamp and baseline."""
+def _seed_fields(
+    profile: DatasetProfile,
+    entity_id: str,
+    timestamp: datetime,
+    baseline_fields: dict[str, Any] | None,
+) -> dict[str, Any]:
+    fields = dict(baseline_fields) if baseline_fields else {}
+    fields[profile.timestamp_col] = timestamp
+    if profile.entity_col:
+        fields[profile.entity_col] = entity_id
+    for col in profile.feature_columns():
+        if col.name not in fields:
+            if col.dtype == "numeric":
+                fields[col.name] = 10.0
+            elif col.dtype == "binary":
+                fields[col.name] = 1
+            else:
+                fields[col.name] = "Unknown"
+    return fields
+
+
+_ECS_ROLE_FIELDS: dict[str, str] = {
+    "ip": "source.ip",
+    "country": "source.geo.country_iso_code",
+    "region": "source.geo.region_name",
+    "city": "source.geo.city_name",
+    "asn": "source.as.number",
+    "user_agent": "user_agent.original",
+    "browser": "user_agent.name",
+    "os": "user_agent.os.full",
+    "device": "user_agent.device.name",
+    "outcome": "event.outcome",
+}
+
+_SPLUNK_ROLE_FIELDS: dict[str, str] = {
+    "ip": "src_ip",
+    "country": "src_country",
+    "region": "src_region",
+    "city": "src_city",
+    "asn": "src_asn",
+    "user_agent": "http_user_agent",
+    "browser": "browser",
+    "os": "os",
+    "device": "device_type",
+    "outcome": "action",
+}
+
+
+def _map_fields_to_profile(
+    raw_fields: dict[str, Any],
+    role_field_map: dict[str, str],
+    *,
+    profile: DatasetProfile,
+    entity_id: str,
+    timestamp: datetime,
+    baseline_fields: dict[str, Any] | None,
+) -> dict[str, Any]:
+    mapped = _seed_fields(profile, entity_id, timestamp, baseline_fields)
+    for col in profile.feature_columns():
+        if col.name in raw_fields:
+            mapped[col.name] = raw_fields[col.name]
+    for role, src_key in role_field_map.items():
+        if src_key in raw_fields and (col := profile.column_by_role(role)) is not None:
+            mapped[col.name] = raw_fields[src_key]
+    return mapped
+
+
+class AnomalyInjectorFactory:
+    """Builds profile-aware semantic attacks AND schema-agnostic generic anomaly events."""
+
+    @staticmethod
+    def available_scenarios(profile: DatasetProfile) -> list[str]:
+        scenarios: list[str] = []
+        packs = set(profile.active_semantic_packs())
+        if "geo" in packs:
+            scenarios.append("impossible_travel")
+        if "outcome" in packs:
+            scenarios.append("brute_force_burst")
+        if "user_agent" in packs:
+            scenarios.append("bot_legacy_ua")
+        if any(c.dtype == "numeric" for c in profile.feature_columns()):
+            scenarios.append("numeric_spike")
+        if profile.categorical_feature_columns():
+            scenarios.append("unseen_category_burst")
+        scenarios.append("cadence_shift")
+        return scenarios
+
+    @staticmethod
+    def generate(
+        scenario: str,
+        *,
+        profile: DatasetProfile,
+        entity_id: str,
+        last_timestamp: datetime,
+        baseline_fields: dict[str, Any] | None = None,
+    ) -> list[EventRecord]:
+        fn = getattr(AnomalyInjectorFactory, scenario, None)
+        if fn is None:
+            raise ValueError(
+                f"Unknown injection scenario {scenario!r}. "
+                f"Available for profile {profile.profile_id!r}: {AnomalyInjectorFactory.available_scenarios(profile)}."
+            )
+        return fn(
+            profile=profile,
+            entity_id=entity_id,
+            last_timestamp=last_timestamp,
+            baseline_fields=baseline_fields,
+        )
 
     @staticmethod
     def impossible_travel(
         *,
-        user_id: str,
+        profile: DatasetProfile,
+        entity_id: str,
         last_timestamp: datetime,
-        home_country: str = "US",
-    ) -> list[LoginEvent]:
-        """Single login 3 minutes after last activity from a distant foreign country & unseen ASN."""
-        foreign_country = "RU" if home_country.upper() != "RU" else "BR"
-        foreign_city = "Moscow" if foreign_country == "RU" else "Sao Paulo"
-        foreign_region = "Moscow" if foreign_country == "RU" else "Sao Paulo"
+        baseline_fields: dict[str, Any] | None = None,
+    ) -> list[EventRecord]:
+        ts = last_timestamp + timedelta(minutes=3)
+        fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+        cty_col = profile.column_by_role("country")
+        home_cty = str(fields.get(cty_col.name, "US")).upper() if cty_col else "US"
+        foreign_cty = "RU" if home_cty != "RU" else "BR"
+        if cty_col:
+            fields[cty_col.name] = foreign_cty
+        if (col := profile.column_by_role("region")) is not None:
+            fields[col.name] = "Moscow" if foreign_cty == "RU" else "Sao Paulo"
+        if (col := profile.column_by_role("city")) is not None:
+            fields[col.name] = "Moscow" if foreign_cty == "RU" else "Sao Paulo"
+        if (col := profile.column_by_role("ip")) is not None:
+            fields[col.name] = "185.220.101.47"
+        if (col := profile.column_by_role("asn")) is not None:
+            fields[col.name] = "49505"
+        if (col := profile.column_by_role("outcome")) is not None:
+            fields[col.name] = 1
         return [
-            LoginEvent(
-                timestamp=last_timestamp + timedelta(minutes=3),
-                user_id=user_id,
-                ip_address="185.220.101.47",
-                country=foreign_country,
-                region=foreign_region,
-                city=foreign_city,
-                asn="49505",
-                user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
-                browser="Chrome 120.0",
-                os_name="Linux x86_64",
-                device_type="desktop",
-                login_successful=True,
+            EventRecord(
+                timestamp=ts,
+                entity_id=entity_id,
+                fields=fields,
                 source="injected",
-                attack_scenario="impossible_travel",
-                ground_truth_ato=True,
-                is_attack_ip=True,
+                anomaly_scenario="impossible_travel",
+                ground_truth_anomaly=True,
+                metadata={"is_attack_ip": True},
             )
         ]
 
     @staticmethod
     def brute_force_burst(
         *,
-        user_id: str,
+        profile: DatasetProfile,
+        entity_id: str,
         last_timestamp: datetime,
-        home_country: str = "US",
+        baseline_fields: dict[str, Any] | None = None,
         failed_attempts: int = 4,
-    ) -> list[LoginEvent]:
-        """Rapid sequence of failed logins from an attack IP followed by a successful compromise."""
-        foreign_country = "CN" if home_country.upper() != "CN" else "RU"
-        events: list[LoginEvent] = []
-        for i in range(failed_attempts):
+    ) -> list[EventRecord]:
+        events: list[EventRecord] = []
+        cty_col = profile.column_by_role("country")
+        home_cty = str((baseline_fields or {}).get(cty_col.name, "US")).upper() if cty_col else "US"
+        foreign_cty = "CN" if home_cty != "CN" else "RU"
+        for i in range(failed_attempts + 1):
+            is_final = i == failed_attempts
+            ts = last_timestamp + timedelta(seconds=20 * (i + 1))
+            fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+            if cty_col:
+                fields[cty_col.name] = foreign_cty
+            if (col := profile.column_by_role("ip")) is not None:
+                fields[col.name] = "91.240.118.172"
+            if (col := profile.column_by_role("asn")) is not None:
+                fields[col.name] = "4134"
+            if (col := profile.column_by_role("outcome")) is not None:
+                fields[col.name] = 1 if is_final else 0
             events.append(
-                LoginEvent(
-                    timestamp=last_timestamp + timedelta(seconds=20 * (i + 1)),
-                    user_id=user_id,
-                    ip_address="91.240.118.172",
-                    country=foreign_country,
-                    region="Unknown",
-                    city="Unknown",
-                    asn="4134",
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/118.0",
-                    browser="Firefox 118.0",
-                    os_name="Windows 10",
-                    device_type="desktop",
-                    login_successful=False,
+                EventRecord(
+                    timestamp=ts,
+                    entity_id=entity_id,
+                    fields=fields,
                     source="injected",
-                    attack_scenario="brute_force_burst",
-                    ground_truth_ato=False,
-                    is_attack_ip=True,
+                    anomaly_scenario="brute_force_burst",
+                    ground_truth_anomaly=is_final,
+                    metadata={"is_attack_ip": True},
                 )
             )
-        events.append(
-            LoginEvent(
-                timestamp=last_timestamp + timedelta(seconds=20 * (failed_attempts + 1)),
-                user_id=user_id,
-                ip_address="91.240.118.172",
-                country=foreign_country,
-                region="Unknown",
-                city="Unknown",
-                asn="4134",
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/118.0",
-                browser="Firefox 118.0",
-                os_name="Windows 10",
-                device_type="desktop",
-                login_successful=True,
-                source="injected",
-                attack_scenario="brute_force_burst",
-                ground_truth_ato=True,
-                is_attack_ip=True,
-            )
-        )
         return events
 
     @staticmethod
     def bot_legacy_ua(
         *,
-        user_id: str,
+        profile: DatasetProfile,
+        entity_id: str,
         last_timestamp: datetime,
-        home_country: str = "US",
-    ) -> list[LoginEvent]:
-        """Automated script / legacy OS login from an unseen network."""
-        foreign_country = "NL" if home_country.upper() != "NL" else "DE"
+        baseline_fields: dict[str, Any] | None = None,
+    ) -> list[EventRecord]:
+        ts = last_timestamp + timedelta(minutes=8)
+        fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+        if (col := profile.column_by_role("ip")) is not None:
+            fields[col.name] = "45.155.205.93"
+        if (col := profile.column_by_role("asn")) is not None:
+            fields[col.name] = "202425"
+        if (col := profile.column_by_role("country")) is not None:
+            cur = str(fields.get(col.name, "US")).upper()
+            fields[col.name] = "NL" if cur != "NL" else "DE"
+        if (col := profile.column_by_role("user_agent")) is not None:
+            fields[col.name] = "python-requests/2.31.0 (Windows NT 5.1; headless)"
+        if (col := profile.column_by_role("browser")) is not None:
+            fields[col.name] = "python-requests 2.31"
+        if (col := profile.column_by_role("os")) is not None:
+            fields[col.name] = "Windows XP"
+        if (col := profile.column_by_role("device")) is not None:
+            fields[col.name] = "bot"
+        if (col := profile.column_by_role("outcome")) is not None:
+            fields[col.name] = 1
         return [
-            LoginEvent(
-                timestamp=last_timestamp + timedelta(minutes=8),
-                user_id=user_id,
-                ip_address="45.155.205.93",
-                country=foreign_country,
-                region="North Holland",
-                city="Amsterdam",
-                asn="202425",
-                user_agent="python-requests/2.31.0 (Windows NT 5.1; headless)",
-                browser="python-requests 2.31",
-                os_name="Windows XP",
-                device_type="bot",
-                login_successful=True,
+            EventRecord(
+                timestamp=ts,
+                entity_id=entity_id,
+                fields=fields,
                 source="injected",
-                attack_scenario="bot_legacy_ua",
-                ground_truth_ato=True,
-                is_attack_ip=True,
+                anomaly_scenario="bot_legacy_ua",
+                ground_truth_anomaly=True,
+                metadata={"is_attack_ip": True},
             )
         ]
+
+    @staticmethod
+    def numeric_spike(
+        *,
+        profile: DatasetProfile,
+        entity_id: str,
+        last_timestamp: datetime,
+        baseline_fields: dict[str, Any] | None = None,
+        multiplier: float = 20.0,
+    ) -> list[EventRecord]:
+        """Schema-agnostic anomaly: spike all numeric feature columns sharply above baseline."""
+        ts = last_timestamp + timedelta(minutes=2)
+        fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+        for col in profile.feature_columns():
+            if col.dtype == "numeric":
+                base_val = float(fields.get(col.name, 10.0) or 10.0)
+                spiked = max(abs(base_val) * multiplier, base_val + 1000.0)
+                fields[col.name] = round(spiked, 4)
+        return [
+            EventRecord(
+                timestamp=ts,
+                entity_id=entity_id,
+                fields=fields,
+                source="injected",
+                anomaly_scenario="numeric_spike",
+                ground_truth_anomaly=True,
+            )
+        ]
+
+    @staticmethod
+    def unseen_category_burst(
+        *,
+        profile: DatasetProfile,
+        entity_id: str,
+        last_timestamp: datetime,
+        baseline_fields: dict[str, Any] | None = None,
+        count: int = 3,
+    ) -> list[EventRecord]:
+        """Schema-agnostic anomaly: emit rapid events with never-before-seen categorical values."""
+        events: list[EventRecord] = []
+        for i in range(max(1, int(count))):
+            ts = last_timestamp + timedelta(seconds=15 * (i + 1))
+            fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+            for col in profile.categorical_feature_columns():
+                if col.role == "ip":
+                    fields[col.name] = f"198.51.100.{100 + i}"
+                elif col.role == "country":
+                    fields[col.name] = "ZZ"
+                else:
+                    fields[col.name] = f"__unseen_{col.slug}_{i}__"
+            events.append(
+                EventRecord(
+                    timestamp=ts,
+                    entity_id=entity_id,
+                    fields=fields,
+                    source="injected",
+                    anomaly_scenario="unseen_category_burst",
+                    ground_truth_anomaly=True,
+                )
+            )
+        return events
+
+    @staticmethod
+    def cadence_shift(
+        *,
+        profile: DatasetProfile,
+        entity_id: str,
+        last_timestamp: datetime,
+        baseline_fields: dict[str, Any] | None = None,
+        count: int = 5,
+        gap_seconds: int = 2,
+    ) -> list[EventRecord]:
+        """Schema-agnostic anomaly: off-hours high-velocity event burst."""
+        shifted_start = last_timestamp + timedelta(hours=12)
+        events: list[EventRecord] = []
+        for i in range(max(1, int(count))):
+            ts = shifted_start + timedelta(seconds=gap_seconds * (i + 1))
+            fields = _seed_fields(profile, entity_id, ts, baseline_fields)
+            events.append(
+                EventRecord(
+                    timestamp=ts,
+                    entity_id=entity_id,
+                    fields=fields,
+                    source="injected",
+                    anomaly_scenario="cadence_shift",
+                    ground_truth_anomaly=(i == count - 1),
+                )
+            )
+        return events
 
     @staticmethod
     def from_custom_payload(
         payload: dict[str, Any],
         *,
-        user_id: str,
+        profile: DatasetProfile,
+        entity_id: str,
         default_timestamp: datetime,
-    ) -> LoginEvent:
-        """Auto-detect ECS, Splunk CIM/HEC, or flat RBA dict and return a custom LoginEvent."""
+        baseline_fields: dict[str, Any] | None = None,
+    ) -> EventRecord:
+        """Accept ECS, Splunk, or arbitrary JSON matching DatasetProfile and return a custom EventRecord."""
         if "source" in payload and isinstance(payload.get("source"), dict):
-            ev = LoginEvent.from_ecs_dict(payload, user_id=user_id)
-            return LoginEvent(
-                **{**ev.__dict__, "source": "custom", "attack_scenario": "custom_ecs"}
+            ev = EventRecord.from_ecs_dict(payload, entity_id=entity_id)
+            mapped = _map_fields_to_profile(
+                ev.fields,
+                _ECS_ROLE_FIELDS,
+                profile=profile,
+                entity_id=entity_id,
+                timestamp=ev.timestamp,
+                baseline_fields=baseline_fields,
             )
-        if "event" in payload and isinstance(payload.get("event"), dict) or "src_ip" in payload:
-            ev = LoginEvent.from_splunk_dict(payload, user_id=user_id)
-            return LoginEvent(
-                **{**ev.__dict__, "source": "custom", "attack_scenario": "custom_splunk"}
+            return replace(ev, fields=mapped, source="custom", anomaly_scenario="custom_ecs")
+        if ("event" in payload and isinstance(payload.get("event"), dict)) or (
+            "src_ip" in payload and profile.column_by_name("src_ip") is None
+        ):
+            ev = EventRecord.from_splunk_dict(payload, entity_id=entity_id)
+            mapped = _map_fields_to_profile(
+                ev.fields,
+                _SPLUNK_ROLE_FIELDS,
+                profile=profile,
+                entity_id=entity_id,
+                timestamp=ev.timestamp,
+                baseline_fields=baseline_fields,
             )
+            return replace(ev, fields=mapped, source="custom", anomaly_scenario="custom_splunk")
 
-        ts_raw = payload.get("Login Timestamp") or payload.get("timestamp") or default_timestamp
-        return LoginEvent(
-            timestamp=parse_timestamp(ts_raw),
-            user_id=str(payload.get("User ID") or payload.get("user_id") or user_id),
-            ip_address=str(payload.get("IP Address") or payload.get("ip_address") or "198.51.100.42"),
-            country=str(payload.get("Country") or payload.get("country") or "US"),
-            region=str(payload.get("Region") or payload.get("region") or "Unknown"),
-            city=str(payload.get("City") or payload.get("city") or "Unknown"),
-            asn=str(payload.get("ASN") or payload.get("asn") or "64512"),
-            user_agent=str(payload.get("User Agent String") or payload.get("user_agent") or "Mozilla/5.0"),
-            browser=str(payload.get("Browser Name and Version") or payload.get("browser") or "Chrome 120.0"),
-            os_name=str(payload.get("OS Name and Version") or payload.get("os_name") or "Windows 10"),
-            device_type=str(payload.get("Device Type") or payload.get("device_type") or "desktop"),
-            login_successful=bool(payload.get("Login Successful", payload.get("login_successful", True))),
+        ts_raw = payload.get(profile.timestamp_col) or payload.get("timestamp") or default_timestamp
+        ts = parse_timestamp(ts_raw, profile.timestamp_format)
+        merged = _seed_fields(profile, entity_id, ts, baseline_fields)
+        merged.update(payload)
+        merged[profile.timestamp_col] = ts
+        if profile.entity_col:
+            merged[profile.entity_col] = str(merged.get(profile.entity_col) or entity_id)
+        return EventRecord.from_row(
+            merged,
+            profile,
+            entity_id=entity_id,
             source="custom",
-            attack_scenario="custom_event",
+            anomaly_scenario="custom_event",
         )
 
 
@@ -272,7 +471,6 @@ class InMemorySink:
         self.alerts.clear()
 
     def update_tag(self, event_index: int, analyst_tag: str) -> bool:
-        """Update the analyst_tag on the stored SIEMAlert matching event_index."""
         for i in range(len(self.alerts) - 1, -1, -1):
             if self.alerts[i].event_index == event_index:
                 self.alerts[i] = replace(self.alerts[i], analyst_tag=analyst_tag)
@@ -293,30 +491,37 @@ class JsonlFileSink:
         self,
         output: str | TextIO,
         *,
+        profile: DatasetProfile | None = None,
         siem_format: str = "ecs",
-        splunk_index: str = "rba_alerts",
-        splunk_sourcetype: str = "rba_lstm:alert",
+        splunk_index: str = "anomaly_alerts",
+        splunk_sourcetype: str = "adaptive_lstm:alert",
     ) -> None:
         fmt = siem_format.lower()
         if fmt not in ("ecs", "splunk", "splunk_hec"):
             raise ValueError(f"Unsupported SIEM format: {siem_format!r}. Use 'ecs' or 'splunk'.")
+        self.profile = profile
         self.siem_format = "ecs" if fmt == "ecs" else "splunk"
         self.splunk_index = splunk_index
         self.splunk_sourcetype = splunk_sourcetype
-        self._owns_stream = isinstance(output, str)
-        if isinstance(output, str):
+        if output == "-":
+            self._owns_stream = False
+            self._stream: TextIO = sys.stdout
+        elif isinstance(output, str):
+            self._owns_stream = True
             parent = os.path.dirname(output)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            self._stream: TextIO = open(output, "w", encoding="utf-8")
+            self._stream = open(output, "w", encoding="utf-8")
         else:
+            self._owns_stream = False
             self._stream = output
 
     def emit(self, alert: SIEMAlert) -> None:
         if self.siem_format == "ecs":
-            doc = alert.to_ecs_dict()
+            doc = alert.to_ecs_dict(profile=self.profile)
         else:
             doc = alert.to_splunk_hec_dict(
+                profile=self.profile,
                 index=self.splunk_index,
                 sourcetype=self.splunk_sourcetype,
             )

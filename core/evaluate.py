@@ -1,9 +1,10 @@
-"""Reconstruction-error inference, imbalance-aware metrics, and anomaly score plotting."""
+"""Adaptive reconstruction-error inference, supervised/unsupervised evaluation, and plotting."""
 
 from __future__ import annotations
 
 import json
 import os
+from typing import Any
 
 import numpy as np
 import torch
@@ -11,6 +12,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
+from core.schema import DatasetProfile
 
 
 class ModelCompatibilityError(RuntimeError):
@@ -18,29 +20,26 @@ class ModelCompatibilityError(RuntimeError):
 
 
 def _validate_model_compatibility(meta: dict, mcfg: dict) -> None:
-    """Verify saved model config matches current preprocessed feature dimensions when recorded."""
+    """Verify saved model config matches current preprocessed feature dimensions & profile hash."""
     expected_num_cols = list(meta["num_cols"])
     expected_cat_dims = list(meta["cat_dims"])
 
     saved_num_dim = mcfg.get("num_dim")
     if saved_num_dim is not None and int(saved_num_dim) != len(expected_num_cols):
         raise ModelCompatibilityError(
-            f"Kayıtlı model {saved_num_dim} sayısal öznitelikle eğitilmiş ancak mevcut işlenmiş veri "
-            f"{len(expected_num_cols)} sayısal öznitelik içeriyor. Lütfen modeli yeniden eğitin."
+            f"Saved model expects {saved_num_dim} numeric features, but processed data has {len(expected_num_cols)}."
         )
 
     saved_num_cols = mcfg.get("num_cols")
     if saved_num_cols is not None and list(saved_num_cols) != expected_num_cols:
         raise ModelCompatibilityError(
-            "Kayıtlı modelin sayısal öznitelik listesi mevcut işlenmiş veriyle eşleşmiyor. "
-            "Lütfen modeli yeniden eğitin."
+            "Saved model numeric feature list does not match current processed data; retrain the model."
         )
 
     saved_cat_dims = mcfg.get("cat_dims")
     if saved_cat_dims is not None and list(saved_cat_dims) != expected_cat_dims:
         raise ModelCompatibilityError(
-            f"Kayıtlı modelin kategorik boyutları ({saved_cat_dims}) mevcut işlenmiş veriyle "
-            f"({expected_cat_dims}) eşleşmiyor. Lütfen modeli yeniden eğitin."
+            f"Saved model categorical dims ({saved_cat_dims}) do not match processed data ({expected_cat_dims})."
         )
 
 
@@ -72,14 +71,14 @@ def compute_f_beta(y_true: np.ndarray, y_pred: np.ndarray, beta: float = 2.0) ->
 
 
 def compute_test_errors(
-    data_dir: str = "artifacts/processed",
-    model_dir: str = "artifacts/model",
+    data_dir: str,
+    model_dir: str,
     batch_size: int = 32,
     scoring_mode: str = "mse",
-) -> dict:
+) -> dict[str, Any]:
     mode = scoring_mode.lower()
     if mode not in ("mse", "mahalanobis"):
-        raise ValueError(f"Desteklenmeyen scoring_mode: {scoring_mode!r}. 'mse' veya 'mahalanobis' olmalıdır.")
+        raise ValueError(f"Unsupported scoring_mode: {scoring_mode!r}. Expected 'mse' or 'mahalanobis'.")
 
     with open(os.path.join(data_dir, "meta.json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
@@ -107,9 +106,7 @@ def compute_test_errors(
         )
     except RuntimeError as exc:
         raise ModelCompatibilityError(
-            "Kayıtlı model ağırlıkları mevcut işlenmiş veri şemasıyla uyumsuz "
-            "(ön işleme öznitelikleri veya boyutları değişmiş olabilir). "
-            "Lütfen modeli yeniden eğitin."
+            "Saved model weights do not match the current preprocessed feature schema; retrain the model."
         ) from exc
     model.eval()
 
@@ -119,10 +116,10 @@ def compute_test_errors(
         shuffle=False,
     )
 
-    test_mse_list = []
-    last_residuals_list = []
-    last_sq_errors_list = []
-    last_inputs_list = []
+    test_mse_list: list[float] = []
+    last_residuals_list: list[np.ndarray] = []
+    last_sq_errors_list: list[np.ndarray] = []
+    last_inputs_list: list[np.ndarray] = []
     with torch.no_grad():
         for batch_num, batch_cat in test_loader:
             recon = model(batch_num, batch_cat)
@@ -141,8 +138,7 @@ def compute_test_errors(
     if mode == "mahalanobis":
         if not has_maha_stats:
             raise FileNotFoundError(
-                f"Mahalanobis skorlaması için '{stats_path}' bulunamadı. "
-                "Lütfen modeli yeniden eğitin veya --scoring-mode mse kullanın."
+                f"Mahalanobis stats file '{stats_path}' not found; retrain or use scoring_mode='mse'."
             )
         with np.load(stats_path) as stats:
             mu = stats["mu"].astype(np.float64)
@@ -176,61 +172,127 @@ def evaluate_predictions(
     y_test: np.ndarray,
     sigma: float = 3.0,
     f_beta: float = 2.0,
-) -> dict:
-    val_mean = float(np.mean(val_errors))
-    val_std = float(np.std(val_errors))
-    threshold = float(val_mean + sigma * val_std)
-    preds = (test_errors > threshold).astype(int)
-    percentiles = compute_empirical_percentiles(test_errors, val_errors)
+) -> dict[str, Any]:
+    """Evaluate predictions in supervised (labeled) or unsupervised (unlabeled) mode."""
+    test_arr = np.asarray(test_errors, dtype=np.float64)
+    val_arr = np.asarray(val_errors, dtype=np.float64)
+    y_arr = np.asarray(y_test, dtype=int)
 
-    normal_count = int(np.sum(y_test == 0))
-    false_alarms = int(np.sum((preds == 1) & (y_test == 0)))
+    val_mean = float(np.mean(val_arr))
+    val_std = float(np.std(val_arr))
+    threshold = float(val_mean + sigma * val_std)
+    preds = (test_arr > threshold).astype(int)
+    percentiles = compute_empirical_percentiles(test_arr, val_arr)
+
+    has_labels = bool(np.any(y_arr >= 0))
+    top_order = np.argsort(test_arr)[::-1][: min(10, len(test_arr))]
+    top_anomalies = [
+        {
+            "window_idx": int(idx),
+            "score": float(test_arr[idx]),
+            "percentile": float(percentiles[idx]),
+            "flagged": bool(preds[idx] == 1),
+            "label": int(y_arr[idx]) if has_labels else None,
+        }
+        for idx in top_order
+    ]
+
+    score_summary = {
+        "min": float(np.min(test_arr)) if len(test_arr) else 0.0,
+        "median": float(np.median(test_arr)) if len(test_arr) else 0.0,
+        "p95": float(np.quantile(test_arr, 0.95)) if len(test_arr) else 0.0,
+        "p99": float(np.quantile(test_arr, 0.99)) if len(test_arr) else 0.0,
+        "max": float(np.max(test_arr)) if len(test_arr) else 0.0,
+    }
+
+    if not has_labels:
+        return {
+            "supervised": False,
+            "has_labels": False,
+            "sigma": float(sigma),
+            "val_mean": val_mean,
+            "val_std": val_std,
+            "threshold": threshold,
+            "preds": preds,
+            "percentiles": percentiles,
+            "score_summary": score_summary,
+            "top_anomalies": top_anomalies,
+            "normal_count": None,
+            "false_alarms": None,
+            "far": None,
+            "flagged_count": int(np.sum(preds == 1)),
+            "flagged_rate": float(np.mean(preds == 1)) if len(preds) else 0.0,
+            "total_windows": int(len(test_arr)),
+            "anomaly_indices": [],
+            "anomaly_idx": None,
+            "anomaly_score": None,
+            "anomaly_percentile": None,
+            "anomaly_detected_count": 0,
+            "rank": None,
+            "detected": False,
+            "roc_auc": None,
+            "pr_auc": None,
+            "precision": None,
+            "recall": None,
+            "f_beta_param": float(f_beta),
+            "f_beta": None,
+            "f2_score": None,
+            "f05_score": None,
+        }
+
+    normal_count = int(np.sum(y_arr == 0))
+    false_alarms = int(np.sum((preds == 1) & (y_arr == 0)))
     far = false_alarms / max(1, normal_count)
 
-    ato_indices = np.where(y_test == 1)[0]
-    has_ato = len(ato_indices) > 0
-    if has_ato:
-        ato_scores = test_errors[ato_indices]
-        best_pos = int(np.argmax(ato_scores))
-        ato_idx = int(ato_indices[best_pos])
-        ato_score = float(ato_scores[best_pos])
-        ato_percentile = float(percentiles[ato_idx])
-        rank = int(np.sum(test_errors > ato_score) + 1)
-        ato_detected_count = int(np.sum(preds[ato_indices] == 1))
-        detected = ato_detected_count > 0
+    anomaly_indices = np.where(y_arr == 1)[0]
+    has_anomaly = len(anomaly_indices) > 0
+    if has_anomaly:
+        anom_scores = test_arr[anomaly_indices]
+        best_pos = int(np.argmax(anom_scores))
+        anomaly_idx = int(anomaly_indices[best_pos])
+        anomaly_score = float(anom_scores[best_pos])
+        anomaly_percentile = float(percentiles[anomaly_idx])
+        rank = int(np.sum(test_arr > anomaly_score) + 1)
+        anomaly_detected_count = int(np.sum(preds[anomaly_indices] == 1))
+        detected = anomaly_detected_count > 0
     else:
-        ato_idx = None
-        ato_score = None
-        ato_percentile = None
+        anomaly_idx = None
+        anomaly_score = None
+        anomaly_percentile = None
         rank = None
-        ato_detected_count = 0
+        anomaly_detected_count = 0
         detected = False
 
-    has_both_classes = len(np.unique(y_test)) > 1
-    roc_auc = float(roc_auc_score(y_test, test_errors)) if has_both_classes else None
-    pr_auc = float(average_precision_score(y_test, test_errors)) if has_both_classes else None
+    has_both_classes = len(np.unique(y_arr)) > 1
+    roc_auc = float(roc_auc_score(y_arr, test_arr)) if has_both_classes else None
+    pr_auc = float(average_precision_score(y_arr, test_arr)) if has_both_classes else None
 
-    f_beta_val, precision, recall = compute_f_beta(y_test, preds, beta=f_beta)
-    f2_score, _, _ = compute_f_beta(y_test, preds, beta=2.0)
-    f05_score, _, _ = compute_f_beta(y_test, preds, beta=0.5)
+    f_beta_val, precision, recall = compute_f_beta(y_arr, preds, beta=f_beta)
+    f2_score, _, _ = compute_f_beta(y_arr, preds, beta=2.0)
+    f05_score, _, _ = compute_f_beta(y_arr, preds, beta=0.5)
 
     return {
-        "sigma": sigma,
+        "supervised": has_anomaly,
+        "has_labels": True,
+        "sigma": float(sigma),
         "val_mean": val_mean,
         "val_std": val_std,
         "threshold": threshold,
         "preds": preds,
         "percentiles": percentiles,
+        "score_summary": score_summary,
+        "top_anomalies": top_anomalies,
         "normal_count": normal_count,
         "false_alarms": false_alarms,
         "far": float(far),
         "flagged_count": int(np.sum(preds == 1)),
-        "total_windows": int(len(test_errors)),
-        "ato_indices": ato_indices.tolist(),
-        "ato_idx": ato_idx,
-        "ato_score": ato_score,
-        "ato_percentile": ato_percentile,
-        "ato_detected_count": ato_detected_count,
+        "flagged_rate": float(np.mean(preds == 1)) if len(preds) else 0.0,
+        "total_windows": int(len(test_arr)),
+        "anomaly_indices": anomaly_indices.tolist(),
+        "anomaly_idx": anomaly_idx,
+        "anomaly_score": anomaly_score,
+        "anomaly_percentile": anomaly_percentile,
+        "anomaly_detected_count": anomaly_detected_count,
         "rank": rank,
         "detected": detected,
         "roc_auc": roc_auc,
@@ -253,7 +315,7 @@ def compute_threshold_sweep(
     sigma_min: float = 0.5,
     sigma_max: float = 6.0,
     steps: int = 56,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Sweep anomaly thresholds linearly in sigma or logarithmically over score range."""
     val_mean = float(np.mean(val_errors))
     val_std = float(np.std(val_errors))
@@ -270,15 +332,34 @@ def compute_threshold_sweep(
 
     test_arr = np.asarray(test_errors, dtype=np.float64)
     y_arr = np.asarray(y_test, dtype=np.int8)
+    has_labels = bool(np.any(y_arr >= 0))
+
+    if not has_labels:
+        sorted_all = np.sort(test_arr)
+        n_all = max(1, len(sorted_all))
+        flagged_arr = len(sorted_all) - np.searchsorted(sorted_all, thresholds, side="right")
+        return [
+            {
+                "sigma": round(float(s_val), 3),
+                "threshold": float(thr),
+                "far_pct": round(float(fl_v / n_all) * 100.0, 2),
+                "detected": False,
+                "flagged_count": int(fl_v),
+                "f2_score": 0.0,
+                "f05_score": 0.0,
+            }
+            for s_val, thr, fl_v in zip(sigmas, thresholds, flagged_arr)
+        ]
+
     normal_scores = np.sort(test_arr[y_arr == 0])
-    ato_scores = np.sort(test_arr[y_arr == 1])
+    anom_scores = np.sort(test_arr[y_arr == 1])
     n_normal = len(normal_scores)
-    n_ato = len(ato_scores)
+    n_anom = len(anom_scores)
     normal_denom = max(1, n_normal)
 
     fp_arr = n_normal - np.searchsorted(normal_scores, thresholds, side="right")
-    tp_arr = n_ato - np.searchsorted(ato_scores, thresholds, side="right")
-    fn_arr = n_ato - tp_arr
+    tp_arr = n_anom - np.searchsorted(anom_scores, thresholds, side="right")
+    fn_arr = n_anom - tp_arr
     far_arr = fp_arr / normal_denom
     flagged_arr = tp_arr + fp_arr
 
@@ -315,29 +396,16 @@ def compute_sigma_sweep_rows(
     sigmas: np.ndarray | None = None,
     sampling: str = "linear",
     sigma_max: float = 20.0,
-) -> list[dict]:
-    """Compute threshold sensitivity rows with automatic step sizing for linear, log, or custom grids."""
+) -> list[dict[str, Any]]:
     eff_max = max(1.0, float(sigma_max))
     if sampling == "log":
         return compute_threshold_sweep(
-            test_errors,
-            val_errors,
-            y_test,
-            sampling="log",
-            sigma_min=0.5,
-            sigma_max=eff_max,
-            steps=24,
+            test_errors, val_errors, y_test, sampling="log", sigma_min=0.5, sigma_max=eff_max, steps=24
         )
     if sigmas is None:
         linear_steps = min(60, max(23, int(round((eff_max - 0.5) / 0.25)) + 1))
         return compute_threshold_sweep(
-            test_errors,
-            val_errors,
-            y_test,
-            sampling="linear",
-            sigma_min=0.5,
-            sigma_max=eff_max,
-            steps=linear_steps,
+            test_errors, val_errors, y_test, sampling="linear", sigma_min=0.5, sigma_max=eff_max, steps=linear_steps
         )
     sig_arr = np.asarray(sigmas, dtype=np.float64)
     return compute_threshold_sweep(
@@ -352,16 +420,18 @@ def compute_sigma_sweep_rows(
 
 
 def run_full_evaluation(
-    eval_bundle: dict,
+    eval_bundle: dict[str, Any],
     sigma: float = 3.0,
     *,
     processed_dir: str | None = None,
+    profile: DatasetProfile | None = None,
     f_beta: float = 2.0,
     decision_mode: str = "sigma",
     enable_rule_escalation: bool = True,
     top_k: int = 3,
-) -> dict:
-    """Run metrics, 4-tier RBA decisions, and top-k feature explanations from an evaluation bundle."""
+    lang: str = "en",
+) -> dict[str, Any]:
+    """Run metrics, 4-tier decisions (including profile custom rules), and top-k explanations."""
     from core.decision import (
         DecisionConfig,
         build_feature_rows_from_scaled,
@@ -376,6 +446,10 @@ def run_full_evaluation(
     meta = eval_bundle["meta"]
     num_cols = meta["num_cols"]
 
+    resolved_profile = profile
+    if resolved_profile is None and isinstance(meta.get("profile"), dict):
+        resolved_profile = DatasetProfile.from_dict(meta["profile"])
+
     metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma, f_beta=f_beta)
     scaler = load_scaler(processed_dir) if processed_dir else None
     feature_rows = build_feature_rows_from_scaled(
@@ -388,13 +462,20 @@ def run_full_evaluation(
         mode=decision_mode,
         enable_rule_escalation=enable_rule_escalation,
     )
-    decisions = decide_batch(test_errors, val_errors, feature_rows=feature_rows, config=decision_cfg)
+    decisions = decide_batch(
+        test_errors,
+        val_errors,
+        feature_rows=feature_rows,
+        config=decision_cfg,
+        custom_rules=resolved_profile.rules if resolved_profile is not None else None,
+    )
     explanations = explain_all_windows(
         eval_bundle["test_last_sq_errors"],
         num_cols,
         test_last_inputs=eval_bundle["test_last_inputs"],
         scaler=scaler,
         top_k=top_k,
+        lang=lang,
     )
 
     metrics["decisions"] = decisions
@@ -405,15 +486,22 @@ def run_full_evaluation(
 
 
 def align_test_window_context(
-    meta: dict,
+    meta: dict[str, Any],
     n_windows: int,
     *,
+    profile: DatasetProfile | None = None,
     raw_df=None,
 ):
-    """Return raw end-of-window session metadata aligned to the n_windows test windows, or None."""
+    """Return raw end-of-window event metadata aligned to the n_windows test windows, or None."""
     import polars as pl
 
-    from core.preprocess import build_features, compute_split_indices, ensure_datetime_timestamp
+    from core.features import parse_timestamp_column
+
+    resolved_profile = profile
+    if resolved_profile is None and isinstance(meta.get("profile"), dict):
+        resolved_profile = DatasetProfile.from_dict(meta["profile"])
+    if resolved_profile is None:
+        return None
 
     if raw_df is None:
         input_parquet = meta.get("input_parquet")
@@ -424,20 +512,10 @@ def align_test_window_context(
     seq_len = int(meta.get("seq_len", 10))
     splits = meta.get("splits")
     if splits is None:
-        feat_df = build_features(
-            raw_df,
-            fail_window=int(meta.get("fail_window", 5)),
-            fast_switch_sec=int(meta.get("fast_switch_sec", 7200)),
-        )
-        splits = compute_split_indices(
-            feat_df,
-            seq_len=seq_len,
-            train_ratio=float(meta.get("train_ratio", 0.8)),
-            test_buffer=int(meta.get("test_buffer", 30)),
-        )
+        return None
 
     val_end_idx = int(splits["val_end_idx"])
-    sorted_raw = ensure_datetime_timestamp(raw_df)
+    sorted_raw = parse_timestamp_column(raw_df, resolved_profile)
     test_slice_start = val_end_idx + seq_len - 1
     if test_slice_start + n_windows <= sorted_raw.height:
         test_raw = sorted_raw.slice(test_slice_start, n_windows)
@@ -446,28 +524,19 @@ def align_test_window_context(
     if test_raw.height != n_windows:
         return None
 
-    context_cols = [
-        c
-        for c in (
-            "Login Timestamp",
-            "Country",
-            "City",
-            "ASN",
-            "Device Type",
-            "Login Successful",
-            "Is Attack IP",
-        )
-        if c in test_raw.columns
-    ]
+    context_cols = [c for c in resolved_profile.effective_context_cols() if c in test_raw.columns]
+    if not context_cols:
+        return None
     ctx_pd = test_raw.select(context_cols).to_pandas()
-    if "Login Timestamp" in ctx_pd.columns:
-        ctx_pd["Login Timestamp"] = ctx_pd["Login Timestamp"].astype(str)
+    ts_col = resolved_profile.timestamp_col
+    if ts_col in ctx_pd.columns:
+        ctx_pd[ts_col] = ctx_pd[ts_col].astype(str)
     return ctx_pd.reset_index(drop=True)
 
 
 def save_anomaly_plot(
     test_errors: np.ndarray,
-    metrics: dict,
+    metrics: dict[str, Any],
     plot_path: str = "artifacts/anomaly_scores.png",
     show: bool = False,
     scoring_mode: str = "mse",
@@ -480,7 +549,7 @@ def save_anomaly_plot(
             "matplotlib is required for static CLI plots. Install with: uv sync --extra plot"
         ) from exc
 
-    y_label = "Mahalanobis Mesafesi" if scoring_mode == "mahalanobis" else "MSE"
+    y_label = "Mahalanobis Distance" if scoring_mode == "mahalanobis" else "Reconstruction MSE"
     os.makedirs(os.path.dirname(plot_path) or ".", exist_ok=True)
     plt.figure(figsize=(12, 5))
     plt.plot(test_errors, label=f"Anomaly Score ({y_label})", color="blue", alpha=0.7)
@@ -488,22 +557,20 @@ def save_anomaly_plot(
         metrics["threshold"],
         color="red",
         linestyle="--",
-        label=f"Anomaly Threshold ({metrics['sigma']}σ)",
+        label=f"Threshold ({metrics['sigma']}σ)",
     )
-    ato_indices = metrics.get("ato_indices") or (
-        [metrics["ato_idx"]] if metrics.get("ato_idx") is not None else []
-    )
-    if ato_indices:
+    anomaly_indices = metrics.get("anomaly_indices") or []
+    if anomaly_indices:
         plt.scatter(
-            ato_indices,
-            [test_errors[i] for i in ato_indices],
+            anomaly_indices,
+            [test_errors[i] for i in anomaly_indices],
             color="red",
             s=100,
-            label="ATO Event",
+            label="Labeled Anomaly",
             zorder=5,
         )
-    plt.title(f"Test Seti Anomali Skorları ({scoring_mode.upper()})")
-    plt.xlabel("Zaman Adımı (Pencere İndeksi)")
+    plt.title(f"Test Anomaly Scores ({scoring_mode.upper()})")
+    plt.xlabel("Window Index")
     plt.ylabel(y_label)
     plt.legend()
     plt.grid(True)

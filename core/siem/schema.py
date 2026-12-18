@@ -1,4 +1,4 @@
-"""Canonical SIEM-ready event and alert schemas with Elasticsearch ECS & Splunk HEC mappers."""
+"""Canonical profile-driven EventRecord and SIEMAlert schemas with ECS & Splunk HEC mappers."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from core.features.parsing import normalize_binary_value, parse_timestamp_value
+from core.schema import DatasetProfile
 
 _TIER_TO_ECS_SEVERITY: dict[str, int] = {
     "ALLOW": 1,
@@ -20,99 +22,95 @@ _TIER_TO_ECS_SEVERITY: dict[str, int] = {
 ANALYST_TAGS: tuple[str, ...] = ("default", "false_positive", "false_negative")
 
 
-def parse_timestamp(value: Any) -> datetime:
-    """Parse ISO-8601, RBA string, epoch seconds, or datetime into a naive UTC-like datetime."""
+def parse_timestamp(value: Any, fmt: str | None = None) -> datetime:
+    """Parse ISO-8601, custom strptime string, epoch seconds, or datetime into naive UTC datetime."""
+    return parse_timestamp_value(value, fmt=fmt)
+
+
+def _json_safe(value: Any) -> Any:
     if isinstance(value, datetime):
-        if value.tzinfo is not None:
-            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.isoformat()
+    if isinstance(value, (str, int, float, bool)) or value is None:
         return value
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=timezone.utc).replace(tzinfo=None)
-    text = str(value).strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-        if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-        return dt
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(text, fmt)
-        except ValueError:
-            continue
-    raise ValueError(f"Unsupported timestamp format: {value!r}")
-
-
-def _clean_geo(value: Any) -> str:
-    text = "" if value is None else str(value).strip()
-    return "Unknown" if text in ("", "-", "None", "nan") else text
+    return str(value)
 
 
 @dataclass(frozen=True)
-class LoginEvent:
-    """Canonical single-login event decoupled from raw RBA Parquet or SIEM wire formats.
+class EventRecord:
+    """Schema-agnostic single sequential event decoupled from raw Parquet/CSV/JSONL or SIEM wire formats.
 
-    Security / ML integrity note:
-    ``ground_truth_ato`` and ``is_attack_ip`` are strictly post-hoc evaluation metadata
+    ML integrity invariant:
+    ``ground_truth_anomaly`` and ``metadata`` are strictly post-hoc evaluation/audit fields
     and are NEVER passed into feature extraction or model inference.
     """
 
     timestamp: datetime
-    user_id: str
-    ip_address: str
-    country: str
-    region: str
-    city: str
-    asn: str
-    user_agent: str
-    browser: str
-    os_name: str
-    device_type: str
-    login_successful: bool
+    entity_id: str
+    fields: dict[str, Any]
     event_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     source: str = "replay"  # "replay" | "injected" | "custom" | "elasticsearch" | "splunk"
-    attack_scenario: str | None = None
-    ground_truth_ato: bool | None = None
-    is_attack_ip: bool | None = None
+    anomaly_scenario: str | None = None
+    ground_truth_anomaly: bool | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def role_value(self, profile: DatasetProfile | None, role: str, default: Any = None) -> Any:
+        if profile is None:
+            return default
+        spec = profile.column_by_role(role)
+        if spec is None:
+            return default
+        return self.fields.get(spec.name, default)
 
     @classmethod
-    def from_rba_row(
+    def from_row(
         cls,
         row: dict[str, Any],
+        profile: DatasetProfile,
         *,
-        user_id: str | None = None,
+        entity_id: str | None = None,
         source: str = "replay",
-        attack_scenario: str | None = None,
-    ) -> "LoginEvent":
-        """Construct a canonical LoginEvent from an RBA Parquet / DataFrame row dict."""
-        uid = str(user_id if user_id is not None else row.get("User ID", "unknown"))
-        ato_raw = row.get("Is Account Takeover")
-        attack_ip_raw = row.get("Is Attack IP")
+        anomaly_scenario: str | None = None,
+    ) -> "EventRecord":
+        """Build an EventRecord from any tabular row dict using DatasetProfile."""
+        ts = parse_timestamp_value(row[profile.timestamp_col], profile.timestamp_format)
+        if entity_id is not None:
+            eid = str(entity_id)
+        elif profile.entity_col and row.get(profile.entity_col) is not None:
+            eid = str(row[profile.entity_col])
+        else:
+            eid = "default"
+
+        gt_anom: bool | None = None
+        if profile.label_col and profile.label_col in row and row[profile.label_col] is not None:
+            gt_anom = bool(normalize_binary_value(row[profile.label_col]))
+
+        meta: dict[str, Any] = {}
+        attack_ip_spec = profile.column_by_role("attack_ip")
+        if attack_ip_spec is not None and row.get(attack_ip_spec.name) is not None:
+            meta["is_attack_ip"] = bool(normalize_binary_value(row[attack_ip_spec.name]))
+
+        # Store only feature + timestamp/entity fields in `fields` (exclude label & attack_ip)
+        excluded = {profile.label_col} if profile.label_col else set()
+        if attack_ip_spec is not None:
+            excluded.add(attack_ip_spec.name)
+        clean_fields = {k: v for k, v in row.items() if k not in excluded}
+        clean_fields[profile.timestamp_col] = ts
+        if profile.entity_col:
+            clean_fields[profile.entity_col] = eid
+
         return cls(
-            timestamp=parse_timestamp(row["Login Timestamp"]),
-            user_id=uid,
-            ip_address=str(row.get("IP Address", "0.0.0.0")),
-            country=str(row.get("Country", "Unknown") or "Unknown"),
-            region=_clean_geo(row.get("Region")),
-            city=_clean_geo(row.get("City")),
-            asn=str(row.get("ASN", "0")),
-            user_agent=str(row.get("User Agent String", "") or ""),
-            browser=str(row.get("Browser Name and Version", "Unknown") or "Unknown"),
-            os_name=str(row.get("OS Name and Version", "Unknown") or "Unknown"),
-            device_type=str(row.get("Device Type", "desktop") or "desktop"),
-            login_successful=bool(row.get("Login Successful", True)),
+            timestamp=ts,
+            entity_id=eid,
+            fields=clean_fields,
             source=source,
-            attack_scenario=attack_scenario,
-            ground_truth_ato=None if ato_raw is None else bool(ato_raw),
-            is_attack_ip=None if attack_ip_raw is None else bool(attack_ip_raw),
+            anomaly_scenario=anomaly_scenario,
+            ground_truth_anomaly=gt_anom,
+            metadata=meta,
         )
 
     @classmethod
-    def from_ecs_dict(cls, doc: dict[str, Any], *, user_id: str | None = None) -> "LoginEvent":
-        """Map an Elasticsearch Common Schema (ECS) authentication document into a LoginEvent."""
+    def from_ecs_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> "EventRecord":
+        """Map an Elasticsearch Common Schema (ECS) document into an EventRecord."""
         src = doc.get("source", {}) or {}
         geo = src.get("geo", {}) or {}
         as_info = src.get("as", {}) or {}
@@ -121,81 +119,61 @@ class LoginEvent:
         event_meta = doc.get("event", {}) or {}
         host = doc.get("host", {}) or {}
 
-        outcome = str(event_meta.get("outcome", "success")).lower()
-        success = outcome not in ("failure", "failed", "false", "0")
-
+        ts = parse_timestamp_value(doc.get("@timestamp") or datetime.now(timezone.utc))
+        eid = str(entity_id or user.get("name") or user.get("id") or "unknown")
         ua_os = ua.get("os", {}) or {}
         os_name = ua_os.get("full") or ua_os.get("name") or (host.get("os", {}) or {}).get("full") or "Unknown"
         ua_name = ua.get("name") or "Unknown"
         ua_ver = ua.get("version") or ""
         browser = f"{ua_name} {ua_ver}".strip() if ua_ver else str(ua_name)
-        device_name = (ua.get("device", {}) or {}).get("name") or "desktop"
 
+        fields: dict[str, Any] = {
+            "@timestamp": ts,
+            "user.name": eid,
+            "source.ip": str(src.get("ip", "0.0.0.0")),
+            "source.geo.country_iso_code": str(geo.get("country_iso_code") or geo.get("country_name") or "Unknown"),
+            "source.geo.region_name": str(geo.get("region_name") or "Unknown"),
+            "source.geo.city_name": str(geo.get("city_name") or "Unknown"),
+            "source.as.number": str(as_info.get("number", "0")),
+            "user_agent.original": str(ua.get("original", "")),
+            "user_agent.name": browser,
+            "user_agent.os.full": str(os_name),
+            "user_agent.device.name": str((ua.get("device", {}) or {}).get("name") or "desktop").lower(),
+            "event.outcome": str(event_meta.get("outcome", "success")).lower(),
+        }
         return cls(
             event_id=str(event_meta.get("id") or uuid.uuid4()),
-            timestamp=parse_timestamp(doc.get("@timestamp") or datetime.now(timezone.utc)),
-            user_id=str(user_id or user.get("name") or user.get("id") or "unknown"),
-            ip_address=str(src.get("ip", "0.0.0.0")),
-            country=str(geo.get("country_iso_code") or geo.get("country_name") or "Unknown"),
-            region=_clean_geo(geo.get("region_name")),
-            city=_clean_geo(geo.get("city_name")),
-            asn=str(as_info.get("number", "0")),
-            user_agent=str(ua.get("original", "")),
-            browser=browser,
-            os_name=str(os_name),
-            device_type=str(device_name).lower(),
-            login_successful=success,
+            timestamp=ts,
+            entity_id=eid,
+            fields=fields,
             source="elasticsearch",
         )
 
     @classmethod
-    def from_splunk_dict(cls, doc: dict[str, Any], *, user_id: str | None = None) -> "LoginEvent":
-        """Map a Splunk CIM Authentication / HEC event dict into a LoginEvent."""
+    def from_splunk_dict(cls, doc: dict[str, Any], *, entity_id: str | None = None) -> "EventRecord":
+        """Map a Splunk CIM/HEC event dict into an EventRecord."""
         payload = doc.get("event", doc) if isinstance(doc.get("event"), dict) else doc
-        ts_raw = doc.get("time") or payload.get("_time") or payload.get("timestamp") or datetime.now(timezone.utc)
-        action = str(payload.get("action", "success")).lower()
-        success = action not in ("failure", "failed", "blocked", "false", "0")
-
+        ts = parse_timestamp_value(
+            doc.get("time") or payload.get("_time") or payload.get("timestamp") or datetime.now(timezone.utc)
+        )
+        eid = str(entity_id or payload.get("user") or payload.get("user_id") or payload.get("entity_id") or "unknown")
+        fields = dict(payload)
+        fields["_time"] = ts
+        fields.setdefault("user", eid)
         return cls(
             event_id=str(payload.get("event_id") or uuid.uuid4()),
-            timestamp=parse_timestamp(ts_raw),
-            user_id=str(user_id or payload.get("user") or payload.get("user_id") or "unknown"),
-            ip_address=str(payload.get("src_ip") or payload.get("src") or "0.0.0.0"),
-            country=str(payload.get("src_country") or payload.get("country") or "Unknown"),
-            region=_clean_geo(payload.get("src_region") or payload.get("region")),
-            city=_clean_geo(payload.get("src_city") or payload.get("city")),
-            asn=str(payload.get("src_asn") or payload.get("asn") or "0"),
-            user_agent=str(payload.get("http_user_agent") or payload.get("user_agent") or ""),
-            browser=str(payload.get("browser") or "Unknown"),
-            os_name=str(payload.get("os") or payload.get("os_name") or "Unknown"),
-            device_type=str(payload.get("device_type") or "desktop").lower(),
-            login_successful=success,
+            timestamp=ts,
+            entity_id=eid,
+            fields=fields,
             source="splunk",
         )
-
-    def to_rba_dict(self) -> dict[str, Any]:
-        """Convert back to RBA column naming for display or tabular logging."""
-        return {
-            "Login Timestamp": self.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            "User ID": self.user_id,
-            "IP Address": self.ip_address,
-            "Country": self.country,
-            "Region": self.region,
-            "City": self.city,
-            "ASN": self.asn,
-            "User Agent String": self.user_agent,
-            "Browser Name and Version": self.browser,
-            "OS Name and Version": self.os_name,
-            "Device Type": self.device_type,
-            "Login Successful": self.login_successful,
-        }
 
 
 @dataclass(frozen=True)
 class SIEMAlert:
     """Canonical scored output emitted by StreamingDetector and consumed by AlertSinks."""
 
-    event: LoginEvent
+    event: EventRecord
     event_index: int
     score: float
     scoring_mode: str
@@ -208,20 +186,26 @@ class SIEMAlert:
     triggered_rules: list[str]
     top_reasons: list[dict[str, Any]]
     inference_ms: float
+    dataset_id: str = "default"
     is_warmup_padded: bool = False
     phase: str = "MONITORING"
     model_updated: bool = False
     train_loss: float | None = None
     analyst_tag: str = "default"
 
-    def to_ecs_dict(self) -> dict[str, Any]:
+    def to_ecs_dict(self, *, profile: DatasetProfile | None = None) -> dict[str, Any]:
         """Format this alert as an Elastic Common Schema (ECS 8.11) JSON document."""
         ev = self.event
         ts_iso = ev.timestamp.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         severity = _TIER_TO_ECS_SEVERITY.get(self.tier, 1)
         risk_score = round(min(100.0, max(0.0, self.percentile * 100.0)), 2)
 
-        as_number: int | str = int(ev.asn) if ev.asn.isdigit() else ev.asn
+        outcome_raw = ev.role_value(profile, "outcome")
+        outcome_str = (
+            ("success" if normalize_binary_value(outcome_raw) == 1 else "failure")
+            if outcome_raw is not None
+            else "unknown"
+        )
 
         doc: dict[str, Any] = {
             "@timestamp": ts_iso,
@@ -229,40 +213,24 @@ class SIEMAlert:
             "event": {
                 "id": ev.event_id,
                 "kind": "alert" if self.tier_level >= 2 else "event",
-                "category": ["authentication"],
-                "type": ["start"],
-                "action": "user-login",
-                "outcome": "success" if ev.login_successful else "failure",
+                "outcome": outcome_str,
                 "severity": severity,
                 "risk_score": risk_score,
-                "module": "rba_lstm",
-                "dataset": "rba_lstm.siem_stream",
+                "module": "adaptive_lstm",
+                "dataset": f"adaptive_lstm.{self.dataset_id}",
             },
-            "user": {"name": ev.user_id},
-            "source": {
-                "ip": ev.ip_address,
-                "as": {"number": as_number},
-                "geo": {
-                    "country_iso_code": ev.country,
-                    "region_name": ev.region,
-                    "city_name": ev.city,
-                },
-            },
-            "user_agent": {
-                "original": ev.user_agent,
-                "name": ev.browser,
-                "os": {"full": ev.os_name},
-                "device": {"name": ev.device_type},
-            },
-            "rba_lstm": {
+            "entity": {"id": ev.entity_id},
+            "user": {"name": ev.entity_id},
+            "anomaly_engine": {
+                "dataset_id": self.dataset_id,
                 "event_index": self.event_index,
                 "source": ev.source,
-                "attack_scenario": ev.attack_scenario,
+                "anomaly_scenario": ev.anomaly_scenario,
                 "scoring_mode": self.scoring_mode,
                 "anomaly_score": round(float(self.score), 6),
                 "threshold": round(float(self.threshold), 6),
                 "percentile": round(float(self.percentile), 4),
-                "rba_tier": self.tier,
+                "tier": self.tier,
                 "ml_tier": self.ml_tier,
                 "rule_escalated": self.escalated,
                 "triggered_rules": list(self.triggered_rules),
@@ -272,22 +240,65 @@ class SIEMAlert:
                 "phase": self.phase,
                 "model_updated": self.model_updated,
                 "analyst_tag": self.analyst_tag,
+                "fields": {k: _json_safe(v) for k, v in ev.fields.items()},
             },
         }
+
+        # Populate standard ECS source / user_agent sub-objects when those roles are present
+        ip_val = ev.role_value(profile, "ip")
+        country_val = ev.role_value(profile, "country")
+        region_val = ev.role_value(profile, "region")
+        city_val = ev.role_value(profile, "city")
+        asn_val = ev.role_value(profile, "asn")
+        if any(v is not None for v in (ip_val, country_val, region_val, city_val, asn_val)):
+            source_obj: dict[str, Any] = {}
+            if ip_val is not None:
+                source_obj["ip"] = str(ip_val)
+            if asn_val is not None:
+                asn_str = str(asn_val)
+                source_obj["as"] = {"number": int(asn_str) if asn_str.isdigit() else asn_str}
+            geo_obj: dict[str, Any] = {}
+            if country_val is not None:
+                geo_obj["country_iso_code"] = str(country_val)
+            if region_val is not None:
+                geo_obj["region_name"] = str(region_val)
+            if city_val is not None:
+                geo_obj["city_name"] = str(city_val)
+            if geo_obj:
+                source_obj["geo"] = geo_obj
+            doc["source"] = source_obj
+
+        ua_val = ev.role_value(profile, "user_agent")
+        br_val = ev.role_value(profile, "browser")
+        os_val = ev.role_value(profile, "os")
+        dev_val = ev.role_value(profile, "device")
+        if any(v is not None for v in (ua_val, br_val, os_val, dev_val)):
+            ua_obj: dict[str, Any] = {}
+            if ua_val is not None:
+                ua_obj["original"] = str(ua_val)
+            if br_val is not None:
+                ua_obj["name"] = str(br_val)
+            if os_val is not None:
+                ua_obj["os"] = {"full": str(os_val)}
+            if dev_val is not None:
+                ua_obj["device"] = {"name": str(dev_val)}
+            doc["user_agent"] = ua_obj
+
         if self.train_loss is not None:
-            doc["rba_lstm"]["train_loss"] = round(float(self.train_loss), 6)
-        if ev.ground_truth_ato is not None:
-            doc["rba_lstm"]["ground_truth_ato"] = ev.ground_truth_ato
-        if ev.is_attack_ip is not None:
-            doc["rba_lstm"]["is_attack_ip"] = ev.is_attack_ip
+            doc["anomaly_engine"]["train_loss"] = round(float(self.train_loss), 6)
+        if ev.ground_truth_anomaly is not None:
+            doc["anomaly_engine"]["ground_truth_anomaly"] = ev.ground_truth_anomaly
+        if ev.metadata:
+            doc["anomaly_engine"]["metadata"] = {k: _json_safe(v) for k, v in ev.metadata.items()}
         return doc
 
     def to_splunk_hec_dict(
         self,
         *,
-        index: str = "rba_alerts",
-        sourcetype: str = "rba_lstm:alert",
-        host: str = "rba-lstm-engine",
+        profile: DatasetProfile | None = None,
+        index: str = "anomaly_alerts",
+        sourcetype: str = "adaptive_lstm:alert",
+        host: str = "adaptive-lstm-engine",
     ) -> dict[str, Any]:
         """Format this alert as a Splunk HTTP Event Collector (HEC) JSON envelope."""
         ev = self.event
@@ -295,22 +306,12 @@ class SIEMAlert:
 
         event_body: dict[str, Any] = {
             "event_id": ev.event_id,
+            "dataset_id": self.dataset_id,
             "event_index": self.event_index,
-            "user": ev.user_id,
-            "src_ip": ev.ip_address,
-            "src_country": ev.country,
-            "src_region": ev.region,
-            "src_city": ev.city,
-            "src_asn": ev.asn,
-            "http_user_agent": ev.user_agent,
-            "browser": ev.browser,
-            "os": ev.os_name,
-            "device_type": ev.device_type,
-            "action": "success" if ev.login_successful else "failure",
-            "app": "rba_lstm",
+            "entity_id": ev.entity_id,
             "stream_source": ev.source,
-            "attack_scenario": ev.attack_scenario,
-            "rba_tier": self.tier,
+            "anomaly_scenario": ev.anomaly_scenario,
+            "tier": self.tier,
             "ml_tier": self.ml_tier,
             "rule_escalated": self.escalated,
             "scoring_mode": self.scoring_mode,
@@ -323,18 +324,19 @@ class SIEMAlert:
             "phase": self.phase,
             "model_updated": self.model_updated,
             "analyst_tag": self.analyst_tag,
+            "fields": {k: _json_safe(v) for k, v in ev.fields.items()},
         }
         if self.train_loss is not None:
             event_body["train_loss"] = round(float(self.train_loss), 6)
-        if ev.ground_truth_ato is not None:
-            event_body["ground_truth_ato"] = ev.ground_truth_ato
-        if ev.is_attack_ip is not None:
-            event_body["is_attack_ip"] = ev.is_attack_ip
+        if ev.ground_truth_anomaly is not None:
+            event_body["ground_truth_anomaly"] = ev.ground_truth_anomaly
+        if ev.metadata:
+            event_body["metadata"] = {k: _json_safe(v) for k, v in ev.metadata.items()}
 
         return {
             "time": round(epoch, 3),
             "host": host,
-            "source": "rba_lstm",
+            "source": "adaptive_lstm",
             "sourcetype": sourcetype,
             "index": index,
             "event": event_body,
@@ -345,8 +347,9 @@ def alerts_to_jsonl(
     alerts: Sequence[SIEMAlert],
     siem_format: str = "ecs",
     *,
-    splunk_index: str = "rba_alerts",
-    splunk_sourcetype: str = "rba_lstm:alert",
+    profile: DatasetProfile | None = None,
+    splunk_index: str = "anomaly_alerts",
+    splunk_sourcetype: str = "adaptive_lstm:alert",
 ) -> str:
     """Serialize SIEMAlerts into newline-delimited JSON in ECS or Splunk HEC format."""
     fmt = siem_format.lower()
@@ -354,9 +357,13 @@ def alerts_to_jsonl(
         raise ValueError(f"Unsupported SIEM format: {siem_format!r}. Use 'ecs' or 'splunk'.")
     lines = [
         json.dumps(
-            a.to_ecs_dict()
+            a.to_ecs_dict(profile=profile)
             if fmt == "ecs"
-            else a.to_splunk_hec_dict(index=splunk_index, sourcetype=splunk_sourcetype),
+            else a.to_splunk_hec_dict(
+                profile=profile,
+                index=splunk_index,
+                sourcetype=splunk_sourcetype,
+            ),
             ensure_ascii=False,
         )
         for a in alerts
