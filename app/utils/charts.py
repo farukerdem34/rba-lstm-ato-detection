@@ -31,6 +31,9 @@ def render_anomaly_timeline(
         "type": "line",
         "name": series_name,
         "showSymbol": False,
+        "smooth": True,
+        "lineStyle": {"width": 2},
+        "areaStyle": {"opacity": 0.12},
         "encode": {
             "x": "window_label",
             "y": score_col,
@@ -62,6 +65,8 @@ def render_anomaly_timeline(
     option = {
         "tooltip": {"trigger": "axis"},
         "legend": {"top": 0},
+        "animation": True,
+        "animationDuration": 800,
         "grid": {"left": 56, "right": 24, "top": 40, "bottom": 64},
         "dataset": {"source": chart_df},
         "xAxis": {"type": "category", "name": t("charts.window_axis"), "nameLocation": "middle", "nameGap": 28},
