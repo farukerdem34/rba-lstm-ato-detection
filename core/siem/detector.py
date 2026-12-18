@@ -25,6 +25,12 @@ from core.features import CausalStreamState, FeatureEngine
 from core.model import LSTMAutoencoder
 from core.presets import rba_dataset_profile
 from core.schema import DatasetProfile
+from core.siem.drift import (
+    MultiEventPersistenceTracker,
+    TimeDecayedStats,
+    UndoableChangePointDetector,
+    compute_outlier_derate_weight,
+)
 from core.siem.schema import ANALYST_TAGS, EventRecord, SIEMAlert
 from core.train import _fit_mahalanobis_stats
 
@@ -189,6 +195,11 @@ class StreamingDetector:
         lang: str = "en",
         dedup_cache_size: int = 10_000,
         out_of_order_policy: str = "allow",
+        decay_half_life_sec: float = 14.0 * 86_400.0,
+        enable_change_point: bool = True,
+        enable_persistence_tracker: bool = True,
+        enable_outlier_derating: bool = True,
+        enable_progressive_cold_start: bool = True,
     ) -> None:
         # Cold start (siem_meta=None): scaler/vocab/model are deferred-fit on the first clean warmup events.
         self._cold_start: bool = siem_meta is None
@@ -260,6 +271,11 @@ class StreamingDetector:
         self.threshold_clamp_max: float = float(threshold_clamp_max)
         self.fn_ttl: int = int(fn_ttl)
         self.feedback_lr_scale: float = float(feedback_lr_scale)
+        self.decay_half_life_sec: float = float(decay_half_life_sec)
+        self.enable_change_point: bool = bool(enable_change_point)
+        self.enable_persistence_tracker: bool = bool(enable_persistence_tracker)
+        self.enable_outlier_derating: bool = bool(enable_outlier_derating)
+        self.enable_progressive_cold_start: bool = bool(enable_progressive_cold_start)
 
         self._criterion = nn.MSELoss()
         self.feature_state = FeatureEngine(
@@ -351,6 +367,15 @@ class StreamingDetector:
             "seen_event_ids": list(self._seen_event_ids.keys()),
             "duplicates_skipped": self.duplicates_skipped,
             "out_of_order_events": self.out_of_order_events,
+            "decay_half_life_sec": self.decay_half_life_sec,
+            "enable_change_point": self.enable_change_point,
+            "enable_persistence_tracker": self.enable_persistence_tracker,
+            "enable_outlier_derating": self.enable_outlier_derating,
+            "enable_progressive_cold_start": self.enable_progressive_cold_start,
+            "change_point": self._change_point.to_dict(),
+            "persistence_tracker": self._persistence_tracker.to_dict(),
+            "decayed_mse_stats": self._decayed_mse_stats.to_dict(),
+            "decayed_maha_stats": self._decayed_maha_stats.to_dict(),
             "adaptive_mse_buffer": list(self._adaptive_mse_buffer),
             "adaptive_mse_ids": [list(x) for x in self._adaptive_mse_ids],
             "adaptive_maha_buffer": list(self._adaptive_maha_buffer),
@@ -483,6 +508,19 @@ class StreamingDetector:
         det._seen_event_ids = OrderedDict((str(eid), None) for eid in state.get("seen_event_ids", []))
         det.duplicates_skipped = int(state.get("duplicates_skipped", 0))
         det.out_of_order_events = int(state.get("out_of_order_events", 0))
+        det.decay_half_life_sec = float(state.get("decay_half_life_sec", 14.0 * 86_400.0))
+        det.enable_change_point = bool(state.get("enable_change_point", True))
+        det.enable_persistence_tracker = bool(state.get("enable_persistence_tracker", True))
+        det.enable_outlier_derating = bool(state.get("enable_outlier_derating", True))
+        det.enable_progressive_cold_start = bool(state.get("enable_progressive_cold_start", True))
+        if "change_point" in state:
+            det._change_point = UndoableChangePointDetector.from_dict(state["change_point"])
+        if "persistence_tracker" in state:
+            det._persistence_tracker = MultiEventPersistenceTracker.from_dict(state["persistence_tracker"])
+        if "decayed_mse_stats" in state:
+            det._decayed_mse_stats = TimeDecayedStats.from_dict(state["decayed_mse_stats"])
+        if "decayed_maha_stats" in state:
+            det._decayed_maha_stats = TimeDecayedStats.from_dict(state["decayed_maha_stats"])
         slow_w = tens.get("slow_weights")
         det._slow_weights = None if slow_w is None else {k: v.clone() for k, v in slow_w.items()}
 
@@ -588,6 +626,12 @@ class StreamingDetector:
         self._seen_event_ids: OrderedDict[str, None] = OrderedDict()
         self.duplicates_skipped: int = 0
         self.out_of_order_events: int = 0
+        self._change_point = UndoableChangePointDetector()
+        self._persistence_tracker = MultiEventPersistenceTracker()
+        self._decayed_mse_stats = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
+        self._decayed_maha_stats = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
+        self._cp_snapshot_bytes: bytes | None = None
+        self._last_outlier_weight: float = 1.0
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -696,6 +740,8 @@ class StreamingDetector:
             }
         mean = float(np.mean(val_errs))
         std = float(np.std(val_errs))
+        if self.adaptive_threshold:
+            std = max(std, 0.15 * abs(mean))
         return {
             "MFA": mean + cfg.sigma_mfa * std,
             "ALERT": mean + cfg.sigma_alert * std,
@@ -947,6 +993,22 @@ class StreamingDetector:
         idxs = self._rng.choice(n, size=self.batch_size, replace=False)
         return [buf[int(i)] for i in idxs]
 
+    def _restore_cp_snapshot(self) -> None:
+        if self._cp_snapshot_bytes is None:
+            return
+        restored = StreamingDetector.from_state(self._cp_snapshot_bytes)
+        if self.model is not None and restored.model is not None:
+            self.model.load_state_dict(restored.model.state_dict())
+            self.optimizer.load_state_dict(restored.optimizer.state_dict())
+        self._adaptive_mse_buffer = restored._adaptive_mse_buffer
+        self._adaptive_maha_buffer = restored._adaptive_maha_buffer
+        self._decayed_mse_stats = restored._decayed_mse_stats
+        self._decayed_maha_stats = restored._decayed_maha_stats
+        self._replay_windows = restored._replay_windows
+        self._cp_snapshot_bytes = None
+        self._change_point.consume_snapshot()
+        self._in_drift_recovery = 0
+
     def _update_drift_detector(self, score: float) -> bool:
         """EWMA drift detector to boost plasticity on concept drift (SCL, arXiv:2603.01677)."""
         alpha = 0.05
@@ -977,6 +1039,7 @@ class StreamingDetector:
         is_feedback: bool = False,
         focus_normal: bool = False,
         include_attacks: bool = True,
+        sample_weight: float = 1.0,
     ) -> float:
         has_normal = len(self._replay_windows) > 0
         active_attacks = (
@@ -1023,7 +1086,7 @@ class StreamingDetector:
                 loss = torch.tensor(0.0)
                 if has_normal:
                     recon = self.model(x_num, x_cat)
-                    loss = loss + self._criterion(recon, x_num)
+                    loss = loss + float(sample_weight) * self._criterion(recon, x_num)
                 if has_attacks:
                     a_recon = self.model(ax_num, ax_cat)
                     a_mse = torch.mean((a_recon - ax_num) ** 2, dim=(1, 2))
@@ -1620,6 +1683,41 @@ class StreamingDetector:
         )
         threshold = self.tier_thresholds["ALERT"] if len(val_errs) >= 5 else 0.0
 
+        # Progressive 3-stage cold-start severity ceiling (unescalated ML tiers only)
+        if phase == "WARMUP" and self.enable_progressive_cold_start and not decision["escalated"]:
+            stage1_end = max(1, self.warmup_events // 3)
+            stage2_end = max(stage1_end + 1, (2 * self.warmup_events) // 3)
+            if self._event_counter < stage1_end:
+                max_lvl, max_tier = 0, "ALLOW"
+            elif self._event_counter < stage2_end:
+                max_lvl, max_tier = 1, "MFA"
+            else:
+                max_lvl, max_tier = 2, "ALERT"
+            if int(decision["tier_level"]) > max_lvl:
+                decision["tier_level"] = max_lvl
+                decision["tier"] = max_tier
+                decision["ml_tier"] = max_tier
+
+        # Standardized score for persistence & outlier derating
+        if len(val_errs) >= 5 and math.isfinite(score):
+            _v_mean = float(np.mean(val_errs))
+            _v_std = max(1e-6, float(np.std(val_errs)))
+            z_score = (float(score) - _v_mean) / _v_std
+        else:
+            z_score = 0.0
+
+        persist_suppress = False
+        if phase == "MONITORING" and self.enable_persistence_tracker and math.isfinite(score):
+            p_res = self._persistence_tracker.update(z_score)
+            if p_res.should_escalate and decision["tier"] in ("ALLOW", "MFA"):
+                decision["tier"] = "ALERT"
+                decision["tier_level"] = 2
+                decision["escalated"] = True
+                decision["triggered_rules"] = [*list(decision["triggered_rules"]), "persistent_moderate_anomaly"]
+                reasons = [*reasons, {"feature": "persistence", "reason": "persistent_moderate_anomaly"}]
+            if p_res.suppress_train:
+                persist_suppress = True
+
         # 2. TRAIN SECOND (attacks never poison weights or sliding window)
         popped_from_window = False
         if decision["tier"] in ("ALERT", "BLOCK") and len(self._window_num) > 0:
@@ -1630,7 +1728,7 @@ class StreamingDetector:
 
         model_updated = False
         train_loss: float | None = None
-        should_train = math.isfinite(score) and (
+        should_train = math.isfinite(score) and not persist_suppress and (
             (phase == "WARMUP" and decision["tier"] not in ("ALERT", "BLOCK"))
             or (
                 phase == "MONITORING"
@@ -1638,27 +1736,37 @@ class StreamingDetector:
                 and decision["tier"] not in ("ALERT", "BLOCK")
             )
         )
+        w_t = (
+            compute_outlier_derate_weight(z_score)
+            if (self.enable_outlier_derating and phase == "MONITORING" and math.isfinite(score))
+            else 1.0
+        )
+        self._last_outlier_weight = w_t
+
         if should_train:
             self._last_baseline_fields = dict(event.fields)
             if phase == "MONITORING":
                 self._update_drift_detector(float(score))
             if len(self._replay_windows) == self.replay_buffer_size:
                 evicted = self._replay_windows[0]
-                if len(self._anchor_windows) < self._anchor_capacity:
-                    self._anchor_windows.append(evicted)
-                elif self._rng.random() < 0.1:
-                    r_idx = int(self._rng.integers(0, len(self._anchor_windows)))
-                    self._anchor_windows[r_idx] = evicted
+                if w_t >= 0.25:
+                    if len(self._anchor_windows) < self._anchor_capacity:
+                        self._anchor_windows.append(evicted)
+                    elif self._rng.random() < 0.1:
+                        r_idx = int(self._rng.integers(0, len(self._anchor_windows)))
+                        self._anchor_windows[r_idx] = evicted
             self._replay_windows.append((self._event_counter, num_seq.copy(), cat_seq.copy(), window_ids))
             grad_steps = self.warmup_grad_steps if phase == "WARMUP" else self.online_grad_steps
-            if grad_steps > 0:
-                train_loss = self._online_train_step(steps=grad_steps)
+            if grad_steps > 0 and w_t > 0.0:
+                train_loss = self._online_train_step(steps=grad_steps, sample_weight=w_t)
                 model_updated = True
 
+            ts_sec = event.timestamp.timestamp()
             if phase == "WARMUP":
                 if math.isfinite(mse_score):
                     self._adaptive_mse_buffer.append(mse_score)
                     self._adaptive_mse_ids.append(window_ids)
+                    self._decayed_mse_stats.update(mse_score, ts_sec, weight=1.0)
                     self._res_buffer.append(last_res)
                     self._res_ids.append(window_ids)
             else:
@@ -1666,6 +1774,7 @@ class StreamingDetector:
                     if self.adaptive_threshold:
                         self._adaptive_mse_buffer.append(mse_score)
                         self._adaptive_mse_ids.append(window_ids)
+                        self._decayed_mse_stats.update(mse_score, ts_sec, weight=w_t)
                     self._res_buffer.append(last_res)
                     self._res_ids.append(window_ids)
                     self._normal_updates_since_maha += 1
@@ -1677,6 +1786,22 @@ class StreamingDetector:
                     if self.adaptive_threshold and maha_score is not None and math.isfinite(maha_score):
                         self._adaptive_maha_buffer.append(maha_score)
                         self._adaptive_maha_ids.append(window_ids)
+                        self._decayed_maha_stats.update(maha_score, ts_sec, weight=w_t)
+
+        # UndoableChangePointDetector on non-BLOCK, non-rule-escalated MONITORING scores
+        if phase == "MONITORING" and self.enable_change_point and math.isfinite(score):
+            if decision["tier"] != "BLOCK" and not decision["escalated"]:
+                cp_res = self._change_point.update(float(score))
+                if cp_res.shift_detected:
+                    self._cp_snapshot_bytes = self.save_state()
+                    self._in_drift_recovery = 5
+                elif cp_res.probation_committed:
+                    self._cp_snapshot_bytes = None
+                elif cp_res.should_undo and self._cp_snapshot_bytes is not None:
+                    self._restore_cp_snapshot()
+            elif self._change_point.in_probation and self._cp_snapshot_bytes is not None:
+                # Hard rule or BLOCK during probation -> rollback
+                self._restore_cp_snapshot()
 
         self._event_records[self._event_counter] = {
             "event_index": self._event_counter,

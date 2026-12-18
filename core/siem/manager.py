@@ -13,11 +13,12 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
 from core.siem.detector import StreamingDetector
+from core.siem.drift import PopulationSketchTracker
 from core.siem.schema import EventRecord, SIEMAlert
 from core.siem.state_store import StateStore
 
@@ -42,6 +43,9 @@ class DetectorManager:
         detector_factory: Callable[[str], StreamingDetector] | None = None,
         on_evict: Callable[[str, StreamingDetector], None] | None = None,
         state_store: StateStore | None = None,
+        enable_population_sketch: bool = True,
+        population_spray_threshold: int = 5,
+        population_asn_threshold: int = 5,
     ) -> None:
         if int(max_active_users) < 1:
             raise ValueError(f"max_active_users must be >= 1, got {max_active_users}")
@@ -63,6 +67,10 @@ class DetectorManager:
         self._total_events = 0
         self._evictions_lru = 0
         self._evictions_ttl = 0
+        self.enable_population_sketch = bool(enable_population_sketch)
+        self.population_spray_threshold = max(2, int(population_spray_threshold))
+        self.population_asn_threshold = max(2, int(population_asn_threshold))
+        self.population_tracker = PopulationSketchTracker() if self.enable_population_sketch else None
 
     def _default_factory(self, user_id: str) -> StreamingDetector:
         return StreamingDetector.from_cold_start(**self.detector_kwargs)
@@ -134,6 +142,13 @@ class DetectorManager:
     # ------------------------------------------------------------------ public API
     def score_event(self, event: EventRecord) -> SIEMAlert:
         user_id = str(event.entity_id)
+        ip = event.fields.get("IP Address") or event.fields.get("ip")
+        asn = event.fields.get("ASN") or event.fields.get("asn")
+        ip_str = None if ip is None else str(ip)
+        asn_str = None if asn is None else str(asn)
+        ip_stats = self.population_tracker.query_ip(ip_str) if self.population_tracker is not None else None
+        asn_stats = self.population_tracker.query_asn(asn_str) if self.population_tracker is not None else None
+
         while True:
             entry = self._acquire_entry(user_id)
             with entry.lock:
@@ -142,6 +157,29 @@ class DetectorManager:
                 alert = entry.detector.score_event(event)
                 if entry.last_seen is None or event.timestamp > entry.last_seen:
                     entry.last_seen = event.timestamp
+            if ip_stats is not None and ip_stats["distinct_failed_users"] >= self.population_spray_threshold:
+                new_rules = list(alert.triggered_rules)
+                if "population_password_spray" not in new_rules:
+                    new_rules.append("population_password_spray")
+                new_reasons = [*alert.top_reasons, {"feature": "ip", "reason": "population_password_spray"}]
+                alert = replace(
+                    alert,
+                    tier="ALERT" if alert.tier_level < 2 else alert.tier,
+                    tier_level=max(alert.tier_level, 2),
+                    escalated=True,
+                    triggered_rules=new_rules,
+                    top_reasons=new_reasons,
+                )
+            if asn_stats is not None and asn_stats["distinct_users"] >= self.population_asn_threshold:
+                if alert.tier_level >= 1:
+                    alert = replace(
+                        alert,
+                        top_reasons=[*alert.top_reasons, {"feature": "asn", "reason": "org_wide_asn_shift"}],
+                    )
+            if self.population_tracker is not None:
+                login_ok = event.fields.get("Login Successful", True)
+                failed = not bool(login_ok) if isinstance(login_ok, bool) else str(login_ok).lower() in ("false", "0", "no")
+                self.population_tracker.update(ip=ip_str, asn=asn_str, user_id=user_id, failed=failed)
             with self._registry_lock:
                 self._total_events += 1
             return alert
