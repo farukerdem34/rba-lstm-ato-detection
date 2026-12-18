@@ -123,6 +123,8 @@ def render_step_progress_bar(state: dict[str, Any]) -> None:
         (6, t("workflow.step6_short"), state["step6_ready"], TERMS["workflow_step6"]),
     ]
     next_step = state["next_step"]
+    done_count = sum(1 for _, _, d, _ in steps if d)
+    st.progress(done_count / len(steps), text=f"{done_count}/{len(steps)} steps complete")
     with st.container(horizontal=True, vertical_alignment="center", gap="small"):
         for idx, (num, label, done, help_text) in enumerate(steps):
             if done:
