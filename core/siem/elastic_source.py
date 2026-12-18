@@ -216,6 +216,8 @@ class ElasticsearchEventSource:
             src = hit.get("_source")
             if not isinstance(src, dict):
                 self.malformed_hits += 1
+                if hit.get("sort") is not None:
+                    self._cursor.last_sort = list(hit["sort"])
                 continue
             try:
                 if "event" not in src or not isinstance(src.get("event"), dict) or not src["event"].get("id"):
@@ -229,6 +231,10 @@ class ElasticsearchEventSource:
             except Exception as exc:
                 self.malformed_hits += 1
                 logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
+                if hit.get("sort") is not None:
+                    self._cursor.last_sort = list(hit["sort"])
+                if isinstance(src, dict) and src.get("@timestamp") is not None:
+                    self._cursor.last_timestamp = str(src["@timestamp"])
                 continue
             if hit.get("sort") is not None:
                 self._cursor.last_sort = list(hit["sort"])
