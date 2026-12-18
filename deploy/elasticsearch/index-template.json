@@ -1,0 +1,116 @@
+{
+  "index_patterns": ["rba-lstm-alerts*"],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "index.lifecycle.name": "rba-lstm-alerts-policy"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "@timestamp": { "type": "date" },
+        "ecs": {
+          "properties": {
+            "version": { "type": "keyword" }
+          }
+        },
+        "event": {
+          "properties": {
+            "id": { "type": "keyword" },
+            "kind": { "type": "keyword" },
+            "outcome": { "type": "keyword" },
+            "severity": { "type": "integer" },
+            "risk_score": { "type": "scaled_float", "scaling_factor": 100 },
+            "module": { "type": "keyword" },
+            "dataset": { "type": "keyword" }
+          }
+        },
+        "entity": {
+          "properties": {
+            "id": { "type": "keyword" }
+          }
+        },
+        "user": {
+          "properties": {
+            "name": { "type": "keyword" }
+          }
+        },
+        "source": {
+          "properties": {
+            "ip": { "type": "ip" },
+            "as": {
+              "properties": {
+                "number": { "type": "keyword" }
+              }
+            },
+            "geo": {
+              "properties": {
+                "country_iso_code": { "type": "keyword" },
+                "region_name": { "type": "keyword" },
+                "city_name": { "type": "keyword" }
+              }
+            }
+          }
+        },
+        "user_agent": {
+          "properties": {
+            "original": {
+              "type": "text",
+              "fields": {
+                "keyword": { "type": "keyword", "ignore_above": 1024 }
+              }
+            },
+            "name": { "type": "keyword" },
+            "os": {
+              "properties": {
+                "full": { "type": "keyword" }
+              }
+            },
+            "device": {
+              "properties": {
+                "name": { "type": "keyword" }
+              }
+            }
+          }
+        },
+        "anomaly_engine": {
+          "properties": {
+            "dataset_id": { "type": "keyword" },
+            "event_index": { "type": "long" },
+            "source": { "type": "keyword" },
+            "anomaly_scenario": { "type": "keyword" },
+            "scoring_mode": { "type": "keyword" },
+            "anomaly_score": { "type": "double" },
+            "threshold": { "type": "double" },
+            "percentile": { "type": "double" },
+            "tier": { "type": "keyword" },
+            "ml_tier": { "type": "keyword" },
+            "rule_escalated": { "type": "boolean" },
+            "triggered_rules": { "type": "keyword" },
+            "top_reasons": {
+              "properties": {
+                "feature": { "type": "keyword" },
+                "contribution": { "type": "double" },
+                "value": { "type": "double" },
+                "description": { "type": "text" }
+              }
+            },
+            "inference_ms": { "type": "scaled_float", "scaling_factor": 1000 },
+            "is_warmup_padded": { "type": "boolean" },
+            "phase": { "type": "keyword" },
+            "model_updated": { "type": "boolean" },
+            "train_loss": { "type": "double" },
+            "ground_truth_anomaly": { "type": "boolean" },
+            "analyst_tag": { "type": "keyword" },
+            "is_duplicate": { "type": "boolean" },
+            "is_out_of_order": { "type": "boolean" },
+            "fields": { "type": "flattened" },
+            "metadata": { "type": "flattened" }
+          }
+        }
+      }
+    }
+  }
+}
