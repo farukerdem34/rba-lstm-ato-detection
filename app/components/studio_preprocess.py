@@ -21,13 +21,32 @@ from core.preprocess import run_preprocessing
 from core.schema import DatasetProfile
 
 
+_PREP_DEFAULTS = {
+    "prep_seq_len": 10,
+    "prep_train_ratio": 0.80,
+    "prep_fail_window": 5,
+    "prep_test_buffer": 30,
+    "prep_fast_switch_sec": 7200,
+}
+
+
 def render_preprocess_card(
     selected_parquet: str,
     profile: DatasetProfile,
     processed_dir: str,
     model_dir: str,
+    *,
+    on_complete_rerun: bool = False,
 ) -> None:
     """Render leakage-free preprocessing auto-suggest, form, and processed tensor summary."""
+    pending_updates = st.session_state.pop("_pending_studio_updates", None)
+    if isinstance(pending_updates, dict):
+        for k, v in pending_updates.items():
+            st.session_state[k] = v
+    for k, v in _PREP_DEFAULTS.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
     with st.container(border=True):
         prep_ctrl = card_header(
             t("studio.prep_title"),
@@ -35,6 +54,13 @@ def render_preprocess_card(
             help=TERMS["data_leakage"],
         )
         st.caption(t("studio.selected_input", path=selected_parquet))
+
+        if st.session_state.get("_prep_success_notice"):
+            st.success(
+                st.session_state.pop("_prep_success_notice"),
+                title=t("studio.prep_done_title"),
+                icon=":material/check_circle:",
+            )
 
         with st.container(horizontal=True, vertical_alignment="center"):
             with st.popover(
@@ -252,15 +278,19 @@ def render_preprocess_card(
                         else ""
                     )
                     stale_note = t("studio.prep_stale_note") if cleared_stale else ""
+                    success_body = t(
+                        "studio.prep_done_body",
+                        train=wc["train"],
+                        val=wc["val"],
+                        test=wc["test"],
+                        adapted_note=adapted_note,
+                        stale_note=stale_note,
+                    )
+                    if on_complete_rerun:
+                        st.session_state["_prep_success_notice"] = success_body
+                        st.rerun()
                     st.success(
-                        t(
-                            "studio.prep_done_body",
-                            train=wc["train"],
-                            val=wc["val"],
-                            test=wc["test"],
-                            adapted_note=adapted_note,
-                            stale_note=stale_note,
-                        ),
+                        success_body,
                         title=t("studio.prep_done_title"),
                         icon=":material/check_circle:",
                     )

@@ -1,4 +1,4 @@
-"""Reusable Streamlit UI components, strict 6-step linear workflow gate, and KPI cards."""
+"""Reusable Streamlit UI components, 4-step guided workflow gate, and KPI cards."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from app.utils.artifacts import (
     discover_dataset_ids,
     discover_entity_slugs,
     get_pipeline_manager,
+    has_processed_artifacts,
+    load_processed_meta,
 )
 from app.utils.glossary import TERMS
 from app.utils.i18n import (
@@ -62,7 +64,7 @@ def compute_workflow_state(
     dataset_id: str | None = None,
     entity_slug: str | None = None,
 ) -> dict[str, Any]:
-    """Compute live completion state for the 6-step linear pipeline workflow."""
+    """Compute live completion state for the 4-step guided pipeline workflow."""
     root = root_dir or st.session_state.get("artifacts_root", DEFAULT_ARTIFACTS_ROOT)
     ds_id = dataset_id if dataset_id is not None else st.session_state.get("selected_dataset_id")
     ent_slug = entity_slug if entity_slug is not None else st.session_state.get("selected_entity_slug")
@@ -72,6 +74,7 @@ def compute_workflow_state(
     profile: DatasetProfile | None = None
     step2_done = False
     ws: EntityWorkspace | None = None
+    entity_ready = False
     step3_done = False
 
     if step1_done:
@@ -81,12 +84,19 @@ def compute_workflow_state(
         entities = discover_entity_slugs(str(ds_id), root)
         if ent_slug not in entities:
             ent_slug = entities[0] if entities else None
-        if step2_done and ent_slug:
-            ws = mgr.workspace(str(ds_id), str(ent_slug))
-            step3_done = os.path.isfile(ws.events_path)
+        if ent_slug:
+            candidate_ws = mgr.workspace(str(ds_id), str(ent_slug))
+            if os.path.isfile(candidate_ws.events_path):
+                ws = candidate_ws
+                entity_ready = True
+        if step2_done and entity_ready and ws is not None and has_processed_artifacts(ws.processed_dir):
+            try:
+                proc_meta = load_processed_meta(ws.processed_dir)
+                step3_done = proc_meta.get("profile_hash") == profile.schema_hash()
+            except Exception:
+                step3_done = False
 
-    step5_done = step1_done and step2_done and step3_done
-    step6_ready = step5_done
+    step4_ready = step1_done and step2_done and step3_done
 
     if not step1_done:
         next_step = 1
@@ -95,32 +105,30 @@ def compute_workflow_state(
     elif not step3_done:
         next_step = 3
     else:
-        next_step = 6
+        next_step = 4
 
     return {
         "root": root,
         "dataset_id": ds_id if step1_done else None,
-        "entity_slug": ent_slug if step3_done else None,
+        "entity_slug": ent_slug if entity_ready else None,
         "profile": profile,
-        "workspace": ws if step3_done else None,
+        "workspace": ws if entity_ready else None,
+        "entity_ready": entity_ready,
         "step1_done": step1_done,
         "step2_done": step2_done,
         "step3_done": step3_done,
-        "step5_done": step5_done,
-        "step6_ready": step6_ready,
+        "step4_ready": step4_ready,
         "next_step": next_step,
     }
 
 
 def render_step_progress_bar(state: dict[str, Any]) -> None:
-    """Render a compact horizontal 6-step linear workflow progress header with per-step tooltips."""
+    """Render a compact horizontal 4-step workflow progress header with per-step tooltips."""
     steps = [
         (1, t("workflow.step1_short"), state["step1_done"], TERMS["workflow_step1"]),
         (2, t("workflow.step2_short"), state["step2_done"], TERMS["workflow_step2"]),
         (3, t("workflow.step3_short"), state["step3_done"], TERMS["workflow_step3"]),
-        (4, t("workflow.step4_short"), state["step3_done"], TERMS["workflow_step4"]),
-        (5, t("workflow.step5_short"), state["step5_done"], TERMS["workflow_step5"]),
-        (6, t("workflow.step6_short"), state["step6_ready"], TERMS["workflow_step6"]),
+        (4, t("workflow.step4_short"), state["step4_ready"], TERMS["workflow_step4"]),
     ]
     next_step = state["next_step"]
     done_count = sum(1 for _, _, d, _ in steps if d)
@@ -131,8 +139,6 @@ def render_step_progress_bar(state: dict[str, Any]) -> None:
                 icon, color = ":material/check_circle:", "green"
             elif num == next_step:
                 icon, color = ":material/arrow_forward:", "blue"
-            elif num == 4 and state["step2_done"]:
-                icon, color = ":material/science:", "blue"
             else:
                 icon, color = ":material/lock:", "gray"
             st.badge(f"{num}. {label}", icon=icon, color=color, help=help_text)
@@ -141,9 +147,9 @@ def render_step_progress_bar(state: dict[str, Any]) -> None:
 
 
 def enforce_workflow_gate() -> tuple[str, str, DatasetProfile, EntityWorkspace]:
-    """Block Model Studio or SIEM Simulation until linear Steps 1-5 are complete."""
+    """Block Online-Learning SIEM or Model Studio until Steps 1-3 are complete."""
     state = compute_workflow_state()
-    if state["step6_ready"]:
+    if state["step4_ready"]:
         return (
             state["dataset_id"],
             state["entity_slug"],
@@ -302,18 +308,11 @@ def render_workspace_sidebar() -> None:
             help=TERMS["workflow_step3"],
         )
         _status_row(
-            f"5. {t('workflow.step5_short')}",
-            state["step5_done"],
-            state["step5_done"],
-            t("sidebar.status_ready") if state["step5_done"] else t("sidebar.status_waiting"),
-            help=TERMS["workflow_step5"],
-        )
-        _status_row(
-            f"6. {t('workflow.step6_short')}",
-            state["step6_ready"],
-            state["step6_ready"],
-            t("sidebar.status_ready") if state["step6_ready"] else t("sidebar.status_waiting"),
-            help=TERMS["workflow_step6"],
+            f"4. {t('workflow.step4_short')}",
+            state["step4_ready"],
+            state["step4_ready"],
+            t("sidebar.status_ready") if state["step4_ready"] else t("sidebar.status_waiting"),
+            help=TERMS["workflow_step4"],
         )
 
         st.divider()

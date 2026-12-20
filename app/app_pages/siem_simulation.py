@@ -7,7 +7,7 @@ import json
 import pandas as pd
 import streamlit as st
 
-from app.utils.artifacts import get_pipeline_manager
+from app.utils.artifacts import get_pipeline_manager, has_processed_artifacts, load_processed_meta
 from app.utils.charts import render_siem_live_timeline
 from app.utils.glossary import TERMS
 from app.utils.i18n import get_lang, t, translate_feature_reason, translate_rule_text
@@ -42,6 +42,14 @@ if st.session_state.get("_siem_sig") != session_sig:
     st.session_state.pop("_siem_meta", None)
     st.session_state.pop("_siem_init_notice", None)
     st.session_state["_siem_streaming"] = False
+    if has_processed_artifacts(ws.processed_dir):
+        try:
+            _pmeta = load_processed_meta(ws.processed_dir)
+            if _pmeta.get("profile_hash") == profile.schema_hash():
+                _seq_seed = max(2, min(30, int(_pmeta.get("seq_len", 8))))
+                st.session_state["siem_seq_len"] = _seq_seed
+        except Exception:
+            pass
 
 with st.container(border=True):
     ctrl = card_header(
