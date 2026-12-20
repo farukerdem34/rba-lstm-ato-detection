@@ -15,7 +15,8 @@ flowchart LR
 
 | Module | Responsibility |
 | :--- | :--- |
-| `core/siem/schema.py` | Canonical `EventRecord` & `SIEMAlert` dataclasses plus Elasticsearch ECS (`to_ecs_dict()`) and Splunk HEC (`to_splunk_hec_dict()`) serializers. |
+| `core/ecs.py` | Canonical stdlib-only Elastic Common Schema (ECS 8.11) typed dataclasses (`ECSDocument`, `ECSEvent`, `ECSUser`, `ECSEndpoint`, `ECSUserAgent`, `ECSRule`, `ECSRelated`) plus strict pass-through schemas for remaining ECS SIEM groups, `ROLE_TO_ECS_FIELD`, and `validate_required_siem_fields()`. |
+| `core/siem/schema.py` | Canonical `EventRecord` & `SIEMAlert` dataclasses backed by `ECSDocument`, plus ECS-first (`to_ecs_dict()`) and Splunk HEC (`to_splunk_hec_dict()`) serializers and `BucketRollupAggregator`. |
 | `core/features/engine.py` | Stateful O(1) incremental `CausalStreamState` guaranteeing **numerical parity** with batch `FeatureEngine`. |
 | `core/siem/adapters.py` | Pluggable `EventSource` / `AlertSink` interfaces (`ParquetReplaySource`, `InMemorySink`, `JsonlFileSink`) and `AnomalyInjectorFactory`. |
 | `core/siem/detector.py` | `StreamingDetector`, `load_siem_meta()`, and `preprocess_siem_stream()` with `event_id` deduplication, out-of-order policies, and `weights_only=True` checkpoints. |
@@ -68,7 +69,7 @@ Custom ad-hoc JSON payloads are also supported via `AnomalyInjectorFactory.from_
 
 ## SIEM Output Schemas (ECS & Splunk HEC)
 
-- **Elasticsearch Common Schema (`--format ecs`):** Emits NDJSON with `@timestamp`, `event.kind="alert"`, `event.severity` (`ALLOW=1`, `MFA=40`, `ALERT=70`, `BLOCK=95`), `event.risk_score`, `rba.*` anomaly metadata, `rule.name`, and dynamic entity context fields.
+- **Elasticsearch Common Schema (`--format ecs`):** Emits ECS 8.11 NDJSON with all 5 always-required Elastic Security fields (`@timestamp`, `ecs.version`, `event.kind`, `event.category`, `event.type`), plus `event.code` (`ALLOW`/`MFA`/`ALERT`/`BLOCK`), `event.severity` (`1`/`40`/`70`/`95`), `event.risk_score`, `event.risk_score_norm`, `event.duration` (ns), `event.created`, `event.outcome`, `user.{id,name,domain}`, `related.{user,ip}`, `rule.{id,name,category,ruleset}`, `message`, `tags`, `labels` (non-ECS raw fields), and preserved ECS sub-objects (`source`, `destination`, `host`, `cloud`, `user_agent`, `network`, `dns`, `http`, `url`, `tls`, `process`, `file`, `agent`). ML-only diagnostics live under `anomaly_engine`.
 - **Splunk HEC (`--format splunk`):** Emits NDJSON wrapped in Splunk HTTP Event Collector envelopes (`time`, `host`, `source`, `sourcetype`, `index`, `event`).
 
 ```bash

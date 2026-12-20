@@ -11,6 +11,9 @@
       "dynamic": "strict",
       "properties": {
         "@timestamp": { "type": "date" },
+        "message": { "type": "match_only_text" },
+        "tags": { "type": "keyword" },
+        "labels": { "type": "flattened" },
         "ecs": {
           "properties": {
             "version": { "type": "keyword" }
@@ -20,38 +23,131 @@
           "properties": {
             "id": { "type": "keyword" },
             "kind": { "type": "keyword" },
-            "outcome": { "type": "keyword" },
-            "severity": { "type": "integer" },
-            "risk_score": { "type": "scaled_float", "scaling_factor": 100 },
+            "category": { "type": "keyword" },
+            "type": { "type": "keyword" },
+            "action": { "type": "keyword" },
+            "code": { "type": "keyword" },
+            "created": { "type": "date" },
+            "dataset": { "type": "keyword" },
+            "duration": { "type": "long" },
+            "end": { "type": "date" },
+            "hash": { "type": "keyword" },
             "module": { "type": "keyword" },
-            "dataset": { "type": "keyword" }
-          }
-        },
-        "entity": {
-          "properties": {
-            "id": { "type": "keyword" }
+            "original": { "type": "keyword", "ignore_above": 1024 },
+            "outcome": { "type": "keyword" },
+            "provider": { "type": "keyword" },
+            "risk_score": { "type": "float" },
+            "risk_score_norm": { "type": "float" },
+            "severity": { "type": "long" },
+            "start": { "type": "date" },
+            "timezone": { "type": "keyword" }
           }
         },
         "user": {
           "properties": {
-            "name": { "type": "keyword" }
+            "id": { "type": "keyword" },
+            "name": { "type": "keyword" },
+            "domain": { "type": "keyword" }
+          }
+        },
+        "related": {
+          "properties": {
+            "ip": { "type": "ip" },
+            "user": { "type": "keyword" }
           }
         },
         "source": {
           "properties": {
             "ip": { "type": "ip" },
+            "port": { "type": "long" },
+            "bytes": { "type": "long" },
+            "packets": { "type": "long" },
+            "domain": { "type": "keyword" },
             "as": {
               "properties": {
-                "number": { "type": "keyword" }
+                "number": { "type": "long" },
+                "organization": {
+                  "properties": {
+                    "name": { "type": "keyword" }
+                  }
+                }
               }
             },
             "geo": {
               "properties": {
+                "location": { "type": "geo_point" },
+                "city_name": { "type": "keyword" },
+                "continent_name": { "type": "keyword" },
                 "country_iso_code": { "type": "keyword" },
-                "region_name": { "type": "keyword" },
-                "city_name": { "type": "keyword" }
+                "country_name": { "type": "keyword" },
+                "region_iso_code": { "type": "keyword" },
+                "region_name": { "type": "keyword" }
               }
             }
+          }
+        },
+        "destination": {
+          "properties": {
+            "ip": { "type": "ip" },
+            "port": { "type": "long" },
+            "bytes": { "type": "long" },
+            "packets": { "type": "long" },
+            "domain": { "type": "keyword" },
+            "as": {
+              "properties": {
+                "number": { "type": "long" },
+                "organization": {
+                  "properties": {
+                    "name": { "type": "keyword" }
+                  }
+                }
+              }
+            },
+            "geo": {
+              "properties": {
+                "location": { "type": "geo_point" },
+                "city_name": { "type": "keyword" },
+                "continent_name": { "type": "keyword" },
+                "country_iso_code": { "type": "keyword" },
+                "country_name": { "type": "keyword" },
+                "region_iso_code": { "type": "keyword" },
+                "region_name": { "type": "keyword" }
+              }
+            }
+          }
+        },
+        "host": {
+          "properties": {
+            "id": { "type": "keyword" },
+            "name": { "type": "keyword" },
+            "architecture": { "type": "keyword" },
+            "ip": { "type": "ip" },
+            "mac": { "type": "keyword" },
+            "os": {
+              "properties": {
+                "family": { "type": "keyword" },
+                "name": { "type": "keyword" },
+                "platform": { "type": "keyword" },
+                "version": { "type": "keyword" },
+                "full": { "type": "keyword" }
+              }
+            }
+          }
+        },
+        "cloud": {
+          "properties": {
+            "instance": {
+              "properties": {
+                "id": { "type": "keyword" }
+              }
+            },
+            "machine": {
+              "properties": {
+                "type": { "type": "keyword" }
+              }
+            },
+            "provider": { "type": "keyword" },
+            "region": { "type": "keyword" }
           }
         },
         "user_agent": {
@@ -63,9 +159,12 @@
               }
             },
             "name": { "type": "keyword" },
+            "version": { "type": "keyword" },
             "os": {
               "properties": {
-                "full": { "type": "keyword" }
+                "full": { "type": "keyword" },
+                "name": { "type": "keyword" },
+                "version": { "type": "keyword" }
               }
             },
             "device": {
@@ -73,6 +172,141 @@
                 "name": { "type": "keyword" }
               }
             }
+          }
+        },
+        "network": {
+          "properties": {
+            "bytes": { "type": "long" },
+            "community_id": { "type": "keyword" },
+            "direction": { "type": "keyword" },
+            "packets": { "type": "long" },
+            "protocol": { "type": "keyword" },
+            "transport": { "type": "keyword" }
+          }
+        },
+        "dns": {
+          "properties": {
+            "question": {
+              "properties": {
+                "name": { "type": "keyword" },
+                "registered_domain": { "type": "keyword" },
+                "type": { "type": "keyword" }
+              }
+            },
+            "resolved_ip": { "type": "ip" },
+            "response_code": { "type": "keyword" }
+          }
+        },
+        "http": {
+          "properties": {
+            "version": { "type": "keyword" },
+            "request": {
+              "properties": {
+                "method": { "type": "keyword" },
+                "referrer": { "type": "keyword" },
+                "body": {
+                  "properties": {
+                    "bytes": { "type": "long" },
+                    "content": { "type": "match_only_text" }
+                  }
+                }
+              }
+            },
+            "response": {
+              "properties": {
+                "status_code": { "type": "long" },
+                "body": {
+                  "properties": {
+                    "bytes": { "type": "long" },
+                    "content": { "type": "match_only_text" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "url": {
+          "properties": {
+            "domain": { "type": "keyword" },
+            "path": { "type": "keyword" },
+            "original": { "type": "keyword", "ignore_above": 1024 }
+          }
+        },
+        "tls": {
+          "properties": {
+            "server": {
+              "properties": {
+                "hash": {
+                  "properties": {
+                    "sha1": { "type": "keyword" }
+                  }
+                },
+                "issuer": { "type": "keyword" },
+                "ja3s": { "type": "keyword" },
+                "not_after": { "type": "date" },
+                "subject": { "type": "keyword" }
+              }
+            }
+          }
+        },
+        "process": {
+          "properties": {
+            "name": { "type": "keyword" },
+            "pid": { "type": "long" },
+            "ppid": { "type": "long" },
+            "executable": { "type": "keyword" },
+            "args": { "type": "keyword" },
+            "title": { "type": "keyword" },
+            "working_directory": { "type": "keyword" },
+            "hash": {
+              "properties": {
+                "md5": { "type": "keyword" },
+                "sha1": { "type": "keyword" },
+                "sha256": { "type": "keyword" }
+              }
+            },
+            "parent": {
+              "properties": {
+                "executable": { "type": "keyword" },
+                "name": { "type": "keyword" },
+                "pid": { "type": "long" }
+              }
+            }
+          }
+        },
+        "file": {
+          "properties": {
+            "name": { "type": "keyword" },
+            "path": { "type": "keyword" },
+            "target_path": { "type": "keyword" },
+            "extension": { "type": "keyword" },
+            "type": { "type": "keyword" },
+            "size": { "type": "long" },
+            "device": { "type": "keyword" },
+            "inode": { "type": "keyword" },
+            "mode": { "type": "keyword" },
+            "uid": { "type": "keyword" },
+            "gid": { "type": "keyword" },
+            "owner": { "type": "keyword" },
+            "group": { "type": "keyword" },
+            "ctime": { "type": "date" },
+            "mtime": { "type": "date" }
+          }
+        },
+        "rule": {
+          "properties": {
+            "id": { "type": "keyword" },
+            "name": { "type": "keyword" },
+            "reference": { "type": "keyword" },
+            "category": { "type": "keyword" },
+            "ruleset": { "type": "keyword" }
+          }
+        },
+        "agent": {
+          "properties": {
+            "type": { "type": "keyword" },
+            "name": { "type": "keyword" },
+            "version": { "type": "keyword" }
           }
         },
         "anomaly_engine": {
@@ -90,7 +324,6 @@
             "rule_escalated": { "type": "boolean" },
             "triggered_rules": { "type": "keyword" },
             "result_type": { "type": "keyword" },
-            "normalized_score": { "type": "float" },
             "suppressed": { "type": "boolean" },
             "suppressed_by": { "type": "keyword" },
             "annotations": {
@@ -111,8 +344,6 @@
                 "influencer_score": { "type": "float" }
               }
             },
-            "bucket_start": { "type": "date" },
-            "bucket_end": { "type": "date" },
             "record_count": { "type": "integer" },
             "top_reasons": {
               "properties": {
@@ -125,7 +356,6 @@
                 "feature_influence": { "type": "float" }
               }
             },
-            "inference_ms": { "type": "scaled_float", "scaling_factor": 1000 },
             "is_warmup_padded": { "type": "boolean" },
             "phase": { "type": "keyword" },
             "model_updated": { "type": "boolean" },
@@ -133,9 +363,7 @@
             "ground_truth_anomaly": { "type": "boolean" },
             "analyst_tag": { "type": "keyword" },
             "is_duplicate": { "type": "boolean" },
-            "is_out_of_order": { "type": "boolean" },
-            "fields": { "type": "flattened" },
-            "metadata": { "type": "flattened" }
+            "is_out_of_order": { "type": "boolean" }
           }
         }
       }

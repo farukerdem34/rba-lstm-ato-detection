@@ -887,6 +887,9 @@ class StreamingDetector:
             phase="WARMUP",
             model_updated=clean and self.is_initialized,
             train_loss=self.last_train_loss if clean and self.is_initialized else None,
+            suppressed=bool(decision.get("suppressed", False)),
+            suppressed_by=list(decision.get("suppressed_by", [])),
+            annotations=list(decision.get("annotations", [])),
         )
         self._event_counter += 1
         return alert
@@ -1554,6 +1557,9 @@ class StreamingDetector:
             phase=self.current_phase,
             model_updated=False,
             is_out_of_order=True,
+            suppressed=bool(decision.get("suppressed", False)),
+            suppressed_by=list(decision.get("suppressed_by", [])),
+            annotations=list(decision.get("annotations", [])),
         )
 
     def score_event(self, event: EventRecord) -> SIEMAlert:
@@ -1859,6 +1865,9 @@ class StreamingDetector:
             model_updated=model_updated,
             train_loss=train_loss,
             normalized_score=norm_score,
+            suppressed=bool(decision.get("suppressed", False)),
+            suppressed_by=list(decision.get("suppressed_by", [])),
+            annotations=list(decision.get("annotations", [])),
         )
         self._event_counter += 1
         return alert

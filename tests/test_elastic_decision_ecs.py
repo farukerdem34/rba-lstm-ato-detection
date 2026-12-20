@@ -78,6 +78,11 @@ def test_ecs_record_and_bucket_strictly_match_index_template() -> None:
     )
     ecs_doc = alert.to_ecs_dict()
     assert ecs_doc["event"]["risk_score"] == 87.5
+    assert ecs_doc["event"]["risk_score_norm"] == 87.5
+    assert ecs_doc["event"]["category"] == ["authentication"]
+    assert "indicator" in ecs_doc["event"]["type"]
+    assert "entity" not in ecs_doc
+    assert ecs_doc["user"]["id"] == "user-1"
     _validate_doc_against_mapping(ecs_doc, props)
 
     agg = BucketRollupAggregator(bucket_seconds=300)
@@ -86,6 +91,10 @@ def test_ecs_record_and_bucket_strictly_match_index_template() -> None:
     assert len(bucket_docs) == 1
     assert bucket_docs[0]["anomaly_engine"]["result_type"] == "bucket"
     assert bucket_docs[0]["anomaly_engine"]["record_count"] == 1
+    assert "start" in bucket_docs[0]["event"]
+    assert "end" in bucket_docs[0]["event"]
+    assert bucket_docs[0]["event"]["risk_score_norm"] == 87.5
+    assert "entity" not in bucket_docs[0]
     _validate_doc_against_mapping(bucket_docs[0], props)
 
 
@@ -94,6 +103,8 @@ def test_kibana_detection_rule_dynamic_mappings() -> None:
     assert rule["risk_score"] == 73
     assert rule["severity"] == "high"
     assert rule["risk_score_mapping"][0]["field"] == "event.risk_score"
+    assert "event.code" in rule["query"]
+    assert rule["severity_mapping"][0]["field"] == "event.code"
     sev_map = {m["value"]: m["severity"] for m in rule["severity_mapping"]}
     assert sev_map == {"ALERT": "high", "BLOCK": "critical"}
 
@@ -216,3 +227,53 @@ def test_elastic_sink_with_bucket_rollup() -> None:
     result_types = [d["anomaly_engine"]["result_type"] for d in client.docs]
     assert result_types.count("record") == 3
     assert result_types.count("bucket") == 2
+
+
+def test_streaming_detector_propagates_suppression_fields() -> None:
+    from dataclasses import replace
+
+    from core.presets import ecs_auth_profile
+    from core.siem import StreamingDetector
+
+    suppress_rule = CustomRuleSpec(
+        rule_id="suppress_corp_ip",
+        name="Suppress Corp IP",
+        target_tier="ALLOW",
+        action="suppress",
+        conditions=[RuleCondition(field="is_private_ip", op="eq", value=1)],
+    )
+    profile = replace(ecs_auth_profile(), rules=[suppress_rule])
+    det = StreamingDetector.from_cold_start(
+        profile=profile,
+        seq_len=3,
+        warmup_events=5,
+        hidden_dim=8,
+        num_layers=1,
+        dropout=0.0,
+        out_of_order_policy="score_only",
+    )
+
+    def _ev(i: int, dt: datetime) -> EventRecord:
+        return EventRecord.from_ecs_dict(
+            {
+                "@timestamp": dt.isoformat(),
+                "event": {"id": f"sup-{i}", "kind": "event", "category": ["authentication"], "type": ["start"], "outcome": "success"},
+                "user": {"name": "u-sup"},
+                "source": {"ip": "10.0.0.5", "geo": {"country_iso_code": "US"}, "as": {"number": 7922}},
+            }
+        )
+
+    t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+    # 1. Cold-start warmup path (_score_cold_event)
+    cold_alert = det.score_event(_ev(0, t0))
+    assert cold_alert.phase == "WARMUP"
+    assert cold_alert.suppressed is True
+    assert cold_alert.suppressed_by == ["suppress_corp_ip"]
+
+    # Fill warmup to initialize the model, then emit an out-of-order event (_score_event_no_update)
+    for i in range(1, 6):
+        det.score_event(_ev(i, t0 + timedelta(hours=i)))
+    ooo_alert = det.score_event(_ev(99, t0 + timedelta(minutes=30)))
+    assert ooo_alert.is_out_of_order is True
+    assert ooo_alert.suppressed is True
+    assert ooo_alert.suppressed_by == ["suppress_corp_ip"]

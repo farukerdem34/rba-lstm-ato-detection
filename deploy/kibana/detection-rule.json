@@ -4,7 +4,7 @@
   "enabled": true,
   "type": "query",
   "index": ["rba-lstm-alerts*"],
-  "query": "event.module: \"adaptive_lstm\" and event.kind: \"alert\" and anomaly_engine.tier: (\"ALERT\" or \"BLOCK\")",
+  "query": "event.module: \"adaptive_lstm\" and event.kind: \"alert\" and event.code: (\"ALERT\" or \"BLOCK\")",
   "language": "kuery",
   "interval": "1m",
   "from": "now-5m",
@@ -19,13 +19,13 @@
   "severity": "high",
   "severity_mapping": [
     {
-      "field": "anomaly_engine.tier",
+      "field": "event.code",
       "operator": "equals",
       "value": "ALERT",
       "severity": "high"
     },
     {
-      "field": "anomaly_engine.tier",
+      "field": "event.code",
       "operator": "equals",
       "value": "BLOCK",
       "severity": "critical"

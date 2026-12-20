@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
 
+from core.ecs import ROLE_TO_ECS_FIELD
 from core.schema import DatasetProfile
 from core.siem.schema import EventRecord, SIEMAlert, parse_timestamp
 
@@ -114,19 +115,6 @@ def _seed_fields(
                 fields[col.name] = "Unknown"
     return fields
 
-
-_ECS_ROLE_FIELDS: dict[str, str] = {
-    "ip": "source.ip",
-    "country": "source.geo.country_iso_code",
-    "region": "source.geo.region_name",
-    "city": "source.geo.city_name",
-    "asn": "source.as.number",
-    "user_agent": "user_agent.original",
-    "browser": "user_agent.name",
-    "os": "user_agent.os.full",
-    "device": "user_agent.device.name",
-    "outcome": "event.outcome",
-}
 
 _SPLUNK_ROLE_FIELDS: dict[str, str] = {
     "ip": "src_ip",
@@ -420,7 +408,7 @@ class AnomalyInjectorFactory:
             ev = EventRecord.from_ecs_dict(payload, entity_id=entity_id)
             mapped = _map_fields_to_profile(
                 ev.fields,
-                _ECS_ROLE_FIELDS,
+                ROLE_TO_ECS_FIELD,
                 profile=profile,
                 entity_id=entity_id,
                 timestamp=ev.timestamp,

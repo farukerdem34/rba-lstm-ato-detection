@@ -86,8 +86,9 @@ def test_siem_streaming_transactions_and_feedback_and_exports(tmp_path: Path) ->
     splunk_lines = alerts_to_jsonl(mem_sink.alerts[:5], "splunk", profile=profile).strip().splitlines()
     ecs_doc = json.loads(ecs_lines[0])
     splunk_doc = json.loads(splunk_lines[0])
-    assert ecs_doc["entity"]["id"] == "acct_stream"
-    assert "amount" in ecs_doc["anomaly_engine"]["fields"]
+    assert ecs_doc["user"]["id"] == "acct_stream"
+    assert "entity" not in ecs_doc
+    assert "amount" in ecs_doc["labels"]
     assert "amount" in splunk_doc["event"]["fields"]
 
 

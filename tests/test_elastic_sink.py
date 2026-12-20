@@ -88,8 +88,9 @@ def _alert(eid: str, tier: str = "ALERT") -> SIEMAlert:
 def test_index_template_covers_to_ecs_dict_and_prevents_mapping_explosion() -> None:
     tmpl = json.loads((DEPLOY_ES / "index-template.json").read_text("utf-8"))
     props = tmpl["template"]["mappings"]["properties"]
-    assert props["anomaly_engine"]["properties"]["fields"]["type"] == "flattened"
-    assert props["anomaly_engine"]["properties"]["metadata"]["type"] == "flattened"
+    assert props["labels"]["type"] == "flattened"
+    assert "entity" not in props
+    assert props["source"]["properties"]["as"]["properties"]["number"]["type"] == "long"
 
     doc = _alert("e1").to_ecs_dict(profile=ecs_auth_profile())
     for top_key in doc:

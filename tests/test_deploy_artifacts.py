@@ -47,5 +47,9 @@ def test_seed_sample_events_dry_run_produces_valid_ecs() -> None:
     assert res.returncode == 0, res.stderr
     docs = json.loads(res.stdout)
     assert len(docs) == 2
+    from core.ecs import validate_required_siem_fields
+
+    for d in docs:
+        assert validate_required_siem_fields(d) == []
     ev = EventRecord.from_ecs_dict(docs[0])
     assert ev.entity_id.startswith("demo_user_")

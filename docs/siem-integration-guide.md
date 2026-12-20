@@ -14,7 +14,7 @@ This guide explains how to connect `rba_lstm` to a SIEM (starting with **Elastic
 ## 2. Index & Schema Contract
 
 - **Source Logs (Read):** `EventRecord.from_ecs_dict()` expects standard **ECS 8.11** authentication fields (`@timestamp`, `user.name` or `user.id`, `source.ip`, `source.geo.*`, `source.as.number`, `user_agent.*`, `event.outcome`). Missing optional fields fall back to safe defaults. For non-ECS indices, normalize fields via an Elasticsearch Ingest Pipeline or Field Aliases.
-- **Alert Output (Write):** `rba_lstm` never mutates your raw log indices. It writes scored alerts to `rba-lstm-alerts` using an explicit mapping ([`deploy/elasticsearch/index-template.json`](../deploy/elasticsearch/index-template.json)) where `anomaly_engine.fields` and `anomaly_engine.metadata` use `flattened` to prevent mapping explosion, paired with [`deploy/elasticsearch/ilm-policy.json`](../deploy/elasticsearch/ilm-policy.json).
+- **Alert Output (Write):** `rba_lstm` never mutates your raw log indices. It writes scored alerts to `rba-lstm-alerts` using an explicit mapping ([`deploy/elasticsearch/index-template.json`](../deploy/elasticsearch/index-template.json)) where `labels` uses `flattened` to prevent mapping explosion, paired with [`deploy/elasticsearch/ilm-policy.json`](../deploy/elasticsearch/ilm-policy.json).
 
 ## 3. Per-User Isolation & Feature Selection
 

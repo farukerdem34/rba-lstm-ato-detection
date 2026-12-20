@@ -15,24 +15,32 @@ def generate_ecs_events(num_users: int = 3, events_per_user: int = 35) -> list[d
         for i in range(events_per_user):
             ts = (base + timedelta(hours=4 * i)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
             is_attack = i == events_per_user - 1
+            src_ip = "185.220.101.4" if is_attack else f"10.0.{u}.{1 + (i % 5)}"
             docs.append(
                 {
                     "@timestamp": ts,
                     "ecs": {"version": "8.11.0"},
                     "event": {
                         "id": f"{uid}-ev-{i}",
-                        "category": "authentication",
+                        "kind": "event",
+                        "category": ["authentication"],
+                        "type": ["start"],
+                        "action": "user_login",
                         "outcome": "failure" if is_attack else "success",
                     },
-                    "user": {"name": uid},
+                    "user": {"id": uid, "name": uid},
+                    "host": {"id": f"auth-gw-{u:02d}", "name": f"auth-gw-{u:02d}.local"},
                     "source": {
-                        "ip": "185.220.101.4" if is_attack else f"10.0.{u}.{1 + (i % 5)}",
+                        "ip": src_ip,
                         "geo": {
+                            "location": {"lat": 55.7558, "lon": 37.6173}
+                            if is_attack
+                            else {"lat": 37.3382, "lon": -121.8863},
                             "country_iso_code": "RU" if is_attack else "US",
                             "region_name": "MOW" if is_attack else "CA",
                             "city_name": "Moscow" if is_attack else "San Jose",
                         },
-                        "as": {"number": "99999" if is_attack else "7922"},
+                        "as": {"number": 99999 if is_attack else 7922},
                     },
                     "user_agent": {
                         "original": "python-requests/2.31" if is_attack else "Mozilla/5.0 Chrome/120.0",
@@ -40,6 +48,7 @@ def generate_ecs_events(num_users: int = 3, events_per_user: int = 35) -> list[d
                         "os": {"full": "Linux" if is_attack else "Windows 10"},
                         "device": {"name": "desktop"},
                     },
+                    "related": {"user": [uid], "ip": [src_ip]},
                 }
             )
     return docs
