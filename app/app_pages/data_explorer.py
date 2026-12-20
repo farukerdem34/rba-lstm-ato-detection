@@ -1,4 +1,4 @@
-"""Guided 6-step linear Data Pipeline: Register -> Save Profile -> Extract / Synthetic -> Preview -> Launch."""
+"""Guided 4-step drag-and-drop pipeline: Load Data -> Select Columns -> Preprocess -> Online Learning."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from dataclasses import replace
 import pandas as pd
 import streamlit as st
 
+from app.components.column_dnd import apply_column_dtype_assignments, render_column_dnd_board
+from app.components.studio_preprocess import render_preprocess_card
 from app.utils.artifacts import (
     clear_artifact_caches,
     discover_dataset_ids,
@@ -26,6 +28,7 @@ from app.utils.ui import (
     render_cli_tip,
     render_step_progress_bar,
 )
+from core.features.engine import build_feature_plan
 from core.features.parsing import normalize_binary_series
 from core.presets import list_presets
 from core.schema import (
@@ -53,7 +56,7 @@ render_step_progress_bar(wf)
 st.divider()
 
 # ==================================================================
-# STEP 1: Register data
+# STEP 1: Load dataset (drag-and-drop upload default, local, preset)
 # ==================================================================
 step1_badge = (
     f":green-badge[:material/check_circle: {t('sidebar.status_ready')}]"
@@ -62,12 +65,12 @@ step1_badge = (
 )
 with st.container(border=True):
     step1_ctrl = card_header(
-        f"1. {t('explorer.register_title')}",
+        f"1. {t('workflow.step1_short')}",
         t("explorer.register_caption"),
         badge=step1_badge,
         help=TERMS["workflow_step1"],
     )
-    active_reg_mode = st.session_state.get("explorer_reg_mode", "preset")
+    active_reg_mode = st.session_state.get("explorer_reg_mode", "upload")
     if active_reg_mode == "preset":
         step1_cli = "\n".join(
             [
@@ -143,7 +146,7 @@ with st.container(border=True):
             reg_mode = st.segmented_control(
                 t("explorer.reg_mode_label"),
                 options=["upload", "local", "preset"],
-                default="preset",
+                default="upload",
                 format_func=lambda k: t(f"explorer.reg_mode_{k}"),
                 required=True,
                 help=TERMS["reg_mode"],
@@ -210,8 +213,13 @@ with st.container(border=True):
                             )
                             prof = replace(prof, metadata={**prof.metadata, "profile_confirmed": False})
                             mgr.save_profile(prof)
+                            ent_slug_auto: str | None = None
+                            if prof.entity_col is None:
+                                _, ws_auto = mgr.extract_entity(prof.profile_id, None)
+                                ent_slug_auto = ws_auto.entity_slug
                             st.session_state.selected_dataset_id = prof.profile_id
-                            st.session_state.selected_entity_slug = None
+                            st.session_state.selected_entity_slug = ent_slug_auto
+                            st.session_state.pop(f"col_dnd_{prof.profile_id}", None)
                             clear_artifact_caches()
                             st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                             st.rerun()
@@ -270,8 +278,13 @@ with st.container(border=True):
                         )
                         prof = replace(prof, metadata={**prof.metadata, "profile_confirmed": False})
                         mgr.save_profile(prof)
+                        ent_slug_auto = None
+                        if prof.entity_col is None:
+                            _, ws_auto = mgr.extract_entity(prof.profile_id, None)
+                            ent_slug_auto = ws_auto.entity_slug
                         st.session_state.selected_dataset_id = prof.profile_id
-                        st.session_state.selected_entity_slug = None
+                        st.session_state.selected_entity_slug = ent_slug_auto
+                        st.session_state.pop(f"col_dnd_{prof.profile_id}", None)
                         clear_artifact_caches()
                         st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                         st.rerun()
@@ -317,6 +330,7 @@ with st.container(border=True):
                         mgr.save_profile(prof)
                         st.session_state.selected_dataset_id = prof.profile_id
                         st.session_state.selected_entity_slug = None
+                        st.session_state.pop(f"col_dnd_{prof.profile_id}", None)
                         clear_artifact_caches()
                         st.success(t("explorer.register_success", dataset_id=prof.profile_id))
                         st.rerun()
@@ -327,7 +341,7 @@ with st.container(border=True):
 wf = compute_workflow_state(root)
 
 # ==================================================================
-# STEP 2: Save DatasetProfile (STRICTLY GATED ON STEP 1)
+# STEP 2: Select columns & data types (Drag-and-Drop CCv2 board)
 # ==================================================================
 step2_badge = (
     f":green-badge[:material/check_circle: {t('sidebar.status_ready')}]"
@@ -340,8 +354,8 @@ step2_badge = (
 )
 with st.container(border=True):
     step2_ctrl = card_header(
-        f"2. {t('explorer.editor_title')}",
-        t("explorer.editor_caption"),
+        f"2. {t('workflow.step2_short')}",
+        t("dnd.section_caption"),
         badge=step2_badge,
         help=TERMS["workflow_step2"],
     )
@@ -380,18 +394,70 @@ with st.container(border=True):
             format_cli_command(["uv", "run", "python", "-m", "cli", "pipeline", "status", "--dataset-id", edit_ds])
         )
         render_cli_tip("\n".join(step2_cmds), note=t("cli_tip.profile_note"), container=step2_ctrl)
-        prof_exp = st.expander(
-            t("workflow.edit_profile_expander", dataset_id=edit_ds, schema_hash=prof.schema_hash()),
-            expanded=not wf["step2_done"],
+
+        dnd_labels = {
+            "hint": t("dnd.hint"),
+            "empty_drop": t("dnd.empty_drop"),
+            "move_aria": t("dnd.move_aria"),
+            "locked_badge": t("dnd.locked_badge"),
+            "locked_help": t("dnd.locked_help"),
+            "buckets": {
+                "timestamp": t("dnd.bucket_timestamp"),
+                "entity": t("dnd.bucket_entity"),
+                "label": t("dnd.bucket_label"),
+                "numeric": t("dnd.bucket_numeric"),
+                "categorical": t("dnd.bucket_categorical"),
+                "binary": t("dnd.bucket_binary"),
+                "ignore": t("dnd.bucket_ignore"),
+            },
+            "descs": {
+                "timestamp": t("dnd.desc_timestamp"),
+                "entity": t("dnd.desc_entity"),
+                "label": t("dnd.desc_label"),
+                "numeric": t("dnd.desc_numeric"),
+                "categorical": t("dnd.desc_categorical"),
+                "binary": t("dnd.desc_binary"),
+                "ignore": t("dnd.desc_ignore"),
+            },
+        }
+        dnd_key = f"col_dnd_{edit_ds}"
+        assignments = render_column_dnd_board(prof, key=dnd_key, labels=dnd_labels)
+        draft_prof = apply_column_dtype_assignments(prof, assignments)
+
+        # Live FeaturePlan summary
+        plan_valid = True
+        try:
+            plan = build_feature_plan(draft_prof)
+            packs_txt = ", ".join(draft_prof.active_semantic_packs()) or "generic"
+            st.caption(
+                t(
+                    "dnd.live_plan_summary",
+                    n_num=len(plan.num_cols),
+                    n_cat=len(plan.cat_cols),
+                    packs=packs_txt,
+                )
+            )
+        except ValueError as exc:
+            plan_valid = False
+            st.warning(str(exc), title=t("dnd.empty_features_title"), icon=":material/warning:")
+
+        # Advanced settings (semantic roles, flags, feature packs, split policy, custom rules)
+        adv_exp = st.expander(
+            t("dnd.advanced_expander", dataset_id=edit_ds, schema_hash=draft_prof.schema_hash()),
+            expanded=False,
             on_change="rerun",
         )
-        if prof_exp.open:
-            with prof_exp:
+        edited_cols: pd.DataFrame | None = None
+        new_name = draft_prof.name
+        new_split = draft_prof.split_policy
+        new_packs: list[str] | None = list(draft_prof.feature_packs)
+        if adv_exp.open:
+            with adv_exp:
                 meta_c1, meta_c2, meta_c3 = st.columns(3)
                 with meta_c1:
                     new_name = st.text_input(
                         t("explorer.profile_name_label"),
-                        value=prof.name,
+                        value=draft_prof.name,
                         help=TERMS["profile_name"],
                         key=f"pname_{edit_ds}",
                     )
@@ -399,7 +465,7 @@ with st.container(border=True):
                     new_split = st.selectbox(
                         t("explorer.split_policy_label"),
                         options=sorted(VALID_SPLIT_POLICIES),
-                        index=sorted(VALID_SPLIT_POLICIES).index(prof.split_policy),
+                        index=sorted(VALID_SPLIT_POLICIES).index(draft_prof.split_policy),
                         help=TERMS["split_policy"],
                         key=f"psplit_{edit_ds}",
                     )
@@ -407,13 +473,13 @@ with st.container(border=True):
                     new_packs = st.pills(
                         t("explorer.feature_packs_label"),
                         options=sorted(VALID_FEATURE_PACKS),
-                        default=list(prof.feature_packs),
+                        default=list(draft_prof.feature_packs),
                         selection_mode="multi",
                         help=TERMS["feature_packs"],
                         key=f"ppacks_{edit_ds}",
                     )
 
-                col_df = pd.DataFrame([c.to_dict() for c in prof.columns])[
+                col_df = pd.DataFrame([c.to_dict() for c in draft_prof.columns])[
                     ["name", "dtype", "role", "embed", "track_novelty", "track_change", "distinct_24h", "log_scale"]
                 ]
                 edited_cols = st.data_editor(
@@ -435,7 +501,7 @@ with st.container(border=True):
                         ),
                         "log_scale": st.column_config.CheckboxColumn("Log1p", help=TERMS["col_log_scale"]),
                     },
-                    key=f"col_editor_{edit_ds}",
+                    key=f"col_editor_{edit_ds}_{draft_prof.schema_hash()}",
                     alt="Editable column dtypes, semantic roles, and feature flags for the active DatasetProfile",
                 )
 
@@ -514,63 +580,78 @@ with st.container(border=True):
                             except Exception as exc:  # noqa: BLE001
                                 st.error(str(exc))
 
-                if st.button(
-                    t("explorer.save_profile_btn"),
-                    type="primary",
-                    icon=":material/save:",
-                    help=TERMS["save_profile_btn"],
-                    width="stretch",
-                    key=f"save_prof_{edit_ds}",
-                ):
-                    try:
-                        orig_map = {c.name: c for c in prof.columns}
-                        rebuilt_cols: list[ColumnSpec] = []
-                        ts_col = prof.timestamp_col
-                        ent_col: str | None = None
-                        lbl_col: str | None = None
-                        for _, row in edited_cols.iterrows():
-                            cname = str(row["name"])
-                            cdtype = str(row["dtype"])
-                            crole = str(row["role"])
-                            if cdtype == "timestamp":
-                                ts_col = cname
-                            elif cdtype == "entity":
-                                ent_col = cname
-                            elif cdtype == "label":
-                                lbl_col = cname
-                            rebuilt_cols.append(
-                                ColumnSpec(
-                                    name=cname,
-                                    dtype=cdtype,
-                                    role=crole,
-                                    embed=bool(row["embed"]),
-                                    track_novelty=bool(row["track_novelty"]),
-                                    track_change=bool(row["track_change"]),
-                                    distinct_24h=bool(row["distinct_24h"]),
-                                    log_scale=bool(row["log_scale"]),
-                                    null_sentinels=orig_map[cname].null_sentinels,
-                                )
+        if st.button(
+            t("dnd.confirm_btn"),
+            type="primary",
+            icon=":material/save:",
+            help=TERMS["save_profile_btn"],
+            width="stretch",
+            disabled=not plan_valid,
+            key=f"save_prof_{edit_ds}",
+        ):
+            try:
+                if edited_cols is not None:
+                    orig_map = {c.name: c for c in draft_prof.columns}
+                    rebuilt_cols: list[ColumnSpec] = []
+                    ts_col = draft_prof.timestamp_col
+                    ent_col: str | None = None
+                    lbl_col: str | None = None
+                    for _, row in edited_cols.iterrows():
+                        cname = str(row["name"])
+                        cdtype = str(row["dtype"])
+                        crole = str(row["role"])
+                        if crole == "attack_ip":
+                            cdtype = "ignore"
+                        elif cdtype == "ignore":
+                            crole = "none"
+                        if cdtype == "timestamp":
+                            ts_col = cname
+                        elif cdtype == "entity":
+                            ent_col = cname
+                        elif cdtype == "label":
+                            lbl_col = cname
+                        rebuilt_cols.append(
+                            ColumnSpec(
+                                name=cname,
+                                dtype=cdtype,
+                                role=crole,
+                                embed=bool(row["embed"]) if cdtype != "ignore" else False,
+                                track_novelty=bool(row["track_novelty"]) if cdtype != "ignore" else False,
+                                track_change=bool(row["track_change"]) if cdtype != "ignore" else False,
+                                distinct_24h=bool(row["distinct_24h"]) if cdtype != "ignore" else False,
+                                log_scale=bool(row["log_scale"]) if cdtype != "ignore" else False,
+                                null_sentinels=orig_map[cname].null_sentinels,
                             )
-                        updated_prof = replace(
-                            prof,
-                            name=new_name.strip() or prof.name,
-                            timestamp_col=ts_col,
-                            entity_col=ent_col,
-                            label_col=lbl_col,
-                            split_policy=str(new_split),
-                            feature_packs=tuple(new_packs or ("temporal", "numeric", "categorical_novelty")),
-                            columns=tuple(rebuilt_cols),
-                            metadata={**prof.metadata, "profile_confirmed": True},
                         )
-                        mgr.save_profile(updated_prof)
-                        clear_artifact_caches()
-                        st.success(t("explorer.profile_saved", schema_hash=updated_prof.schema_hash()))
-                        st.rerun()
-                    except Exception as exc:  # noqa: BLE001
-                        st.error(str(exc))
+                    updated_prof = replace(
+                        draft_prof,
+                        name=new_name.strip() or draft_prof.name,
+                        timestamp_col=ts_col,
+                        entity_col=ent_col,
+                        label_col=lbl_col,
+                        split_policy=str(new_split),
+                        feature_packs=tuple(new_packs or ("temporal", "numeric", "categorical_novelty")),
+                        columns=tuple(rebuilt_cols),
+                        metadata={**prof.metadata, "profile_confirmed": True},
+                    )
+                else:
+                    updated_prof = replace(
+                        draft_prof,
+                        metadata={**prof.metadata, "profile_confirmed": True},
+                    )
+                mgr.save_profile(updated_prof)
+                st.session_state.pop(dnd_key, None)
+                clear_artifact_caches()
+                st.success(t("explorer.profile_saved", schema_hash=updated_prof.schema_hash()))
+                st.rerun()
+            except Exception as exc:  # noqa: BLE001
+                st.error(str(exc))
+
+# Recompute after potential Step 2 state changes
+wf = compute_workflow_state(root)
 
 # ==================================================================
-# STEP 3: Extract entity (STRICTLY GATED ON STEP 2)
+# STEP 3: Preprocess data (inline entity selection / synthetic + preprocess card)
 # ==================================================================
 step3_badge = (
     f":green-badge[:material/check_circle: {t('sidebar.status_ready')}]"
@@ -583,8 +664,8 @@ step3_badge = (
 )
 with st.container(border=True):
     step3_ctrl = card_header(
-        f"3. {t('explorer.extract_title')}",
-        t("explorer.extract_caption"),
+        f"3. {t('workflow.step3_short')}",
+        t("studio.prep_caption"),
         badge=step3_badge,
         help=TERMS["workflow_step3"],
     )
@@ -593,48 +674,45 @@ with st.container(border=True):
     else:
         prof = wf["profile"]
         ext_ds = prof.profile_id
-        step3_cli_cmds = [
-            format_cli_command(
-                [
-                    "uv",
-                    "run",
-                    "python",
-                    "-m",
-                    "cli",
-                    "pipeline",
-                    "entities",
-                    "--dataset-id",
-                    ext_ds,
-                    "--min-events",
-                    "20",
-                    "--top-k",
-                    "25",
-                ]
-            ),
-            format_cli_command(
-                [
-                    "uv",
-                    "run",
-                    "python",
-                    "-m",
-                    "cli",
-                    "extract",
-                    "--profile",
-                    ext_ds,
-                    "--entity-id",
-                    str(st.session_state.get("extract_entity_pick") or "<entity_id>"),
-                    "--output-dir",
-                    "data",
-                ]
-            ),
-        ]
-        render_cli_tip("\n".join(step3_cli_cmds), note=t("cli_tip.extract_note"), container=step3_ctrl)
-        if prof.source is None:
-            st.info(t("workflow.no_source_use_step4"), icon=":material/science:")
-        else:
+        entities = discover_entity_slugs(ext_ds, root)
+
+        if len(entities) > 1:
+            e_idx = entities.index(wf["entity_slug"]) if wf["entity_slug"] in entities else 0
+            picked = st.selectbox(
+                t("workspace.entity_select_label"),
+                options=entities,
+                index=e_idx,
+                help=TERMS["workspace_entity"],
+                key="step3_entity_switch",
+            )
+            if picked != st.session_state.selected_entity_slug:
+                st.session_state.selected_entity_slug = picked
+                st.rerun()
+
+        # Entity extraction / synthetic fallback when no entity parquet is ready yet
+        if not wf["entity_ready"] and prof.source is not None and prof.entity_col is None:
+            if st.button(
+                t("dnd.prepare_single_entity_btn"),
+                type="primary",
+                icon=":material/play_arrow:",
+                help=TERMS["extract_btn"],
+                width="stretch",
+                key="btn_auto_extract_default",
+            ):
+                try:
+                    df_ent, ws_ent = mgr.extract_entity(ext_ds, None)
+                    st.session_state.selected_dataset_id = ext_ds
+                    st.session_state.selected_entity_slug = ws_ent.entity_slug
+                    clear_artifact_caches()
+                    st.success(t("explorer.extract_success", entity=ws_ent.entity_slug, rows=df_ent.height))
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+        if prof.source is not None and prof.entity_col is not None:
             ext_exp = st.expander(
                 t("workflow.extract_expander"),
-                expanded=not wf["step3_done"],
+                expanded=not wf["entity_ready"],
                 on_change="rerun",
             )
             if ext_exp.open:
@@ -719,57 +797,10 @@ with st.container(border=True):
                                 except Exception as exc:  # noqa: BLE001
                                     st.error(str(exc))
 
-# ==================================================================
-# STEP 4 (Optional): Synthetic generator (GATED ON STEP 2)
-# ==================================================================
-step4_badge = (
-    f":blue-badge[:material/science: {t('workflow.optional_badge')}]"
-    if wf["step2_done"]
-    else f":gray-badge[:material/lock: {t('workflow.locked_badge')}]"
-)
-with st.container(border=True):
-    step4_ctrl = card_header(
-        f"4. {t('explorer.synth_title')} ({t('workflow.optional_badge')})",
-        t("explorer.synth_caption"),
-        badge=step4_badge,
-        help=TERMS["workflow_step4"],
-    )
-    if not wf["step2_done"] or wf["profile"] is None:
-        st.info(t("workflow.locked_step3"), icon=":material/lock:")
-    else:
-        prof = wf["profile"]
         avail_scens = available_synthetic_scenarios(prof)
-        default_scen = avail_scens[0] if avail_scens else "impossible_travel"
-        step4_cli = format_cli_command(
-            [
-                "uv",
-                "run",
-                "python",
-                "-m",
-                "cli",
-                "synthetic",
-                "--profile",
-                prof.profile_id,
-                "--entity-id",
-                "synth_01",
-                "--num-events",
-                "300",
-                "--scenario",
-                default_scen,
-                "--synthesizer",
-                str(SYNTHESIZER_CHOICES[0]),
-                "--seed",
-                "42",
-                "--epochs",
-                "30",
-                "--output-dir",
-                "data",
-            ]
-        )
-        render_cli_tip(step4_cli, note=t("cli_tip.synth_note"), container=step4_ctrl)
         synth_exp = st.expander(
             t("workflow.synth_expander"),
-            expanded=(not wf["step3_done"] and prof.source is None),
+            expanded=(not wf["entity_ready"] and prof.source is None),
             on_change="rerun",
         )
         if synth_exp.open:
@@ -856,182 +887,118 @@ with st.container(border=True):
                     except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
 
-# ==================================================================
-# STEP 5: Active entity preview & causal features (GATED ON STEP 3/4)
-# ==================================================================
-step5_badge = (
-    f":green-badge[:material/check_circle: {t('sidebar.status_ready')}]"
-    if wf["step5_done"]
-    else f":gray-badge[:material/lock: {t('workflow.locked_badge')}]"
-)
-with st.container(border=True):
-    step5_ctrl = card_header(
-        f"5. {t('explorer.preview_title')}",
-        t("explorer.preview_caption"),
-        badge=step5_badge,
-        help=TERMS["workflow_step5"],
-    )
-    if not wf["step5_done"] or wf["profile"] is None or wf["workspace"] is None:
-        st.info(t("workflow.locked_step5"), icon=":material/lock:")
-    else:
-        active_prof = wf["profile"]
-        ds_id = active_prof.profile_id
-        step5_cli = "\n".join(
-            [
-                format_cli_command(
-                    [
-                        "uv",
-                        "run",
-                        "python",
-                        "-m",
-                        "cli",
-                        "pipeline",
-                        "status",
-                        "--dataset-id",
-                        ds_id,
-                        "--entity-id",
-                        str(wf["entity_slug"]),
-                    ]
-                ),
-                format_cli_command(
-                    [
-                        "uv",
-                        "run",
-                        "python",
-                        "-m",
-                        "cli",
-                        "pipeline",
-                        "run",
-                        "--dataset-id",
-                        ds_id,
-                        "--entity-id",
-                        str(wf["entity_slug"]),
-                        "--autotune-preprocess",
-                    ]
-                ),
-            ]
-        )
-        render_cli_tip(step5_cli, note=t("cli_tip.preview_note"), container=step5_ctrl)
-        entities = discover_entity_slugs(ds_id, root)
-        if len(entities) > 1:
-            e_idx = entities.index(wf["entity_slug"]) if wf["entity_slug"] in entities else 0
-            picked = st.selectbox(
-                t("workspace.entity_select_label"),
-                options=entities,
-                index=e_idx,
-                help=TERMS["workspace_entity"],
-                key="step5_entity_switch",
-            )
-            if picked != st.session_state.selected_entity_slug:
-                st.session_state.selected_entity_slug = picked
-                st.rerun()
-
-        active_ws = wf["workspace"]
-        raw_df = load_entity_parquet(active_ws.events_path)
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric(
-            t("explorer.metric_rows"),
-            f"{raw_df.height}",
-            help=TERMS["explorer_metric_rows"],
-            border=True,
-            height="stretch",
-        )
-        k2.metric(
-            t("explorer.metric_cols"),
-            f"{raw_df.width}",
-            help=TERMS["explorer_metric_cols"],
-            border=True,
-            height="stretch",
-        )
-        k3.metric(
-            t("explorer.metric_packs"),
-            str(len(active_prof.active_semantic_packs())),
-            delta=", ".join(active_prof.active_semantic_packs()) or "generic",
-            delta_color="off",
-            help=TERMS["feature_packs"],
-            border=True,
-            height="stretch",
-        )
-        if active_prof.label_col and active_prof.label_col in raw_df.columns:
-            anom_cnt = int(normalize_binary_series(raw_df[active_prof.label_col]).sum())
-            k4.metric(
-                t("explorer.metric_anomalies"),
-                f"{anom_cnt}",
-                help=TERMS["explorer_metric_anomalies"],
-                border=True,
-                height="stretch",
-            )
-        else:
-            k4.metric(
-                t("explorer.metric_anomalies"),
-                "Unlabeled",
-                help=TERMS["explorer_metric_anomalies"],
-                border=True,
-                height="stretch",
+        # Preprocess card once an entity Parquet is available
+        if wf["entity_ready"] and wf["workspace"] is not None:
+            active_ws = wf["workspace"]
+            render_preprocess_card(
+                active_ws.events_path,
+                prof,
+                active_ws.processed_dir,
+                active_ws.model_dir,
+                on_complete_rerun=True,
             )
 
-        view_mode = st.segmented_control(
-            t("explorer.preview_mode_label"),
-            options=["raw", "features"],
-            default="raw",
-            format_func=lambda k: t(f"explorer.preview_mode_{k}"),
-            required=True,
-            help=TERMS["causal_features"],
-            key="explorer_preview_mode",
-        )
-        if view_mode == "raw":
-            st.dataframe(
-                raw_df.head(200).to_pandas(),
-                hide_index=True,
-                height=320,
-                alt="First 200 chronological raw events for the active entity",
+            preview_exp = st.expander(
+                t("explorer.preview_title"),
+                expanded=False,
+                on_change="rerun",
             )
-        else:
-            feat_df, num_cols, cat_cols = load_engineered_features(active_ws.events_path, active_prof)
-            st.caption(
-                f"Numeric features: {len(num_cols)} · Embedded categoricals: {len(cat_cols)}",
-                help=TERMS["causal_features"],
-            )
-            st.dataframe(
-                feat_df.select([active_prof.timestamp_col, *num_cols[:20], *cat_cols]).head(200).to_pandas(),
-                hide_index=True,
-                height=320,
-                alt="Strictly causal engineered numeric and categorical features for the active entity",
-            )
+            if preview_exp.open:
+                with preview_exp:
+                    raw_df = load_entity_parquet(active_ws.events_path)
+                    k1, k2, k3, k4 = st.columns(4)
+                    k1.metric(
+                        t("explorer.metric_rows"),
+                        f"{raw_df.height}",
+                        help=TERMS["explorer_metric_rows"],
+                        border=True,
+                        height="stretch",
+                    )
+                    k2.metric(
+                        t("explorer.metric_cols"),
+                        f"{raw_df.width}",
+                        help=TERMS["explorer_metric_cols"],
+                        border=True,
+                        height="stretch",
+                    )
+                    k3.metric(
+                        t("explorer.metric_packs"),
+                        str(len(prof.active_semantic_packs())),
+                        delta=", ".join(prof.active_semantic_packs()) or "generic",
+                        delta_color="off",
+                        help=TERMS["feature_packs"],
+                        border=True,
+                        height="stretch",
+                    )
+                    if prof.label_col and prof.label_col in raw_df.columns:
+                        anom_cnt = int(normalize_binary_series(raw_df[prof.label_col]).sum())
+                        k4.metric(
+                            t("explorer.metric_anomalies"),
+                            f"{anom_cnt}",
+                            help=TERMS["explorer_metric_anomalies"],
+                            border=True,
+                            height="stretch",
+                        )
+                    else:
+                        k4.metric(
+                            t("explorer.metric_anomalies"),
+                            "Unlabeled",
+                            help=TERMS["explorer_metric_anomalies"],
+                            border=True,
+                            height="stretch",
+                        )
+
+                    view_mode = st.segmented_control(
+                        t("explorer.preview_mode_label"),
+                        options=["raw", "features"],
+                        default="raw",
+                        format_func=lambda k: t(f"explorer.preview_mode_{k}"),
+                        required=True,
+                        help=TERMS["causal_features"],
+                        key="explorer_preview_mode",
+                    )
+                    if view_mode == "raw":
+                        st.dataframe(
+                            raw_df.head(200).to_pandas(),
+                            hide_index=True,
+                            height=320,
+                            alt="First 200 chronological raw events for the active entity",
+                        )
+                    else:
+                        feat_df, num_cols, cat_cols = load_engineered_features(active_ws.events_path, prof)
+                        st.caption(
+                            f"Numeric features: {len(num_cols)} · Embedded categoricals: {len(cat_cols)}",
+                            help=TERMS["causal_features"],
+                        )
+                        st.dataframe(
+                            feat_df.select([prof.timestamp_col, *num_cols[:20], *cat_cols]).head(200).to_pandas(),
+                            hide_index=True,
+                            height=320,
+                            alt="Strictly causal engineered numeric and categorical features for the active entity",
+                        )
+        elif prof.source is None:
+            st.info(t("workflow.no_source_use_step4"), icon=":material/science:")
 
 # ==================================================================
-# STEP 6: Launch SIEM Simulation or Model & Analysis (GATED ON STEP 5)
+# STEP 4: Launch Online-Learning SIEM (or optional Batch Model Studio)
 # ==================================================================
-step6_badge = (
+step4_badge = (
     f":green-badge[:material/rocket_launch: {t('workflow.ready_launch_badge')}]"
-    if wf["step6_ready"]
+    if wf["step4_ready"]
     else f":gray-badge[:material/lock: {t('workflow.locked_badge')}]"
 )
 with st.container(border=True):
     card_header(
-        f"6. {t('workflow.step6_title')}",
-        t("workflow.step6_caption"),
-        badge=step6_badge,
-        help=TERMS["workflow_step6"],
+        f"4. {t('workflow.step4_title')}",
+        t("workflow.step4_caption"),
+        badge=step4_badge,
+        help=TERMS["workflow_step4"],
     )
-    if not wf["step6_ready"]:
-        st.info(t("workflow.locked_step6"), icon=":material/lock:")
+    if not wf["step4_ready"]:
+        st.info(t("workflow.locked_step4"), icon=":material/lock:")
     else:
-        l_col, r_col = st.columns(2)
+        l_col, r_col = st.columns([3, 2])
         with l_col:  # noqa: SIM117
-            with st.container(border=True):
-                st.markdown(f"**{t('nav.model_studio_title')}**", help=t("nav.model_studio_help"))
-                st.caption(t("nav.model_studio_help"))
-                if st.button(
-                    t("workflow.open_model_studio_btn"),
-                    type="primary",
-                    icon=":material/shield:",
-                    help=t("nav.model_studio_help"),
-                    width="stretch",
-                    key="step6_go_model",
-                ):
-                    st.switch_page("app_pages/model_studio.py")
-        with r_col:  # noqa: SIM117
             with st.container(border=True):
                 st.markdown(f"**{t('nav.siem_simulation_title')}**", help=t("nav.siem_simulation_help"))
                 st.caption(t("nav.siem_simulation_help"))
@@ -1041,6 +1008,18 @@ with st.container(border=True):
                     icon=":material/stream:",
                     help=t("nav.siem_simulation_help"),
                     width="stretch",
-                    key="step6_go_siem",
+                    key="step4_go_siem",
                 ):
                     st.switch_page("app_pages/siem_simulation.py")
+        with r_col:
+            with st.container(border=True):
+                st.markdown(f"**{t('nav.model_studio_title')}**", help=t("nav.model_studio_help"))
+                st.caption(t("nav.model_studio_help"))
+                if st.button(
+                    t("workflow.open_model_studio_btn"),
+                    icon=":material/shield:",
+                    help=t("nav.model_studio_help"),
+                    width="stretch",
+                    key="step4_go_model",
+                ):
+                    st.switch_page("app_pages/model_studio.py")

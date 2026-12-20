@@ -1,4 +1,4 @@
-"""End-to-end Streamlit AppTest verifying the strict 6-step linear workflow and auto-streaming SIEM."""
+"""End-to-end Streamlit AppTest verifying the 4-step drag-and-drop workflow and auto-streaming SIEM."""
 
 from __future__ import annotations
 
@@ -7,14 +7,62 @@ from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
+from app.components.column_dnd import apply_column_dtype_assignments, build_dnd_board_payload
 from core.pipeline import PipelineManager
-from core.presets import transaction_fraud_profile
+from core.preprocess import run_preprocessing
+from core.presets import ecs_auth_profile, rba_dataset_profile, transaction_fraud_profile
 from core.synthetic import generate_synthetic_entity
 
 APP_MAIN = str(Path(__file__).resolve().parent.parent / "app" / "main.py")
 
 
-def test_linear_workflow_gate_blocks_model_and_siem_until_steps_complete(tmp_path: Path) -> None:
+def test_apply_column_dtype_assignments_enforces_invariants() -> None:
+    prof = rba_dataset_profile()
+
+    # 1. Moving a semantic-role column to ignore clears role & feature flags
+    country_col_name = prof.column_by_role("country").name
+    updated = apply_column_dtype_assignments(prof, {country_col_name: "ignore"})
+    c_spec = updated.column_by_name(country_col_name)
+    assert c_spec is not None
+    assert c_spec.dtype == "ignore"
+    assert c_spec.role == "none"
+    assert not (c_spec.embed or c_spec.track_novelty or c_spec.track_change or c_spec.distinct_24h or c_spec.log_scale)
+    assert "geo" not in updated.active_semantic_packs()
+
+    # 2. Moving a column with role='attack_ip' out of ignore is blocked
+    atk_col = prof.column_by_role("attack_ip")
+    assert atk_col is not None
+    updated_atk = apply_column_dtype_assignments(prof, {atk_col.name: "binary"})
+    atk_after = updated_atk.column_by_name(atk_col.name)
+    assert atk_after is not None
+    assert atk_after.dtype == "ignore"
+    assert atk_after.role == "attack_ip"
+
+    # 3. Payload marks attack_ip locked
+    payload = build_dnd_board_payload(prof, labels={})
+    atk_payload = next(c for c in payload["columns"] if c["name"] == atk_col.name)
+    assert atk_payload["locked"] is True
+    assert atk_payload["dtype"] == "ignore"
+
+    # 4. Single-slot replacement demotes previous holder to ignore
+    old_entity = prof.entity_col
+    assert old_entity is not None
+    other_cat = next(c.name for c in prof.categorical_feature_columns())
+    updated_ent = apply_column_dtype_assignments(prof, {other_cat: "entity"})
+    assert updated_ent.entity_col == other_cat
+    assert updated_ent.column_by_name(old_entity).dtype == "ignore"
+
+    # 5. Moving a column from ignore -> categorical enables sensible defaults
+    ignored_base = apply_column_dtype_assignments(prof, {country_col_name: "ignore"})
+    re_enabled = apply_column_dtype_assignments(ignored_base, {country_col_name: "categorical"})
+    re_spec = re_enabled.column_by_name(country_col_name)
+    assert re_spec is not None
+    assert re_spec.dtype == "categorical"
+    assert re_spec.embed is True
+    assert re_spec.track_novelty is True
+
+
+def test_four_step_workflow_gate_blocks_until_preprocess_complete(tmp_path: Path) -> None:
     root = str(tmp_path / "artifacts")
     at = AppTest.from_file(APP_MAIN, default_timeout=20)
     at.session_state["artifacts_root"] = root
@@ -34,7 +82,26 @@ def test_linear_workflow_gate_blocks_model_and_siem_until_steps_complete(tmp_pat
     mgr.save_profile(prof)
     at.session_state["selected_dataset_id"] = prof.profile_id
 
-    # SIEM Simulation must STILL be blocked until Step 2 & Step 3/4 complete
+    # SIEM Simulation must STILL be blocked until Step 2 & Step 3 complete
+    at.switch_page("app_pages/siem_simulation.py")
+    at.run()
+    assert not at.exception
+    assert any(b.key == "gate_go_pipeline" for b in at.button)
+
+    # Confirm Step 2 and generate entity, but DO NOT run Step 3 preprocessing yet
+    prof_confirmed = replace(prof, metadata={**prof.metadata, "profile_confirmed": True})
+    mgr.save_profile(prof_confirmed)
+    ws = mgr.workspace(prof.profile_id, "acct_gate")
+    generate_synthetic_entity(
+        prof_confirmed,
+        num_events=60,
+        scenario="numeric_spike",
+        entity_id="acct_gate",
+        seed=7,
+        output_path=ws.events_path,
+        synthesizer="heuristic",
+    )
+    at.session_state["selected_entity_slug"] = ws.entity_slug
     at.switch_page("app_pages/siem_simulation.py")
     at.run()
     assert not at.exception
@@ -56,6 +123,14 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
         output_path=ws.events_path,
         synthesizer="heuristic",
     )
+    run_preprocessing(
+        input_parquet=ws.events_path,
+        profile=prof,
+        output_dir=ws.processed_dir,
+        seq_len=6,
+        train_ratio=0.75,
+        test_buffer=15,
+    )
 
     at = AppTest.from_file(APP_MAIN, default_timeout=25)
     at.session_state["artifacts_root"] = root
@@ -64,14 +139,15 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
     at.run()
     assert not at.exception
 
-    # Navigate to SIEM Simulation
+    # Navigate to SIEM Simulation (Step 4)
     at.switch_page("app_pages/siem_simulation.py")
     at.run()
     assert not at.exception
     assert "_siem_engine" not in at.session_state
+    # Verify Step 3 seq_len seeded Step 4
+    assert at.number_input(key="siem_seq_len").value == 6
 
-    # Configure seq_len=6, warmup=20 and click Initialize & start stream
-    at.number_input(key="siem_seq_len").set_value(6)
+    # Configure warmup=20 and click Initialize & start stream
     at.number_input(key="siem_warmup").set_value(20)
     at.button(key="siem_btn_init").click()
     at.run()
@@ -101,7 +177,7 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
     at.run()
     assert at.session_state["_siem_engine"].processed_count == paused_count
 
-    # Toggle Log MSE and change max events filter cleanly without errors
+    # Toggle Log MSE cleanly without errors
     at.toggle(key="siem_chart_log_scale").set_value(True)
     at.run()
     assert not at.exception
@@ -116,8 +192,6 @@ def test_siem_auto_streams_immediately_on_initialize_and_supports_pause_resume(t
 
 
 def test_siem_unlabeled_stream_never_marks_fp_and_stops_cleanly_at_end(tmp_path: Path) -> None:
-    from core.presets import ecs_auth_profile
-
     root = str(tmp_path / "artifacts")
     mgr = PipelineManager(root_dir=root)
     prof = replace(ecs_auth_profile(), metadata={"profile_confirmed": True})
@@ -131,6 +205,14 @@ def test_siem_unlabeled_stream_never_marks_fp_and_stops_cleanly_at_end(tmp_path:
         seed=42,
         output_path=ws.events_path,
         synthesizer="heuristic",
+    )
+    run_preprocessing(
+        input_parquet=ws.events_path,
+        profile=prof,
+        output_dir=ws.processed_dir,
+        seq_len=4,
+        train_ratio=0.75,
+        test_buffer=10,
     )
 
     at = AppTest.from_file(APP_MAIN, default_timeout=25)

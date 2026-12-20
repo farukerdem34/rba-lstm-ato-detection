@@ -31,16 +31,16 @@ page = st.navigation(
             default=True,
         ),
         st.Page(
-            "app_pages/model_studio.py",
-            title=t("nav.model_studio_title"),
-            icon=":material/shield:",
-            help=t("nav.model_studio_help"),
-        ),
-        st.Page(
             "app_pages/siem_simulation.py",
             title=t("nav.siem_simulation_title"),
             icon=":material/stream:",
             help=t("nav.siem_simulation_help"),
+        ),
+        st.Page(
+            "app_pages/model_studio.py",
+            title=t("nav.model_studio_title"),
+            icon=":material/shield:",
+            help=t("nav.model_studio_help"),
         ),
     ],
     position="top",
