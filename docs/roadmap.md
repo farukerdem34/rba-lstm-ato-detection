@@ -1,113 +1,62 @@
 # Roadmap
 
-Planned features, known limitations, and version targets for RBA-LSTM.
+Productization roadmap for **RBA-LSTM**, aligned with the project's locked architecture and milestone gates.
+
+- **Product Model:** Open-Core / Self-Hosted On-Prem SIEM plugin for SecOps & SIEM engineers (data stays on-prem).
+- **License:** **GNU GPLv3** (`LICENSE`).
+- **Release Cadence:** Milestone-based phases with measurable Definition of Done (DoD) gates (**70% productization / 30% R&D**).
 
 ---
 
-## Version History
+## Locked Architectural Guardrails
 
-### v1.0.0 (Current — Open-Core On-Prem SIEM MVP)
-
-Self-hosted, single-node behavioral anomaly detection MVP targeting 1,000–10,000 active users with local disk/SQLite state and zero external broker requirements.
-
-- **Core Hardening (Phase 0):**
-  - Lightweight core packaging (`pyproject.toml` extras, PEP 562 lazy imports, zero heavy-module import leaks).
-  - Parquet-free live cold-start (`StreamingDetector.from_cold_start()` with poisoning-guarded deferred warmup).
-  - Multi-user `DetectorManager` with two-level locking, LRU cap, and event-clock idle-TTL eviction.
-  - WAL-mode `SQLiteStateStore` with safe `weights_only=True` model checkpoints.
-  - Production edge-case hardening: IPv4/IPv6/RFC1918/CGNAT handling, `event_id` deduplication, out-of-order timestamp policies, and feedback reload.
-- **ML & Causal Engine:**
-  - Composable causal feature packs (IPv6 `/32` subnetting, time-decayed Welford + CV floor, Dirichlet-Multinomial `cat_surprisal_*`, bimodal 2×24 Von Mises `causal_tod_surprisal`) with batch-stream numerical parity.
-  - LSTM/GRU Autoencoder backbone with chronological splitting and zero data/label leakage.
-  - Mahalanobis scoring, Bayesian `OneOfNScoreModel` (`p_values`), 4-ceiling `ScoreNormalizer` (0–100), `UndoableChangePointDetector`, `MultiEventPersistenceTracker`, and `PopulationSketchTracker`.
-  - Bidirectional post-inference rule engine and equalized bilingual (EN/TR) per-feature explainability.
-- **Elasticsearch 8.x/9.x Sidecar + ECS 8.11 + Kibana Package (Phase 1):**
-  - `ElasticsearchEventSource` (`search_after` + PIT + `SQLiteCursorStore`).
-  - `ElasticsearchAlertSink` emitting strict ECS 8.11 `record` and optional `BucketRollupAggregator` `bucket` documents.
-  - Thin FastAPI service (`GET /health`, `GET /metrics`, `POST /feedback`) + `rba-lstm worker` CLI.
-  - Docker Compose stack, strict index template / ILM policy, Kibana detection rule & dashboard, and 4-step Python ELK automation suite (`deploy/scripts/`).
-  - Verified live against Elasticsearch `9.6.0` + Kibana `9.6.0` (`elastic-start-local`).
-- **Interactive Workspace & Onboarding:**
-  - Guided 4-step drag-and-drop Streamlit app (`Model & Analysis`, `Data Explorer` with direct Elasticsearch seeding, live Elasticsearch SIEM Simulation via `LiveElasticSession`).
-  - Profile-driven SDV synthesis, CLI, Jupyter notebook tutorial, and newcomer onboarding guides.
+1. **Elasticsearch Integration Model:** Independent **Python Sidecar/Worker + ready-to-use ECS 8.11 / Kibana package** — **no native JVM/Java Elasticsearch plugin**. The core engine remains SIEM-agnostic; Splunk adds `EventSource` / `AlertSink` adapters only.
+2. **v1.0 MVP Scale & Persistence:** Single-node **1,000–10,000 active users**, **local disk / SQLite `StateStore`**, and a single `docker compose up`. No mandatory Redis/Kafka in v1.0; abstract `StateStore`, `EventSource`, and `AlertSink` protocols keep v1.1/v2.0 scaling clean.
+3. **Streamlit UI Coexistence:** The Streamlit workspace lives alongside the Sidecar/Worker (not frozen) and stays covered by passing tests.
+4. **ML Integrity:** Zero data/future leakage, chronological splitting only, normal-only training, never report `Accuracy` alone, and mandatory `torch.load(..., weights_only=True)` when loading checkpoints.
 
 ---
 
-## Planned Releases
+## Phase 0 — Core Hardening `[DONE]`
 
-### v1.1.0 — Operational Maturity & Pilot Readiness (Phase 2)
+*Goal: Upgrade `core/siem` from single-user Parquet simulation to a multi-user, persistent, live-stream-ready core.*
 
-1. **10K-User Load & Memory Soak Test:**
-   - Continuous stream benchmark across 10,000 active users measuring RAM ceiling, p99 inference latency, and checkpoint I/O overhead.
-2. **Enterprise Security & Operational Hygiene:**
-   - API key / mTLS authentication on FastAPI endpoints.
-   - Structured JSON logging and dead-letter queue for malformed ECS documents.
-3. **Optional Horizontal-Scaling Adapters:**
-   - Redis `StateStore` and Kafka `EventSource` implementations preserving existing v1.0 protocols.
+- [x] **P0.1 · Packaging & Dependency Separation (`pyproject.toml`):** `hatchling` build system, `rba-lstm` CLI script, `core/constants.py`, PEP 562 lazy `core/__init__.py`, and optional extras (`research`, `app`, `plot`, `elastic`, `api`, `all`) with zero heavy-module import leaks.
+- [x] **P0.2 · Parquet-Free Live Cold-Start (`core/siem/engine.py`):** `StreamingDetector.from_cold_start()` / `siem_meta=None`, poisoning-guarded deferred-fit warmup buffer, `is_initialized`, and `export_meta()`.
+- [x] **P0.3 · Multi-User `DetectorManager` (`core/siem/manager.py`):** Two-level locking, deadlock-free LRU cap, event-clock idle-TTL eviction, and `detector_factory` / `on_evict` hooks.
+- [x] **P0.4 · State Persistence (`StateStore` + Checkpoints):** Safe `weights_only=True` `save_state()` / `from_state()` checkpoints and WAL-mode `SQLiteStateStore`.
+- [x] **P0.5 · Production Edge-Case Hardening:** `ipaddress`-based RFC1918/CGNAT/IPv6 handling, `event_id` deduplication, out-of-order timestamp policies, `DetectorManager.record_feedback()` store reload, and 1,000-user restart parity tests.
 
 ---
 
-### v2.0.0 — Splunk Integration (Phase 3)
+## Phase 1 — Elasticsearch v1.0 MVP `[DONE — v1.0.0]`
 
-1. **`SplunkEventSource` & `SplunkHECSink`:**
-   - Live REST Search / Modular Input source and HEC sink built over existing CIM/HEC mappers.
-2. **Splunk Technology Add-on (TA) / App Packaging:**
-   - CIM Authentication-compatible dashboards and alert actions.
+*Goal: First end-to-end release connecting to Elasticsearch 8.x/9.x and producing strict ECS 8.11 alerts in Kibana.*
 
----
-
-## Known Limitations (v1.0.0 Scope)
-
-### 1. Single-Node MVP Target
-
-**Issue:** Designed for single-node deployment (1,000–10,000 active users) backed by local SQLite `StateStore`.
-
-**Fix:** `v1.1.0` optional Redis `StateStore` and Kafka `EventSource` adapters.
+- [x] **P1.1 · `ElasticsearchEventSource`:** `core/siem/elastic_source.py` + `SQLiteCursorStore` using `PIT`, `search_after`, `bool.filter`, and `track_total_hits: false`.
+- [x] **P1.2 · `ElasticsearchAlertSink`:** `core/siem/elastic_sink.py` emitting strict ECS 8.11 `record` and optional `BucketRollupAggregator` `bucket` documents, with `deploy/elasticsearch/index-template.json` (`dynamic: strict`) and `ilm-policy.json`.
+- [x] **P1.3 · Worker Runtime & Thin FastAPI Service:** `core/siem/config.py`, `core/siem/worker.py`, `core/siem/api.py` (`GET /health`, `GET /metrics`, `POST /feedback`), and `rba-lstm worker` CLI.
+- [x] **P1.4 · Docker Compose, Kibana Package & Live Verification:** `Dockerfile`, `docker-compose.yml`, `deploy/worker.yaml`, Kibana detection rule & dashboard, 4-step Python ELK automation suite (`deploy/scripts/`), verified live against Elasticsearch `9.6.0` + Kibana `9.6.0` (`docs/elasticsearch-sidecar.md`). Also includes the 4-step drag-and-drop Streamlit app with live Elasticsearch mode (`LiveElasticSession`).
 
 ---
 
-### 2. No Live Splunk Sidecar Adapter Yet
+## Phase 2 — Operational Maturity & Pilot Readiness (`v1.1`) `[PLANNED]`
 
-**Issue:** Elasticsearch/ECS 8.11 is the primary live integration in `v1.0.0`. Splunk HEC output is currently available as a batch/stream serializer.
-
-**Fix:** `v2.0.0` `SplunkEventSource` and `SplunkHECSink`.
-
----
-
-### 3. No Multi-Class Attack Taxonomy
-
-**Issue:** Flags behavioral anomalies with per-feature and rule explanations rather than classifying specific MITRE ATT&CK sub-techniques.
-
-**Fix:** Future work (post-`v2.0.0`).
+- [ ] **P2.1 · Load & Memory Soak Test:** 10K active users + continuous stream benchmark covering RAM ceiling, p99 inference latency, and checkpoint I/O overhead.
+- [ ] **P2.2 · Security & Enterprise Hygiene:** API key / mTLS authentication on FastAPI endpoints, structured JSON logging, and dead-letter queue for malformed ECS documents.
+- [ ] **P2.3 · Optional Horizontal Scaling Adapters:** Redis `StateStore` and Kafka `EventSource` plugins built on top of the existing v1.0 protocols.
 
 ---
 
-### 4. No Built-In API Auth / mTLS on `/feedback`
+## Phase 3 — Splunk Integration (`v2.0`) `[PLANNED]`
 
-**Issue:** The FastAPI service does not yet enforce API key or mTLS authentication directly.
-
-**Workaround:** Deploy behind an internal network or authenticated reverse proxy.
-
-**Fix:** `v1.1.0` enterprise security & operational hygiene.
+- [ ] **P3.1 · `SplunkEventSource` & `SplunkHECSink`:** Live REST Search / Modular Input source and HEC sink over the existing CIM/HEC mappers.
+- [ ] **P3.2 · Splunk Technology Add-on (TA) / App Packaging:** CIM Authentication-compatible dashboards and alert actions.
 
 ---
 
-## Contributing to the Roadmap
+## Explicitly Out of Scope for v1.0
 
-Want to help with any of these features? See [CONTRIBUTION.md](../CONTRIBUTION.md) for guidelines.
-
-**High-priority areas:**
-- `v1.1.0` 10K-user soak test & benchmark harness
-- `v1.1.0` FastAPI auth / mTLS and dead-letter queue
-- `v2.0.0` Splunk live adapters
-
-**Good first issues:**
-- Documentation improvements
-- Test coverage
-- Benchmark scripts for different hardware
-
----
-
-## Feature Requests
-
-Have an idea not on this roadmap? [Open an issue](https://github.com/farukerdem34/rba-lstm-ato-detection/issues) with the `enhancement` label.
+- Native JVM/Java Elasticsearch plugins.
+- Mandatory Redis/Kafka clusters for single-node deployments (1K–10K active users).
+- Multi-class MITRE ATT&CK attack taxonomy classification.
