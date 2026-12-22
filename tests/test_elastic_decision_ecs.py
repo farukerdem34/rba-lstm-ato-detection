@@ -277,3 +277,19 @@ def test_streaming_detector_propagates_suppression_fields() -> None:
     assert ooo_alert.is_out_of_order is True
     assert ooo_alert.suppressed is True
     assert ooo_alert.suppressed_by == ["suppress_corp_ip"]
+
+
+def test_combinator_any_rule_matches_when_first_field_is_missing() -> None:
+    rule = CustomRuleSpec(
+        rule_id="any_with_missing",
+        label="Any rule tolerates missing field",
+        tier="ALERT",
+        combinator="any",
+        conditions=(
+            RuleCondition("missing_field", "==", "x"),
+            RuleCondition("country", "in", ["RU", "KP"]),
+        ),
+    )
+    dec = decide_window(0.1, 0.5, 0.1, 0.1, features={"country": "RU"}, custom_rules=[rule])
+    assert dec["tier"] == "ALERT"
+    assert "any_with_missing" in dec["triggered_rules"]

@@ -172,7 +172,10 @@ def _rule_matches(
     for cond in rule.conditions:
         found, val = _lookup_rule_value(cond.feature, features, raw_fields)
         if not found:
-            return False
+            if rule.combinator == "all":
+                return False
+            results.append(False)
+            continue
         results.append(cond.evaluate(val))
     return all(results) if rule.combinator == "all" else any(results)
 
