@@ -50,6 +50,19 @@ Detailed guides live in the `docs/` directory:
 - [**Benchmarks & Drift Study**](docs/benchmarks.md) — Latency/throughput (p50/p95/p99, EPS), per-scenario eval, and behavioral drift study.
 - [**Streamlit Application**](docs/streamlit-app.md) — Guided 6-step Data Pipeline, Model & Analysis, live SIEM Simulation, bilingual tooltips, and interactive CLI tip bubbles.
 
+### New to the Project?
+
+- [**Getting Started Tutorial**](docs/getting-started.md) — Step-by-step walkthrough with synthetic data (no Kaggle account needed)
+- [**Jupyter Notebook Tutorial**](notebooks/tutorial.ipynb) — Interactive end-to-end pipeline demo
+- [**Glossary**](docs/glossary.md) — Quick reference for ML and project terminology
+- [**Troubleshooting**](docs/troubleshooting.md) — Common issues and solutions
+- [**Roadmap**](docs/roadmap.md) — Planned features, known limitations, and version targets
+- [**Contributing**](CONTRIBUTION.md) — How to contribute, including good first issues
+
+### Community
+
+- [**Code of Conduct**](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1
+
 
 ## Recent Elastic ML-Inspired Upgrades
 - **Causal Features**: IPv6 `/32` subnetting, time-decayed Welford + relative CV floor, Dirichlet-Multinomial `cat_surprisal_*`, and 2x24 Von Mises `causal_tod_surprisal`.
