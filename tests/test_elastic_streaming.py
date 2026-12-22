@@ -175,3 +175,46 @@ def test_population_sketch_password_spray_across_users() -> None:
     )
     assert alert_5.tier_level >= 2
     assert "population_password_spray" in alert_5.triggered_rules
+
+
+def test_monitoring_normalized_score_cp_snapshot_skip_rule_and_scaler_floor() -> None:
+    from dataclasses import replace
+
+    from core.presets import rba_dataset_profile
+    from core.schema import CustomRuleSpec, RuleCondition
+
+    # (a) normalized_score is populated in [0, 100] and (d) scaler.scale_ has >= 1e-3 floor
+    det = StreamingDetector.from_cold_start(seq_len=4, warmup_events=10)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    last_alert = None
+    for i in range(13):
+        last_alert = det.score_event(_make_event("u1", t0 + timedelta(minutes=i), event_id=f"n-{i}"))
+    assert last_alert is not None
+    assert last_alert.phase == "MONITORING"
+    assert last_alert.normalized_score is not None
+    assert 0.0 <= last_alert.normalized_score <= 100.0
+    assert det.scaler is not None
+    assert float(det.scaler.scale_.min()) >= 1e-3
+
+    # (c) CP snapshot survives save_state / from_state while in probation
+    det._change_point.in_probation = True
+    det._change_point.probation_remaining = 5
+    det._cp_snapshot_bytes = det.save_state()
+    reloaded = StreamingDetector.from_state(det.save_state())
+    assert reloaded._change_point.in_probation is True
+    assert reloaded._cp_snapshot_bytes is not None
+
+    # (b) skip_model_update custom rule prevents training update during MONITORING
+    skip_rule = CustomRuleSpec(
+        rule_id="skip_always",
+        label="Skip update for all events",
+        tier="MFA",
+        action="skip_model_update",
+        conditions=(RuleCondition("log_time_delta", ">=", 0.0),),
+    )
+    prof = replace(rba_dataset_profile(), rules=(skip_rule,))
+    det_skip = StreamingDetector.from_cold_start(profile=prof, seq_len=4, warmup_events=8)
+    for i in range(9):
+        a = det_skip.score_event(_make_event("u1", t0 + timedelta(minutes=i), country="US", event_id=f"s-{i}"))
+    assert a.phase == "MONITORING"
+    assert a.model_updated is False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import math
@@ -78,6 +79,7 @@ def preprocess_siem_stream(
 
     scaler = StandardScaler()
     scaler.fit(warmup_df.select(num_cols).to_numpy().astype(np.float64))
+    scaler.scale_ = np.maximum(scaler.scale_, np.maximum(1e-3, 1e-4 * np.abs(scaler.mean_)))
 
     vocab: dict[str, dict[str, int]] = {}
     for col in cat_cols:
@@ -373,6 +375,11 @@ class StreamingDetector:
             "enable_outlier_derating": self.enable_outlier_derating,
             "enable_progressive_cold_start": self.enable_progressive_cold_start,
             "change_point": self._change_point.to_dict(),
+            "cp_snapshot_b64": (
+                base64.b64encode(self._cp_snapshot_bytes).decode("ascii")
+                if (self._change_point.in_probation and self._cp_snapshot_bytes is not None)
+                else None
+            ),
             "persistence_tracker": self._persistence_tracker.to_dict(),
             "decayed_mse_stats": self._decayed_mse_stats.to_dict(),
             "decayed_maha_stats": self._decayed_maha_stats.to_dict(),
@@ -515,6 +522,12 @@ class StreamingDetector:
         det.enable_progressive_cold_start = bool(state.get("enable_progressive_cold_start", True))
         if "change_point" in state:
             det._change_point = UndoableChangePointDetector.from_dict(state["change_point"])
+        cp_b64 = state.get("cp_snapshot_b64")
+        if cp_b64:
+            det._cp_snapshot_bytes = base64.b64decode(cp_b64)
+        elif det._change_point.in_probation:
+            det._change_point.in_probation = False
+            det._change_point.probation_remaining = 0
         if "persistence_tracker" in state:
             det._persistence_tracker = MultiEventPersistenceTracker.from_dict(state["persistence_tracker"])
         if "decayed_mse_stats" in state:
@@ -787,6 +800,7 @@ class StreamingDetector:
         raw = np.stack([b[1] for b in buf], axis=0)
         scaler = StandardScaler()
         scaler.fit(raw)  # zero-variance columns get scale_=1.0 (no NaN/Inf)
+        scaler.scale_ = np.maximum(scaler.scale_, np.maximum(1e-3, 1e-4 * np.abs(scaler.mean_)))
         vocab: dict[str, dict[str, int]] = {}
         for col in self.cat_cols:
             counts = Counter(b[2][col] for b in buf)
@@ -1221,6 +1235,7 @@ class StreamingDetector:
         self._calibrated_maha_errors = np.empty(0, dtype=np.float64)
         self._maha_mu = None
         self._maha_precision = None
+        self._score_normalizer = None
 
     def _recalibrate_baseline(self) -> None:
         if not self._replay_windows:
@@ -1249,6 +1264,7 @@ class StreamingDetector:
         self._calibrated_mse_errors = np.asarray(self._adaptive_mse_buffer, dtype=np.float64)
 
         self._update_mahalanobis_stats()
+        self._score_normalizer = None
         self._adaptive_maha_buffer.clear()
         self._adaptive_maha_ids.clear()
         if self.has_mahalanobis_stats:
@@ -1734,12 +1750,17 @@ class StreamingDetector:
 
         model_updated = False
         train_loss: float | None = None
-        should_train = math.isfinite(score) and not persist_suppress and (
-            (phase == "WARMUP" and decision["tier"] not in ("ALERT", "BLOCK"))
-            or (
-                phase == "MONITORING"
-                and decision["ml_tier"] == "ALLOW"
-                and decision["tier"] not in ("ALERT", "BLOCK")
+        should_train = (
+            math.isfinite(score)
+            and not persist_suppress
+            and not bool(decision.get("skip_model_update", False))
+            and (
+                (phase == "WARMUP" and decision["tier"] not in ("ALERT", "BLOCK"))
+                or (
+                    phase == "MONITORING"
+                    and decision["ml_tier"] == "ALLOW"
+                    and decision["tier"] not in ("ALERT", "BLOCK")
+                )
             )
         )
         w_t = (
@@ -1833,17 +1854,14 @@ class StreamingDetector:
         inference_ms = (time.perf_counter() - t0) * 1000.0
         norm_score: float | None = None
         if phase == "MONITORING":
-            try:
-                from core.scoring import ScoreNormalizer, piecewise_raw_score
+            from core.scoring import ScoreNormalizer
 
-                ref_errs = self._active_error_buffer(effective_mode)
-                if len(ref_errs) >= 5:
-                    if not hasattr(self, "_score_normalizer") or self._score_normalizer is None:
-                        self._score_normalizer = ScoreNormalizer().fit(np.asarray(ref_errs, dtype=np.float64))
-                    raw_s = piecewise_raw_score(float(np.log(max(1e-12, 1.0 - min(0.999999, percentile)))))
-                    norm_score = float(self._score_normalizer.normalize_one(raw_s))
-            except Exception:
-                norm_score = None
+            ref_errs = self.active_val_errors
+            if len(ref_errs) >= 5:
+                if getattr(self, "_score_normalizer", None) is None:
+                    self._score_normalizer = ScoreNormalizer().fit(np.asarray(ref_errs, dtype=np.float64))
+                log_p = float(np.log(max(1e-12, 1.0 - min(0.999999, percentile))))
+                norm_score = float(self._score_normalizer.normalize_one(float(score), log_p=log_p))
 
         alert = SIEMAlert(
             event=event,
