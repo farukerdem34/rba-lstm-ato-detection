@@ -14,7 +14,7 @@ Theme and server settings live in `.streamlit/config.toml`.
 
 ## Key UX Features
 
-- **Strict 6-Step Linear Workflow & Gate:** `app/utils/ui.py` tracks live readiness across Steps 1–6 and gates **Model & Analysis** (Step 6A) and **SIEM Simulation** (Step 6B) until a dataset is registered, its `DatasetProfile` is confirmed, and an entity timeline is ready.
+- **Guided 4-Step Drag-and-Drop Workflow & Gate:** `app/utils/ui.py` tracks live readiness across Steps 1–4 and gates downstream modeling and SIEM streaming until a dataset is registered, its columns/`DatasetProfile` are confirmed, and preprocessing is ready.
 - **Bilingual Localization (EN / TR):** Full UI copy, feature reasons, rule labels, and 160+ glossary tooltips are stored in `app/locales/en.toml` and `app/locales/tr.toml` and switched live from the sidebar.
 - **Per-Step Contextual Tooltips:** Every progress badge, sidebar row, card header, form input, popover bound, KPI metric, attack injector button, and table column header provides hover explanations via `app/utils/glossary.py` (`TERMS`).
 - **Live CLI Tip Bubbles (`render_cli_tip`):** Every UI step that has a CLI counterpart displays a compact **`CLI`** terminal popover (`st.popover` + `st.code`) in the card header or action area. Opening the bubble reveals the exact shell-escaped `uv run python -m cli ...` command synchronized with your active dataset, entity, and widget settings, with one-click copy support.
@@ -22,25 +22,23 @@ Theme and server settings live in `.streamlit/config.toml`.
 ## Application Structure
 
 - **`app/main.py`**: Initializes shared `st.session_state`, renders the workspace sidebar, configures top-level `st.navigation` across the 3 pages, and displays localized page titles with tooltips.
-- **`app/app_pages/data_explorer.py` (*Data Explorer / Veri keşfi*)**: Guided 6-step Data Pipeline (Steps 1–6).
-- **`app/app_pages/model_studio.py` (*Model & Analysis / Model ve analiz*)**: Step 6A batch modeling workspace composing `app/components/studio_preprocess.py`, `studio_train.py`, and `studio_eval.py`.
-- **`app/app_pages/siem_simulation.py` (*SIEM Simulation / SIEM simülasyonu*)**: Step 6B real-time prequential online-learning SIEM dashboard.
+- **`app/app_pages/data_explorer.py` (*Data Explorer / Veri keşfi*)**: Guided 4-step drag-and-drop workflow (Steps 1–3 inline: Load dataset, drag-and-drop column mapping via `app/components/column_dnd.py`, and inline preprocessing via `app/components/studio_preprocess.py`).
+- **`app/app_pages/model_studio.py` (*Model & Analysis / Model ve analiz*)**: Batch modeling workspace composing `app/components/studio_preprocess.py`, `studio_train.py`, and `studio_eval.py`.
+- **`app/app_pages/siem_simulation.py` (*SIEM Simulation / SIEM simülasyonu*)**: Step 4 real-time prequential online-learning SIEM dashboard.
 - **`app/utils/`**:
   - `artifacts.py`: `@st.cache_data` loaders, workspace discovery, test-window table builder, and sigma sweep computation.
   - `charts.py`: Interactive Apache ECharts (`st.echarts_chart`) builders for anomaly timelines, training/validation loss curves, error histograms, sigma sensitivity, and live SIEM streams.
   - `glossary.py` & `i18n.py`: Bilingual TOML lookup and localized explanation formatters.
-  - `ui.py`: 6-step progress bar, workflow gate, workspace sidebar, KPI metric cards, `card_header()`, and `render_cli_tip()` popover helper.
+  - `ui.py`: 4-step progress bar, workflow gate, workspace sidebar, KPI metric cards, `card_header()`, and `render_cli_tip()` popover helper.
 
 ## Page Workflows
 
-### 1. Data Explorer — 6-Step Linear Pipeline (`data_explorer.py`)
+### 1. Data Explorer — 4-Step Drag-and-Drop Pipeline (`data_explorer.py`)
 
-1. **Step 1 — Register data:** Upload a CSV/Parquet/JSONL file, point to a local path/glob, or start from a built-in preset (`rba_dataset`, `ecs_auth`, `splunk_cim`, `transactions`). *CLI tip: `profile presets`, `pipeline register`, `profile inspect`.*
-2. **Step 2 — Save `DatasetProfile`:** Edit dataset name, chronological `split_policy`, active `feature_packs`, per-column dtypes/semantic roles/feature flags (`Embed`, `Novelty`, `Changed`, `Distinct 24h`, `Log1p`) in `st.data_editor`, and declarative post-inference rules. Saving confirms the profile and locks in its `schema_hash()`. *CLI tip: `profile inspect` / `profile presets --show`, `pipeline status`.*
-3. **Step 3 — Discover & extract entity:** Lazily scan the registered source (`min_events`, `top_k`, `require_positive_label`) and export one entity's chronological Parquet into `artifacts/datasets/<dataset_id>/entities/<entity_slug>/events.parquet`. *CLI tip: `pipeline entities`, `extract`.*
-4. **Step 4 (Optional) — Profile-driven synthetic generator:** Generate a realistic single-entity timeline using `heuristic` or SDV (`gaussian_copula`, `ctgan`, `tvae`, `par`) with a profile-compatible anomaly scenario. *CLI tip: `synthetic`.*
-5. **Step 5 — Active entity preview & causal features:** Inspect KPI counts and switch between chronological raw events and strictly causal engineered features. *CLI tip: `pipeline status`, `pipeline run`.*
-6. **Step 6 — Launch workspace:** Proceed directly to **Model & Analysis** (Step 6A) or **SIEM Simulation** (Step 6B).
+1. **Step 1 — Load dataset:** Upload a CSV/Parquet/JSONL file, point to a local path/glob, start from a built-in preset (`rba_dataset`, `ecs_auth`, `splunk_cim`, `transactions`), or generate/push synthetic events directly to Elasticsearch. *CLI tip: `profile presets`, `pipeline register`, `profile inspect`, `synthetic`.*
+2. **Step 2 — Select columns (`column_dnd.py`):** Map columns on the drag-and-drop board (with keyboard/select fallback) and confirm the `DatasetProfile` and `schema_hash()`. *CLI tip: `profile inspect`, `pipeline status`.*
+3. **Step 3 — Preprocess (`studio_preprocess.py` inline):** Run causal feature engineering and 3D windowing directly inside the guided flow. *CLI tip: `preprocess`, `pipeline run`.*
+4. **Step 4 — Launch Online-learning SIEM:** Proceed directly to **SIEM Simulation** (inheriting `seq_len` automatically) or open **Model & Analysis** for batch training and evaluation.
 
 ### 2. Model & Analysis — Step 6A (`model_studio.py`)
 

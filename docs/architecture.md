@@ -62,10 +62,12 @@ rba_lstm/
 ├── app/                          # Multipage Streamlit web application
 │   ├── main.py                   # Entrypoint (`uv run streamlit run app/main.py`)
 │   ├── app_pages/
-│   │   ├── data_explorer.py      # Guided 6-step Data Pipeline (Register -> Profile -> Extract/Synth -> Preview -> Launch)
-│   │   ├── model_studio.py       # Step 6A: Batch preprocessing, training & anomaly analysis
-│   │   └── siem_simulation.py    # Step 6B: Live auto-streaming SIEM & SOC feedback dashboard
+│   │   ├── data_explorer.py      # Guided 4-step drag-and-drop Data Pipeline (Load -> Select columns -> Preprocess -> Launch SIEM)
+│   │   ├── model_studio.py       # Batch preprocessing, training & anomaly analysis
+│   │   └── siem_simulation.py    # Step 4: Live auto-streaming SIEM & SOC feedback dashboard
 │   ├── components/
+│   │   ├── column_dnd.py         # Drag-and-drop column role mapping board (CCv2 + keyboard/select fallback)
+│   │   ├── siem_elastic.py       # Live Elasticsearch SIEM & seeding controls
 │   │   ├── studio_preprocess.py  # Preprocessing card + auto-bounds + CLI tip
 │   │   ├── studio_train.py       # Training card + HP search + version rollback + CLI tip
 │   │   └── studio_eval.py        # Evaluation controls, KPIs, ECharts plots, window inspector + CLI tip
@@ -74,7 +76,7 @@ rba_lstm/
 │   │   ├── charts.py             # Apache ECharts builders (timeline, loss, histogram, sigma, live SIEM)
 │   │   ├── glossary.py           # Localized tooltip lookup (`TERMS`)
 │   │   ├── i18n.py               # Bilingual TOML translator (`en` / `tr`)
-│   │   └── ui.py                 # 6-step workflow gate, progress bar, sidebar, KPI cards, CLI tip popover
+│   │   └── ui.py                 # 4-step workflow gate, progress bar, sidebar, KPI cards, CLI tip popover
 │   └── locales/
 │       ├── en.toml               # English UI & glossary catalog
 │       └── tr.toml               # Turkish UI & glossary catalog

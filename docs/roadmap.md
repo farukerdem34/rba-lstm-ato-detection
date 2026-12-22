@@ -29,7 +29,7 @@ Productization roadmap for **RBA-LSTM**, aligned with the project's locked archi
 
 ---
 
-## Phase 1 — Elasticsearch v1.0 MVP `[DONE — v1.0.0]`
+## Phase 1 — Elasticsearch v1.0 MVP `[DONE — v0.2]`
 
 *Goal: First end-to-end release connecting to Elasticsearch 8.x/9.x and producing strict ECS 8.11 alerts in Kibana.*
 
