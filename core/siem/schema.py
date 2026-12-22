@@ -768,8 +768,7 @@ class BucketRollupAggregator:
 
     def __init__(self, bucket_seconds: int = 300) -> None:
         self.bucket_seconds = max(1, int(bucket_seconds))
-        self._current_key: tuple[str, str, int] | None = None
-        self._alerts: list[SIEMAlert] = []
+        self._buckets: dict[tuple[str, str, int], list[SIEMAlert]] = {}
 
     def _bucket_index(self, ts: datetime) -> int:
         epoch = ts.replace(tzinfo=UTC).timestamp() if ts.tzinfo is None else ts.astimezone(UTC).timestamp()
@@ -849,25 +848,33 @@ class BucketRollupAggregator:
         return ecs_doc.to_dict()
 
     def add(self, alert: SIEMAlert) -> dict[str, Any] | None:
-        """Add an alert; returns a completed bucket ECS doc if the bucket rolled over."""
+        """Add an alert; returns a completed bucket ECS doc if an older bucket for this entity closed."""
         b_idx = self._bucket_index(alert.event.timestamp)
         key = (alert.dataset_id, alert.event.entity_id, b_idx)
+        older_keys = sorted(
+            k for k in self._buckets if k[0] == key[0] and k[1] == key[1] and k[2] < b_idx
+        )
         flushed: dict[str, Any] | None = None
-        if self._current_key is not None and key != self._current_key and self._alerts:
-            flushed = self._build_bucket_doc(self._current_key, self._alerts)
-            self._alerts = []
-        self._current_key = key
-        self._alerts.append(alert)
+        if older_keys:
+            closed_key = older_keys[0]
+            flushed = self._build_bucket_doc(closed_key, self._buckets.pop(closed_key))
+        self._buckets.setdefault(key, []).append(alert)
         return flushed
 
+    def flush_closed(self, watermark_ts: datetime) -> list[dict[str, Any]]:
+        """Flush all open buckets strictly older than watermark_ts's bucket."""
+        watermark_idx = self._bucket_index(watermark_ts)
+        closed_keys = sorted((k for k in self._buckets if k[2] < watermark_idx), key=lambda k: (k[2], k[0], k[1]))
+        return [self._build_bucket_doc(k, self._buckets.pop(k)) for k in closed_keys]
+
     def flush(self) -> list[dict[str, Any]]:
-        """Flush any remaining open bucket."""
-        if self._current_key is None or not self._alerts:
+        """Flush all remaining open buckets."""
+        if not self._buckets:
             return []
-        doc = self._build_bucket_doc(self._current_key, self._alerts)
-        self._alerts = []
-        self._current_key = None
-        return [doc]
+        keys = sorted(self._buckets, key=lambda k: (k[2], k[0], k[1]))
+        docs = [self._build_bucket_doc(k, self._buckets[k]) for k in keys]
+        self._buckets.clear()
+        return docs
 
 
 def alerts_to_jsonl(

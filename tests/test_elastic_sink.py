@@ -168,3 +168,30 @@ def test_bulk_transport_error_retries_and_restores_buffer() -> None:
     except ConnectionError:
         pass
     assert len(sink2._buffer) == 1
+
+
+def test_bucket_rollup_interleaved_users_and_deferred_flush() -> None:
+    from dataclasses import replace
+    from datetime import timedelta
+
+    client = _FakeBulkClient()
+    sink = ElasticsearchAlertSink(client=client, batch_size=20, enable_bucket_rollup=True, bucket_seconds=300)
+    t0 = datetime(2024, 6, 1, 8, 0, 0)
+
+    def _ev(eid: str, uid: str, ts: datetime, tier: str = "ALERT") -> SIEMAlert:
+        base = _alert(eid, tier)
+        return replace(base, event=replace(base.event, entity_id=uid, timestamp=ts))
+
+    sink.emit(_ev("a1", "alice", t0 + timedelta(seconds=10), "BLOCK"))
+    sink.emit(_ev("b1", "bob", t0 + timedelta(seconds=20), "ALERT"))
+    sink.flush()  # still inside the same 5m bucket -> must not emit partial bucket docs
+    sink.emit(_ev("a2", "alice", t0 + timedelta(seconds=30), "ALLOW"))
+    sink.close()  # closes open buckets
+
+    all_docs = [op for call in client.bulk_calls for op in call[1::2]]
+    buckets = [d for d in all_docs if d["anomaly_engine"].get("result_type") == "bucket"]
+    assert len(buckets) == 2
+    by_user = {b["user"]["id"]: b for b in buckets}
+    assert by_user["alice"]["anomaly_engine"]["record_count"] == 2
+    assert by_user["alice"]["anomaly_engine"]["tier"] == "BLOCK"
+    assert by_user["bob"]["anomaly_engine"]["record_count"] == 1

@@ -79,6 +79,7 @@ class ElasticsearchAlertSink:
 
         self._lock = threading.Lock()
         self._buffer: list[tuple[str, dict[str, Any]]] = []
+        self._latest_ts: Any = None
         self._last_flush = time.monotonic()
         self.indexed_docs: int = 0
         self.failed_docs: int = 0
@@ -103,6 +104,9 @@ class ElasticsearchAlertSink:
         should_flush = False
         with self._lock:
             self._buffer.append((doc_id, doc))
+            ev_ts = alert.event.timestamp
+            if self._latest_ts is None or ev_ts > self._latest_ts:
+                self._latest_ts = ev_ts
             if self._bucket_aggregator is not None:
                 bucket_doc = self._bucket_aggregator.add(alert)
                 if bucket_doc is not None:
@@ -159,8 +163,8 @@ class ElasticsearchAlertSink:
 
     def flush(self) -> None:
         with self._lock:
-            if self._bucket_aggregator is not None:
-                for bucket_doc in self._bucket_aggregator.flush():
+            if self._bucket_aggregator is not None and self._latest_ts is not None:
+                for bucket_doc in self._bucket_aggregator.flush_closed(self._latest_ts):
                     self._buffer.append((str(bucket_doc["event"]["id"]), bucket_doc))
             if not self._buffer:
                 return
@@ -175,6 +179,10 @@ class ElasticsearchAlertSink:
             raise
 
     def close(self) -> None:
+        with self._lock:
+            if self._bucket_aggregator is not None:
+                for bucket_doc in self._bucket_aggregator.flush():
+                    self._buffer.append((str(bucket_doc["event"]["id"]), bucket_doc))
         self.flush()
         if self._owns_client and hasattr(self._client, "close"):
             self._client.close()
