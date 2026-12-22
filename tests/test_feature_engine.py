@@ -237,3 +237,26 @@ def test_parity_tied_timestamps_and_legacy_os_in_ua_only_schema() -> None:
 
     out = FeatureEngine(profile).transform_batch(df)
     assert out["is_legacy_or_auto_ua"].to_list() == [0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+
+
+def test_causal_stream_state_caps_categorical_counters() -> None:
+    base = datetime(2025, 10, 1, 10, 0, 0)
+    profile = DatasetProfile(
+        profile_id="ip_cap",
+        name="IP Cap",
+        timestamp_col="ts",
+        feature_packs=("temporal", "categorical_novelty", "ip"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("ip", dtype="categorical", role="ip", track_novelty=True),
+        ),
+    )
+    st = FeatureEngine(profile).create_stream_state()
+    for i in range(1500):
+        st.update_and_extract(
+            {"ts": base + timedelta(seconds=i), "ip": f"10.{i // 256}.{i % 256}.1"},
+            timestamp=base + timedelta(seconds=i),
+        )
+    assert len(st._counts["ip"]) <= 1024
+    assert len(st._dirichlet_counts["ip"]) <= 1024
+    assert len(st._counts["ip_subnet_16"]) <= 1024

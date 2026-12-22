@@ -386,12 +386,21 @@ class CausalStreamState:
         *,
         fail_window: int = 5,
         fast_switch_sec: int = 7200,
+        max_tracked_categories: int = 1024,
     ) -> None:
         self.profile = profile
         self.plan = plan
         self.fail_window = max(1, int(fail_window))
         self.fast_switch_sec = int(fast_switch_sec)
+        self.max_tracked_categories = max(16, int(max_tracked_categories))
         self.reset()
+
+    def _inc_bounded(self, counter: Counter[str], key: str, value: int) -> None:
+        # shortcut: evicts oldest-inserted/lowest-count key once cap is reached; upgrade to Space-Saving if exact heavy hitters matter
+        counter[key] = value
+        if len(counter) > self.max_tracked_categories:
+            victim = min(counter, key=counter.__getitem__)
+            del counter[victim]
 
     def reset(self) -> None:
         self.total_seen: int = 0
@@ -729,7 +738,7 @@ class CausalStreamState:
             features["is_new_ip_subnet_16"] = 1.0 if prev_sub_cnt == 0 else 0.0
             features["hist_freq_ip_subnet_16"] = float(prev_sub_cnt) / denom
             if mutate:
-                self._counts["ip_subnet_16"][subnet] = prev_sub_cnt + 1
+                self._inc_bounded(self._counts["ip_subnet_16"], subnet, prev_sub_cnt + 1)
 
         if plan.has_geo and plan.country_col is not None:
             cur_country = cleaned_cats.get(plan.country_col.name, "Unknown")
@@ -793,7 +802,7 @@ class CausalStreamState:
                 features[f"is_new_{derived_key}"] = 1.0 if prev_cnt == 0 else 0.0
                 features[f"hist_freq_{derived_key}"] = float(prev_cnt) / denom
                 if mutate:
-                    self._counts[derived_key][derived_val] = prev_cnt + 1
+                    self._inc_bounded(self._counts[derived_key], derived_val, prev_cnt + 1)
 
         # --- 4. Categorical novelty, change, and distinct-24h ---
         if plan.has_cat_novelty:
@@ -836,8 +845,11 @@ class CausalStreamState:
                 features[f"cat_surprisal_{key}"] = min(DIRICHLET_SURPRISAL_CAP, -math.log(max(p_dir, 1e-12)))
 
                 if mutate:
-                    self._counts[key][val] = prev_cnt + 1
+                    self._inc_bounded(self._counts[key], val, prev_cnt + 1)
                     w_map[val] = (w_k + 1.0, ts_sec_stream)
+                    if len(w_map) > self.max_tracked_categories:
+                        oldest_key = min(w_map, key=lambda k: w_map[k][1])
+                        del w_map[oldest_key]
                     self._dirichlet_totals[key] = (total_w + 1.0, ts_sec_stream)
 
         # --- 5. Advance causal state ---
