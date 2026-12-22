@@ -213,7 +213,51 @@ uv run python -m cli benchmark all --markdown-out docs/benchmarks.md
 
 ---
 
-## 6. Ways to Contribute
+## 6. Start Here: Good First Issues
+
+New to the project? These contributions are beginner-friendly, well-scoped, and don't require deep ML knowledge.
+
+### Quick Wins (1–4 hours)
+
+| Task | Skills Needed | Where to Start |
+|------|--------------|----------------|
+| **Fix typos in docs** | Reading, writing | `docs/*.md`, `README.md` |
+| **Add missing translations** | Turkish or English | `app/locales/en.toml`, `app/locales/tr.toml` |
+| **Improve error messages** | Python basics | `core/preprocess.py`, `core/train.py` error paths |
+| **Write a new test case** | pytest, Python | `tests/` — pick an untested edge case |
+
+### Medium Effort (1–2 days)
+
+| Task | Skills Needed | Where to Start |
+|------|--------------|----------------|
+| **Add a new synthetic scenario** | Python, basic ML concepts | `core/synthetic.py` — follow `impossible_travel` pattern |
+| **Improve a CLI help message** | argparse, Python | `cli/*.py` — `add_arguments()` functions |
+| **Create a benchmark script** | Python, timing | `core/benchmark.py` — add a new benchmark type |
+| **Enhance Streamlit chart** | Streamlit, matplotlib/plotly | `app/utils/charts.py` |
+
+### Advanced (3–5 days)
+
+| Task | Skills Needed | Where to Start |
+|------|--------------|----------------|
+| **Implement a new SIEM adapter** | Python, API design | `core/siem/adapters.py` — follow `ParquetReplaySource` pattern |
+| **Add Mahalanobis scoring mode** | PyTorch, statistics | `core/evaluate.py` — see [SUGGESTIONS.md](SUGGESTIONS.md) §1 |
+| **Per-feature explainability** | ML interpretability | `core/explain.py`, `core/evaluate.py` |
+| **Cold-start detection** | ML engineering | `core/preprocess.py`, `core/evaluate.py` |
+
+### Finding Good First Issues on GitHub
+
+Browse issues labeled **`good first issue`** on GitHub:
+→ [github.com/farukerdem34/rba-lstm-ato-detection/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22](https://github.com/farukerdem34/rba-lstm-ato-detection/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+
+**Tips for your first PR:**
+1. Comment on the issue before starting (so we know you're working on it)
+2. Ask questions — we're happy to help
+3. Keep your PR small and focused
+4. Reference the issue number in your PR (e.g., "Fixes #42")
+
+---
+
+## 7. Ways to Contribute
 
 Looking for a place to start? High-impact areas include:
 
@@ -227,7 +271,7 @@ Looking for a place to start? High-impact areas include:
 
 ---
 
-## 7. Git & Pull Request Workflow
+## 8. Git & Pull Request Workflow
 
 1. **Fork & Branch:** Fork the repository and create a focused feature or fix branch from `main`:
    ```bash
