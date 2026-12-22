@@ -31,6 +31,27 @@ mgr = get_pipeline_manager(root)
 
 st.caption(t("siem.page_caption"))
 
+siem_mode = st.segmented_control(
+    t("siem.mode_selector_label"),
+    options=["simulated", "elasticsearch"],
+    default="simulated",
+    format_func=lambda m: (
+        t("siem.mode_simulated") if m == "simulated" else t("siem.mode_elasticsearch")
+    ),
+    required=True,
+    help=TERMS["siem_mode_selector"],
+    key="siem_source_mode",
+)
+
+if siem_mode == "elasticsearch":
+    st.session_state["_siem_streaming"] = False
+    from app.components.siem_elastic import render_elastic_siem_workspace
+
+    render_elastic_siem_workspace()
+    st.stop()
+else:
+    st.session_state["_es_siem_streaming"] = False
+
 ds_id, ent_slug, profile, ws = enforce_workflow_gate()
 render_step_progress_bar(compute_workflow_state())
 
