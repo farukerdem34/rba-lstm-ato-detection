@@ -155,3 +155,27 @@ def test_manager_import_leaks_no_heavy_modules() -> None:
         [sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_record_feedback_evicted_user_loads_state_once(tmp_path: Path) -> None:
+    from core.siem.state_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "mgr.db")
+    mgr = DetectorManager(detector_kwargs=KW, state_store=store)
+    for i in range(12):
+        mgr.score_event(_ev("alice", i))
+    assert mgr.evict_user("alice")
+
+    load_calls = 0
+    orig_load = store.load
+
+    def _counting_load(uid: str) -> bytes | None:
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(uid)
+
+    store.load = _counting_load  # type: ignore[method-assign]
+    out = mgr.record_feedback("alice", 11, "false_positive")
+    assert out["tag"] == "false_positive"
+    assert load_calls == 1
+    store.close()

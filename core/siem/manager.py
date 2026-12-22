@@ -75,7 +75,9 @@ class DetectorManager:
     def _default_factory(self, user_id: str) -> StreamingDetector:
         return StreamingDetector.from_cold_start(**self.detector_kwargs)
 
-    def _create_detector(self, user_id: str) -> StreamingDetector:
+    def _create_detector(self, user_id: str, *, preloaded_payload: bytes | None = None) -> StreamingDetector:
+        if preloaded_payload is not None:
+            return StreamingDetector.from_state(preloaded_payload)
         if self.state_store is not None:
             payload = self.state_store.load(user_id)
             if payload is not None:
@@ -83,7 +85,7 @@ class DetectorManager:
         return self._factory(user_id)
 
     # ------------------------------------------------------------------ internals
-    def _acquire_entry(self, user_id: str) -> _Entry:
+    def _acquire_entry(self, user_id: str, *, preloaded_payload: bytes | None = None) -> _Entry:
         """Return the registered entry for ``user_id`` (creating it), marking it most-recently-used."""
         while True:
             with self._registry_lock:
@@ -97,7 +99,7 @@ class DetectorManager:
                 pending.wait()  # never reload state that is still being written by an eviction
                 continue
             # Load / factory may be slow (disk I/O) -> build outside the global lock.
-            candidate = _Entry(detector=self._create_detector(user_id))
+            candidate = _Entry(detector=self._create_detector(user_id, preloaded_payload=preloaded_payload))
             victims: list[tuple[str, _Entry]] = []
             with self._registry_lock:
                 entry = self._entries.get(user_id)
@@ -202,8 +204,12 @@ class DetectorManager:
         with self._registry_lock:
             entry = self._entries.get(uid)
         if entry is None:
-            if self.state_store is not None and self.state_store.load(uid) is not None:
-                entry = self._acquire_entry(uid)
+            if self.state_store is not None:
+                payload = self.state_store.load(uid)
+                if payload is not None:
+                    entry = self._acquire_entry(uid, preloaded_payload=payload)
+                else:
+                    raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
             else:
                 raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
         with entry.lock:
