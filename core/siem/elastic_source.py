@@ -115,6 +115,7 @@ class ElasticsearchEventSource:
         pit_keep_alive: str = "5m",
         query_filter: list[dict[str, Any]] | None = None,
         cursor_store: SQLiteCursorStore | None = None,
+        auto_commit: bool = True,
         source_name: str | None = None,
         max_retries: int = 3,
         backoff_base_sec: float = 0.5,
@@ -129,6 +130,7 @@ class ElasticsearchEventSource:
             else [{"term": {"event.category": "authentication"}}]
         )
         self.cursor_store = cursor_store
+        self.auto_commit = bool(auto_commit)
         self.source_name = source_name or f"es:{index}"
         self.max_retries = max(0, int(max_retries))
         self.backoff_base_sec = max(0.0, float(backoff_base_sec))
@@ -245,9 +247,14 @@ class ElasticsearchEventSource:
             if src.get("@timestamp") is not None:
                 self._cursor.last_timestamp = str(src["@timestamp"])
 
-        if hits and self.cursor_store is not None:
-            self.cursor_store.save(self.source_name, self._cursor)
+        if hits and self.auto_commit:
+            self.commit_cursor()
         return events
+
+    def commit_cursor(self) -> None:
+        """Persist the latest read cursor after downstream scoring and alert flush succeed."""
+        if self.cursor_store is not None:
+            self.cursor_store.save(self.source_name, self._cursor)
 
     def next_event(self) -> EventRecord | None:
         if not self._buffer:

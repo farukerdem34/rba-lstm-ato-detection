@@ -121,7 +121,16 @@ class ElasticsearchAlertSink:
                 ops.append({"index": {"_index": self.index, "_id": doc_id}})
                 ops.append(doc)
 
-            resp = self._client.bulk(operations=ops)
+            try:
+                resp = self._client.bulk(operations=ops)
+            except Exception as exc:
+                if attempt >= self.max_retries:
+                    raise
+                delay = self.backoff_base_sec * (2**attempt) + random.uniform(0.0, 0.1 * self.backoff_base_sec)
+                attempt += 1
+                logger.warning("ES bulk transport retry %d/%d after error: %s", attempt, self.max_retries, exc)
+                self._sleep(delay)
+                continue
             if not resp.get("errors"):
                 self.indexed_docs += len(pending)
                 return
@@ -158,7 +167,12 @@ class ElasticsearchAlertSink:
             batch = self._buffer
             self._buffer = []
             self._last_flush = time.monotonic()
-        self._send_bulk(batch)
+        try:
+            self._send_bulk(batch)
+        except Exception:
+            with self._lock:
+                self._buffer = batch + self._buffer
+            raise
 
     def close(self) -> None:
         self.flush()

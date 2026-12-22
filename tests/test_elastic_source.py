@@ -137,3 +137,19 @@ def test_malformed_hit_skipped_and_no_elasticsearch_import_leak() -> None:
     assert src.malformed_hits == 1
     assert "elasticsearch" not in sys.modules
     src.close()
+
+
+def test_auto_commit_false_defers_cursor_persistence(tmp_path) -> None:
+    docs = [_ecs_doc(i) for i in range(4)]
+    db = tmp_path / "defer.db"
+    store = SQLiteCursorStore(db)
+    src = ElasticsearchEventSource(
+        client=_FakeESClient(docs), batch_size=2, cursor_store=store, source_name="s", auto_commit=False
+    )
+    batch1 = src.poll_batch()
+    assert [e.event_id for e in batch1] == ["ev-0", "ev-1"]
+    assert store.load("s").last_sort is None  # not persisted until commit_cursor()
+    src.commit_cursor()
+    assert store.load("s").last_sort is not None
+    src.close()
+    store.close()

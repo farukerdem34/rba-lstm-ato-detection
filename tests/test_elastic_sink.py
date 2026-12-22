@@ -137,3 +137,34 @@ def test_min_tier_filter_and_template_provisioning() -> None:
     sink.close()
     assert sink.indexed_docs == 1
     assert client.bulk_calls[0][0]["index"]["_id"] == "e-high"
+
+
+def test_bulk_transport_error_retries_and_restores_buffer() -> None:
+    class _FlakyClient(_FakeBulkClient):
+        def __init__(self, fail_times: int) -> None:
+            super().__init__()
+            self.fail_times = fail_times
+
+        def bulk(self, *, operations: list[dict]) -> dict:
+            if self.fail_times > 0:
+                self.fail_times -= 1
+                raise ConnectionError("temporary network blip")
+            return super().bulk(operations=operations)
+
+    # Transient failure recovers via retry
+    flaky = _FlakyClient(fail_times=1)
+    sink = ElasticsearchAlertSink(client=flaky, batch_size=10, max_retries=2, backoff_base_sec=0.0, sleep_fn=lambda _: None)
+    sink.emit(_alert("e1", "ALERT"))
+    sink.flush()
+    assert sink.indexed_docs == 1
+
+    # Exhausted retries preserve buffer
+    broken = _FlakyClient(fail_times=5)
+    sink2 = ElasticsearchAlertSink(client=broken, batch_size=10, max_retries=1, backoff_base_sec=0.0, sleep_fn=lambda _: None)
+    sink2.emit(_alert("e2", "ALERT"))
+    try:
+        sink2.flush()
+        raise AssertionError("Expected ConnectionError")
+    except ConnectionError:
+        pass
+    assert len(sink2._buffer) == 1

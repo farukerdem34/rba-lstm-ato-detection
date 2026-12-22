@@ -172,3 +172,35 @@ def test_worker_forwards_all_detector_config_fields(tmp_path) -> None:
         assert worker.manager.population_spray_threshold == 9
     finally:
         worker.shutdown()
+
+
+def test_worker_does_not_commit_cursor_when_flush_fails(tmp_path) -> None:
+    class _CommittingSource(_MockSource):
+        def __init__(self, batches: list[list[EventRecord]]) -> None:
+            super().__init__(batches)
+            self.commits = 0
+
+        def commit_cursor(self) -> None:
+            self.commits += 1
+
+    class _FailingFlushSink(_MockSink):
+        def flush(self) -> None:
+            raise RuntimeError("ES flush failed")
+
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "f.db"), "max_active_users": 10},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+        }
+    )
+    src = _CommittingSource([[_ecs_event("bob", i) for i in range(2)]])
+    worker = SIEMWorker(cfg, source=src, sink=_FailingFlushSink())
+    try:
+        try:
+            worker.run_once()
+            raise AssertionError("Expected RuntimeError")
+        except RuntimeError:
+            pass
+        assert src.commits == 0
+    finally:
+        worker.shutdown()

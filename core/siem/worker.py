@@ -63,6 +63,7 @@ class SIEMWorker:
             population_spray_threshold=det_cfg.population_spray_threshold,
         )
 
+        self._cursor_store: Any | None = None
         if source is not None:
             self.source = source
             self._owns_source = False
@@ -73,6 +74,7 @@ class SIEMWorker:
             )
 
             cursor_store = SQLiteCursorStore(config.state.db_path)
+            self._cursor_store = cursor_store
             self.source = ElasticsearchEventSource(
                 index=config.elastic.source_index,
                 es_url=config.elastic.url,
@@ -83,6 +85,7 @@ class SIEMWorker:
                 batch_size=config.elastic.batch_size,
                 pit_keep_alive=config.elastic.pit_keep_alive,
                 cursor_store=cursor_store,
+                auto_commit=False,
             )
             self._owns_source = True
 
@@ -129,6 +132,8 @@ class SIEMWorker:
             emitted += 1
         if emitted > 0:
             self.sink.flush()
+        if hasattr(self.source, "commit_cursor"):
+            self.source.commit_cursor()
         with self._metrics_lock:
             self.last_poll_at = datetime.now(UTC).isoformat()
             self.events_processed += processed
@@ -211,5 +216,7 @@ class SIEMWorker:
             self.sink.close()
         if self._owns_source and hasattr(self.source, "close"):
             self.source.close()
+        if self._cursor_store is not None:
+            self._cursor_store.close()
         if self._owns_store:
             self.state_store.close()
