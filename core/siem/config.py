@@ -57,8 +57,9 @@ class DetectorConfig:
 @dataclass
 class ApiConfig:
     enabled: bool = True
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8080
+    token: str | None = None
 
 
 @dataclass
@@ -121,4 +122,6 @@ class WorkerConfig:
             self.api.host = v
         if v := env.get("RBA_LSTM_API_PORT"):
             self.api.port = int(v)
+        if v := env.get("RBA_LSTM_API_TOKEN"):
+            self.api.token = v
         return self

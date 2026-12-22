@@ -1,5 +1,6 @@
 """Thin FastAPI service exposing /health, /metrics, and /feedback for SIEMWorker (P1.3)."""
 
+import hmac
 from typing import Any
 
 from core.siem.schema import ANALYST_TAGS
@@ -8,9 +9,11 @@ from core.siem.worker import SIEMWorker
 
 def create_app(worker: SIEMWorker) -> Any:
     """Build the FastAPI application (lazy-imports fastapi/pydantic)."""
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, Header, HTTPException
     from fastapi.responses import PlainTextResponse
     from pydantic import BaseModel
+
+    expected_token = worker.config.api.token
 
     class FeedbackRequest(BaseModel):
         user_id: str
@@ -31,7 +34,14 @@ def create_app(worker: SIEMWorker) -> Any:
         )
 
     @app.post("/feedback")
-    def feedback(body: FeedbackRequest) -> dict[str, Any]:
+    def feedback(
+        body: FeedbackRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        if expected_token:
+            provided = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+            if not hmac.compare_digest(provided, expected_token):
+                raise HTTPException(status_code=401, detail="Unauthorized")
         if body.tag not in ANALYST_TAGS:
             raise HTTPException(
                 status_code=422,

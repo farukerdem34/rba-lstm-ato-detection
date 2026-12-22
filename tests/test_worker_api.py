@@ -48,13 +48,21 @@ def _ecs_event(uid: str, i: int) -> EventRecord:
     )
 
 
-def _asgi_call(app, method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+def _asgi_call(
+    app,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> tuple[int, str]:
     raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
     headers = (
         [(b"content-type", b"application/json"), (b"content-length", str(len(raw_body)).encode("ascii"))]
         if body is not None
         else []
     )
+    if extra_headers:
+        headers.extend(extra_headers)
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -202,5 +210,31 @@ def test_worker_does_not_commit_cursor_when_flush_fails(tmp_path) -> None:
         except RuntimeError:
             pass
         assert src.commits == 0
+    finally:
+        worker.shutdown()
+
+
+def test_feedback_requires_bearer_token_and_defaults_to_loopback(tmp_path) -> None:
+    from core.siem.config import ApiConfig
+
+    assert ApiConfig().host == "127.0.0.1"
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "auth.db"), "max_active_users": 10},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+            "api": {"token": "s3cr3t"},
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([[_ecs_event("alice", i) for i in range(7)]]), sink=_MockSink())
+    try:
+        worker.run_once()
+        app = create_app(worker)
+        body = {"user_id": "alice", "event_index": 6, "tag": "false_positive"}
+        st_no, _ = _asgi_call(app, "POST", "/feedback", body)
+        assert st_no == 401
+        st_bad, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer wrong")])
+        assert st_bad == 401
+        st_ok, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer s3cr3t")])
+        assert st_ok == 200
     finally:
         worker.shutdown()
