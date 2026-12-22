@@ -48,7 +48,7 @@ Detailed guides live in the `docs/` directory:
 - [**SIEM Integration Guide**](docs/siem-integration-guide.md) — End-to-end guide for connecting `rba_lstm` to Elasticsearch/Kibana (or custom SIEMs), index/schema contracts, and SOC `/feedback`.
 - [**CLI Reference**](docs/cli-reference.md) — Command and flag documentation for `profile`, `pipeline`, `extract`, `synthetic`, `preprocess`, `train`, `evaluate`, `model`, `benchmark`, and `simulate`.
 - [**Benchmarks & Drift Study**](docs/benchmarks.md) — Latency/throughput (p50/p95/p99, EPS), per-scenario eval, and behavioral drift study.
-- [**Streamlit Application**](docs/streamlit-app.md) — Guided 6-step Data Pipeline, Model & Analysis, live SIEM Simulation, bilingual tooltips, and interactive CLI tip bubbles.
+- [**Streamlit Application**](docs/streamlit-app.md) — Guided 4-step drag-and-drop Data Pipeline, Model & Analysis, live SIEM Simulation, bilingual tooltips, and interactive CLI tip bubbles.
 
 ### New to the Project?
 
