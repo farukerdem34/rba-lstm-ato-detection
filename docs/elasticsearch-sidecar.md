@@ -9,21 +9,30 @@
 3. **`ElasticsearchAlertSink` (`core/siem/elastic_sink.py`):** Bulk-indexes `SIEMAlert.to_ecs_dict()` with deterministic `_id = event.event_id`, retrying only transient `429`/5xx items.
 4. **FastAPI Service (`core/siem/api.py`):** Exposes `GET /health`, `GET /metrics` (Prometheus), and `POST /feedback` (`default`, `false_positive`, `false_negative`).
 
-## Quickstart (Docker Compose)
+## Quickstart (Existing ELK Stack)
+
+See [**ELK Quickstart (4-Step Automated Guide)**](elk-quickstart.md) for the full walkthrough, or run the one-shot orchestrator:
+
+```bash
+uv run python deploy/scripts/run_elk_demo.py --env-file elastic/elastic-start-local/.env
+```
+
+Or with Docker Compose:
 
 ```bash
 docker compose up --build -d
-python deploy/scripts/seed_sample_events.py --es-url http://localhost:9200
+uv run python deploy/scripts/seed_sample_events.py --es-url http://localhost:9200 --index logs-auth-default
 curl http://localhost:8080/health
 ```
 
-## Pending Live Elasticsearch Dynamic Verification
+## Live Elasticsearch & Kibana 9.6.0 Verification
 
-> **Note:** No live Elasticsearch cluster was running during Phase 1 implementation. All components are verified via unit, contract, and mock-ES integration tests. Run the following dynamic checks against a live cluster:
-> - [ ] `docker compose up --build -d` and verify `GET /_cluster/health` + `GET http://localhost:8080/health`.
-> - [ ] Verify `--ensure-template` creates `rba-lstm-alerts-policy` and `rba-lstm-alerts-template`.
-> - [ ] Run `deploy/scripts/seed_sample_events.py` and confirm alerts appear in `rba-lstm-alerts` and Kibana (`deploy/kibana/dashboard.ndjson`, `deploy/kibana/detection-rule.json`).
-> - [ ] Send `POST /feedback` for an alert and verify `rba_lstm_feedback_total` increments on `/metrics`.
+Verified against Elasticsearch `9.6.0` + Kibana `9.6.0` (`elastic-start-local`):
+- [x] Basic auth and API key authentication against `/_cluster/health`.
+- [x] `setup_elasticsearch.py` provisions `rba-lstm-alerts-policy` and strict `rba-lstm-alerts-template`.
+- [x] `setup_kibana.py` idempotently imports `rba-lstm-alerts-dataview`, `rba-lstm-alerts-search`, `rba-lstm-soc-overview`, and upserts the Security detection rule.
+- [x] `seed_sample_events.py` + `SIEMWorker` bulk-indexes ECS `record` and `bucket` rollup documents with zero strict-mapping rejections.
+- [x] `/health`, `/feedback`, and `/metrics` (`rba_lstm_feedback_total`) verified via ASGI.
 
 
 ## Strict ECS Schema Alignment & Kibana Dynamic Mapping

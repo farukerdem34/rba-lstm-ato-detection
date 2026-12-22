@@ -35,15 +35,33 @@ This guide explains how to connect `rba_lstm` to a SIEM (starting with **Elastic
 
 ## 5. Connecting to Elasticsearch
 
-### Option A — Local Docker Compose Stack
+For a guided, script-automated 4-step walkthrough against any existing ELK stack, see [**ELK Quickstart**](elk-quickstart.md).
+
+### Option A — Automated 4-Step Demo (Existing ES + Kibana)
+
+```bash
+uv run python deploy/scripts/run_elk_demo.py --env-file elastic/elastic-start-local/.env
+```
+
+Or run each step individually:
+
+```bash
+uv run python deploy/scripts/setup_elasticsearch.py --env-file elastic/elastic-start-local/.env
+uv run python deploy/scripts/setup_kibana.py --env-file elastic/elastic-start-local/.env
+uv run python deploy/scripts/seed_sample_events.py --env-file elastic/elastic-start-local/.env
+uv run python deploy/scripts/run_demo_detection.py --env-file elastic/elastic-start-local/.env --reset-state
+uv run python deploy/scripts/analyze_results.py --env-file elastic/elastic-start-local/.env
+```
+
+### Option B — Local Docker Compose Stack
 
 ```bash
 docker compose up --build -d
-uv run python deploy/scripts/seed_sample_events.py --es-url http://localhost:9200
+uv run python deploy/scripts/seed_sample_events.py --es-url http://localhost:9200 --index logs-auth-default
 curl http://localhost:8080/health
 ```
 
-### Option B — Existing Self-Managed / On-Prem Cluster
+### Option C — Existing Self-Managed / On-Prem Production Worker
 
 Configure [`deploy/worker.yaml`](../deploy/worker.yaml) or override via `RBA_LSTM_*` environment variables (`.env.example`):
 
@@ -60,7 +78,7 @@ uv run rba-lstm worker --config deploy/worker.yaml --ensure-template
 
 ## 6. Kibana Setup & Operations API
 
-- **Kibana:** Import [`deploy/kibana/dashboard.ndjson`](../deploy/kibana/dashboard.ndjson) (Saved Objects) and [`deploy/kibana/detection-rule.json`](../deploy/kibana/detection-rule.json) (Security Detection Rule for `ALERT`/`BLOCK`).
+- **Kibana (automated):** Run `uv run python deploy/scripts/setup_kibana.py --env-file <path>` to idempotently import [`deploy/kibana/dashboard.ndjson`](../deploy/kibana/dashboard.ndjson) (Data View `rba-lstm-alerts-dataview`, Discover search `rba-lstm-alerts-search`, Dashboard `rba-lstm-soc-overview`) and upsert [`deploy/kibana/detection-rule.json`](../deploy/kibana/detection-rule.json) (Security Detection Rule for `ALERT`/`BLOCK`).
 - **Health & Metrics:** `GET /health` and `GET /metrics` (Prometheus text format).
 - **SOC Analyst Feedback:**
   ```bash
