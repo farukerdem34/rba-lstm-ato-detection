@@ -128,3 +128,47 @@ def test_worker_run_once_and_fastapi_endpoints(tmp_path) -> None:
 
     worker.shutdown()
     assert "elasticsearch" not in sys.modules
+
+
+def test_worker_forwards_all_detector_config_fields(tmp_path) -> None:
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "fwd.db"), "max_active_users": 10},
+            "detector": {
+                "seq_len": 4,
+                "warmup_events": 6,
+                "hidden_dim": 8,
+                "num_layers": 1,
+                "rnn_type": "gru",
+                "sigma": 2.5,
+                "scoring_mode": "mahalanobis",
+                "enable_rule_escalation": False,
+                "adaptive_threshold": False,
+                "dedup_cache_size": 500,
+                "out_of_order_policy": "drop",
+                "decay_half_life_sec": 3600.0,
+                "enable_change_point": False,
+                "enable_persistence_tracker": False,
+                "enable_outlier_derating": False,
+                "enable_progressive_cold_start": False,
+                "enable_population_sketch": False,
+                "population_spray_threshold": 9,
+            },
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    try:
+        kw = worker.manager.detector_kwargs
+        assert kw["rnn_type"] == "gru"
+        assert kw["scoring_mode"] == "mahalanobis"
+        assert kw["enable_rule_escalation"] is False
+        assert kw["adaptive_threshold"] is False
+        assert kw["decay_half_life_sec"] == 3600.0
+        assert kw["enable_change_point"] is False
+        assert kw["enable_persistence_tracker"] is False
+        assert kw["enable_outlier_derating"] is False
+        assert kw["enable_progressive_cold_start"] is False
+        assert worker.manager.enable_population_sketch is False
+        assert worker.manager.population_spray_threshold == 9
+    finally:
+        worker.shutdown()

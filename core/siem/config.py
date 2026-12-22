@@ -38,8 +38,11 @@ class DetectorConfig:
     warmup_events: int = 30
     hidden_dim: int = 32
     num_layers: int = 2
+    rnn_type: str = "lstm"
     sigma: float = 3.0
     scoring_mode: str = "mse"
+    enable_rule_escalation: bool = True
+    adaptive_threshold: bool = True
     dedup_cache_size: int = 10_000
     out_of_order_policy: str = "score_only"
     decay_half_life_sec: float = 14.0 * 86_400.0

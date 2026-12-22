@@ -28,6 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-db", default="artifacts/rba_lstm_demo_state.db")
     parser.add_argument("--users", type=int, default=3)
     parser.add_argument("--events-per-user", type=int, default=35)
+    parser.add_argument("--scenario", default="impossible_travel")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--rnn-type", choices=("lstm", "gru"), default="lstm")
+    parser.add_argument("--scoring-mode", choices=("mse", "mahalanobis"), default="mse")
+    parser.add_argument("--no-rule-escalation", action="store_true")
+    parser.add_argument("--no-adaptive-threshold", action="store_true")
     parser.add_argument("--skip-kibana", action="store_true", help="Skip Kibana saved objects and rule setup")
     parser.add_argument("--skip-seed", action="store_true", help="Skip seeding demo events")
     parser.add_argument("--keep-state", action="store_true", help="Do not reset demo SQLite state DB before scoring")
@@ -55,6 +61,8 @@ def main(argv: list[str] | None = None) -> None:
             index=args.source_index,
             users=args.users,
             events_per_user=args.events_per_user,
+            scenario=args.scenario,
+            seed=args.seed,
             dry_run=args.dry_run,
         )
 
@@ -66,6 +74,10 @@ def main(argv: list[str] | None = None) -> None:
         state_db=args.state_db,
         reset_state=not args.keep_state,
         ensure_template=False,  # already handled in Step 1
+        rnn_type=args.rnn_type,
+        scoring_mode=args.scoring_mode,
+        enable_rule_escalation=not args.no_rule_escalation,
+        adaptive_threshold=not args.no_adaptive_threshold,
         dry_run=args.dry_run,
     )
 

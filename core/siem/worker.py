@@ -45,12 +45,22 @@ class SIEMWorker:
                 "warmup_events": det_cfg.warmup_events,
                 "hidden_dim": det_cfg.hidden_dim,
                 "num_layers": det_cfg.num_layers,
+                "rnn_type": det_cfg.rnn_type,
                 "sigma": det_cfg.sigma,
                 "scoring_mode": det_cfg.scoring_mode,
+                "enable_rule_escalation": det_cfg.enable_rule_escalation,
+                "adaptive_threshold": det_cfg.adaptive_threshold,
                 "dedup_cache_size": det_cfg.dedup_cache_size,
                 "out_of_order_policy": det_cfg.out_of_order_policy,
+                "decay_half_life_sec": det_cfg.decay_half_life_sec,
+                "enable_change_point": det_cfg.enable_change_point,
+                "enable_persistence_tracker": det_cfg.enable_persistence_tracker,
+                "enable_outlier_derating": det_cfg.enable_outlier_derating,
+                "enable_progressive_cold_start": det_cfg.enable_progressive_cold_start,
             },
             state_store=self.state_store,
+            enable_population_sketch=det_cfg.enable_population_sketch,
+            population_spray_threshold=det_cfg.population_spray_threshold,
         )
 
         if source is not None:

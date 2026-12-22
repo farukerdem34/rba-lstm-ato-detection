@@ -136,6 +136,20 @@ def test_seed_sample_events_recent_and_deterministic_timestamps() -> None:
     assert det_docs[-1]["@timestamp"] == (fixed_start + timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def test_seed_sample_events_supports_core_scenarios_and_valid_ecs() -> None:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import seed_sample_events
+    from core.ecs import validate_required_siem_fields
+
+    for scenario in ("impossible_travel", "brute_force_burst", "bot_legacy_ua"):
+        docs = seed_sample_events.generate_ecs_events(num_users=1, events_per_user=12, scenario=scenario, seed=7)
+        assert len(docs) == 12
+        for d in docs:
+            assert validate_required_siem_fields(d) == [], f"Missing ECS fields for {scenario}: {d}"
+        ev = EventRecord.from_ecs_dict(docs[-1])
+        assert ev.entity_id == "demo_user_00"
+
+
 def test_all_elk_scripts_dry_run() -> None:
     scripts = [
         "setup_elasticsearch.py",

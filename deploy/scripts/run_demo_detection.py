@@ -32,6 +32,10 @@ def run_demo_detection(
     min_tier: str = "ALLOW",
     warmup_events: int = 30,
     seq_len: int = 10,
+    rnn_type: str = "lstm",
+    scoring_mode: str = "mse",
+    enable_rule_escalation: bool = True,
+    adaptive_threshold: bool = True,
     batch_size: int = 500,
     continuous: bool = False,
     dry_run: bool = False,
@@ -58,6 +62,10 @@ def run_demo_detection(
             "detector": {
                 "seq_len": seq_len,
                 "warmup_events": warmup_events,
+                "rnn_type": rnn_type,
+                "scoring_mode": scoring_mode,
+                "enable_rule_escalation": enable_rule_escalation,
+                "adaptive_threshold": adaptive_threshold,
             },
             "api": {
                 "enabled": False,
@@ -69,7 +77,7 @@ def run_demo_detection(
         print(
             f"[dry-run] Would run SIEMWorker ({'continuous' if continuous else 'once'}) "
             f"from {source_index} -> {alert_index} (state_db={state_db}, reset_state={reset_state}, "
-            f"warmup={warmup_events}, seq_len={seq_len}, min_tier={min_tier})."
+            f"rnn={rnn_type}, scoring={scoring_mode}, warmup={warmup_events}, seq_len={seq_len}, min_tier={min_tier})."
         )
         return {
             "dry_run": True,
@@ -118,6 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-tier", choices=("ALLOW", "MFA", "ALERT", "BLOCK"), default="ALLOW")
     parser.add_argument("--warmup-events", type=int, default=30)
     parser.add_argument("--seq-len", type=int, default=10)
+    parser.add_argument("--rnn-type", choices=("lstm", "gru"), default="lstm")
+    parser.add_argument("--scoring-mode", choices=("mse", "mahalanobis"), default="mse")
+    parser.add_argument("--no-rule-escalation", action="store_true", help="Disable post-inference semantic rules")
+    parser.add_argument("--no-adaptive-threshold", action="store_true", help="Disable adaptive threshold updates")
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--continuous", action="store_true", help="Run continuously instead of a single poll cycle")
     parser.add_argument("--dry-run", action="store_true", help="Validate WorkerConfig and print planned execution")
@@ -137,6 +149,10 @@ def main(argv: list[str] | None = None) -> None:
         min_tier=args.min_tier,
         warmup_events=args.warmup_events,
         seq_len=args.seq_len,
+        rnn_type=args.rnn_type,
+        scoring_mode=args.scoring_mode,
+        enable_rule_escalation=not args.no_rule_escalation,
+        adaptive_threshold=not args.no_adaptive_threshold,
         batch_size=args.batch_size,
         continuous=args.continuous,
         dry_run=args.dry_run,
