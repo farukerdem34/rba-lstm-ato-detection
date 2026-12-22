@@ -181,6 +181,7 @@ def generate_synthetic_entity(
     reference_parquet: str | None = None,
     sdv_epochs: int = 40,
     evaluate_sdv: bool = True,
+    save_parquet: bool = True,
 ) -> tuple[pl.DataFrame, str, dict[str, Any] | None]:
     """Generate a realistic single-entity Parquet dataset for ANY DatasetProfile."""
     prof = profile or rba_dataset_profile()
@@ -260,6 +261,9 @@ def generate_synthetic_entity(
     # Ensure every row has identical key schema
     all_rows = normal_rows + anom_rows
     df = pl.DataFrame(all_rows).sort(prof.timestamp_col)
+
+    if not save_parquet:
+        return df, "", sdv_report
 
     if output_path is None:
         os.makedirs(output_dir, exist_ok=True)
