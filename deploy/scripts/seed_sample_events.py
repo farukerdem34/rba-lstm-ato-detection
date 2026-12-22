@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import UTC, datetime, timedelta
 
 
@@ -56,8 +57,33 @@ def generate_ecs_events(num_users: int = 3, events_per_user: int = 35) -> list[d
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Seed synthetic ECS auth events into Elasticsearch")
-    parser.add_argument("--es-url", default="http://localhost:9200")
+    parser.add_argument(
+        "--es-url",
+        default=os.environ.get("RBA_LSTM_ES_URL") or os.environ.get("ES_LOCAL_URL") or "http://localhost:9200",
+    )
+    parser.add_argument(
+        "--username",
+        default=os.environ.get("RBA_LSTM_ES_USERNAME"),
+        help="Elasticsearch username for basic auth (defaults to 'elastic' when a password is set)",
+    )
+    parser.add_argument(
+        "--password",
+        default=os.environ.get("RBA_LSTM_ES_PASSWORD") or os.environ.get("ES_LOCAL_PASSWORD"),
+        help="Elasticsearch password for basic auth (env: RBA_LSTM_ES_PASSWORD or ES_LOCAL_PASSWORD)",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("RBA_LSTM_ES_API_KEY") or os.environ.get("ES_LOCAL_API_KEY"),
+        help="Elasticsearch API key (env: RBA_LSTM_ES_API_KEY or ES_LOCAL_API_KEY)",
+    )
+    parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification")
     parser.add_argument("--index", default="logs-auth-default")
+    parser.add_argument(
+        "--op-type",
+        choices=("auto", "index", "create"),
+        default="auto",
+        help="Bulk action type ('auto' uses 'create' for logs-* data streams, 'index' otherwise)",
+    )
     parser.add_argument("--users", type=int, default=3)
     parser.add_argument("--events-per-user", type=int, default=35)
     parser.add_argument("--dry-run", action="store_true", help="Print first 2 docs as JSON and exit")
@@ -70,13 +96,20 @@ def main() -> None:
 
     from elasticsearch import Elasticsearch  # lazy
 
-    client = Elasticsearch(args.es_url)
+    client_kwargs: dict = {"verify_certs": not args.insecure}
+    if args.api_key:
+        client_kwargs["api_key"] = args.api_key
+    elif args.password:
+        client_kwargs["basic_auth"] = (args.username or "elastic", args.password)
+
+    client = Elasticsearch(args.es_url, **client_kwargs)
+    op = ("create" if args.index.startswith("logs-") else "index") if args.op_type == "auto" else args.op_type
     ops: list[dict] = []
     for d in docs:
-        ops.append({"index": {"_index": args.index, "_id": d["event"]["id"]}})
+        ops.append({op: {"_index": args.index, "_id": d["event"]["id"]}})
         ops.append(d)
     resp = client.bulk(operations=ops, refresh="wait_for")
-    print(f"Indexed {len(docs)} docs into {args.index} (errors={resp.get('errors')})")
+    print(f"Indexed {len(docs)} docs into {args.index} (op={op}, errors={resp.get('errors')})")
 
 
 if __name__ == "__main__":
