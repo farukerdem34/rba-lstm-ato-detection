@@ -141,12 +141,12 @@ uv run python -m cli preprocess --seq-len 5 --test-buffer 10 ...
 
 ### `ValueError: Dataset is empty; at least 1 event is required`
 
-**Cause:** No events match the filter criteria (e.g., wrong `--user-id`).
+**Cause:** No events match the filter criteria (e.g., wrong `--entity-id`).
 
 **Fix:**
 ```bash
-# List available users first
-uv run python -m cli extract --list-users --input-csv data/rba-dataset.csv
+# List available entities first
+uv run python -m cli extract --source data/rba-dataset.csv --top-k 10
 ```
 
 ---
@@ -204,7 +204,7 @@ For this project, ATO count should be very small (typically 0–5 per user).
 
 2. **Reduce data size:**
    ```bash
-   uv run python -m cli synthetic --num-logins 200 ...
+   uv run python -m cli synthetic --num-events 200 ...
    ```
 
 3. **Use GPU** (if available):
@@ -342,7 +342,7 @@ uv pip install matplotlib
 
 2. **Lower the warmup period:**
    ```bash
-   uv run python -m cli simulate --warmup 10 ...
+   uv run python -m cli simulate --warmup-events 10 ...
    ```
 
 3. **Check the data:** Ensure the parquet file contains the ATO event.

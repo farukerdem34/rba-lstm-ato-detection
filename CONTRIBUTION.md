@@ -46,8 +46,8 @@ uv run pytest
 
 # 2. Generate a synthetic single-user dataset (fast heuristic mode)
 uv run python -m cli synthetic \
-  --user-id 1001 \
-  --num-logins 400 \
+  --entity-id 1001 \
+  --num-events 400 \
   --scenario impossible_travel \
   --synthesizer heuristic \
   --seed 42 \
@@ -86,11 +86,11 @@ uv run streamlit run app/main.py
 
 If your change requires real user histories from [dasgroup/rba-dataset](https://www.kaggle.com/datasets/dasgroup/rba-dataset):
 
-- Place `rba-dataset.csv` inside `rba-data/` (auto-detected by `core.artifacts.detect_local_csv()`), or pass `--csv-path /path/to/rba-dataset.csv` to `cli extract`.
+- Place `rba-dataset.csv` inside `rba-data/` (auto-detected by `core.artifacts.detect_local_csv()`), or pass `--source /path/to/rba-dataset.csv` to `cli extract`.
 - Alternatively, configure Kaggle credentials so `kagglehub` can download the dataset on demand:
 
 ```bash
-uv run python -m cli extract --user-id 7470558100220665624 --output-dir data
+uv run python -m cli extract --entity-id 7470558100220665624 --output-dir data
 ```
 
 > **Never commit raw data or generated artifacts.** `data/`, `artifacts/`, `*.csv`, and `*.zip` are intentionally ignored in `.gitignore`.

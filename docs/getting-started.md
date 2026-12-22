@@ -58,8 +58,8 @@ We'll generate a synthetic user's login history with an "impossible travel" atta
 
 ```bash
 uv run python -m cli synthetic \
-  --user-id 1001 \
-  --num-logins 400 \
+  --entity-id 1001 \
+  --num-events 400 \
   --scenario impossible_travel \
   --synthesizer heuristic \
   --seed 42 \
@@ -326,14 +326,14 @@ A web app at `http://localhost:8501` with three main sections:
 ### Try Different Scenarios
 
 ```bash
-# Credential stuffing attack
-uv run python -m cli synthetic --scenario credential_stuffing --num-logins 300 --output-dir data
+# Brute-force burst attack
+uv run python -m cli synthetic --scenario brute_force_burst --num-events 300 --output-dir data
 
-# Bot takeover
-uv run python -m cli synthetic --scenario bot_takeover --num-logins 300 --output-dir data
+# Bot / legacy user-agent attack
+uv run python -m cli synthetic --scenario bot_legacy_ua --num-events 300 --output-dir data
 
-# Session hijacking
-uv run python -m cli synthetic --scenario session_hijack --num-logins 300 --output-dir data
+# Numeric spike anomaly (transactions preset)
+uv run python -m cli synthetic --profile transactions --scenario numeric_spike --num-events 300 --output-dir data
 ```
 
 Each scenario injects a different type of attack. Compare how well the model detects each.
