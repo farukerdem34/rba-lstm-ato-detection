@@ -142,6 +142,14 @@ def test_train_and_evaluate_regression(tmp_path) -> None:
         },
         data_dir / "val.pt",
     )
+    torch.save(
+        {
+            "X_num": torch.tensor(rng.normal(size=(10, seq_len, n_num)), dtype=torch.float32),
+            "X_cat": torch.zeros((10, seq_len, n_cat), dtype=torch.long),
+            "y": torch.zeros(10, dtype=torch.float32),
+        },
+        data_dir / "test.pt",
+    )
     meta = {
         "seq_len": seq_len,
         "num_cols": ["f0", "f1", "f2"],
@@ -178,3 +186,10 @@ def test_train_and_evaluate_regression(tmp_path) -> None:
     assert len(metrics["p_values"]) == len(test_errors)
     assert np.all((metrics["normalized_scores"] >= 0.0) & (metrics["normalized_scores"] <= 100.0))
     assert metrics["normalized_scores"][-1] > metrics["normalized_scores"][0]
+
+    from core.evaluate import compute_test_errors
+
+    bundle = compute_test_errors(str(data_dir), str(model_dir), scoring_mode="mse")
+    assert bundle["val_feat_log_mean"] is not None
+    assert bundle["val_feat_log_std"] is not None
+    assert bundle["val_feat_log_mean"].shape == (n_num,)

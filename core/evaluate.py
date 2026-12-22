@@ -136,15 +136,23 @@ def compute_test_errors(
     test_last_sq_errors = np.concatenate(last_sq_errors_list, axis=0).astype(np.float64)
     test_last_inputs = np.concatenate(last_inputs_list, axis=0).astype(np.float64)
 
+    val_feat_log_mean: np.ndarray | None = None
+    val_feat_log_std: np.ndarray | None = None
+    if has_maha_stats:
+        with np.load(stats_path) as stats:
+            if "val_feat_log_mean" in stats and "val_feat_log_std" in stats:
+                val_feat_log_mean = stats["val_feat_log_mean"].astype(np.float64)
+                val_feat_log_std = stats["val_feat_log_std"].astype(np.float64)
+            if mode == "mahalanobis":
+                mu = stats["mu"].astype(np.float64)
+                precision = stats["precision"].astype(np.float64)
+                val_errors = stats["val_mahalanobis"].astype(np.float64)
+
     if mode == "mahalanobis":
         if not has_maha_stats:
             raise FileNotFoundError(
                 f"Mahalanobis stats file '{stats_path}' not found; retrain or use scoring_mode='mse'."
             )
-        with np.load(stats_path) as stats:
-            mu = stats["mu"].astype(np.float64)
-            precision = stats["precision"].astype(np.float64)
-            val_errors = stats["val_mahalanobis"].astype(np.float64)
         diff = test_last_residuals - mu
         test_errors = np.maximum(np.einsum("ij,jk,ik->i", diff, precision, diff), 0.0)
     else:
@@ -161,6 +169,8 @@ def compute_test_errors(
         "test_last_inputs": test_last_inputs,
         "scoring_mode": mode,
         "has_mahalanobis_stats": has_maha_stats,
+        "val_feat_log_mean": val_feat_log_mean,
+        "val_feat_log_std": val_feat_log_std,
         "y_test": test_data["y"].numpy().astype(int),
         "meta": meta,
         "model_config": mcfg,
