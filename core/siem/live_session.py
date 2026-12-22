@@ -36,7 +36,7 @@ def _remove_sqlite_files(db_path: str | Path) -> None:
             candidate.unlink()
 
 
-def _parse_env_file(path: str | Path) -> dict[str, str]:
+def parse_env_file(path: str | Path) -> dict[str, str]:
     env_path = Path(path)
     if not env_path.is_file():
         raise FileNotFoundError(f"Env file not found: {env_path}")
@@ -60,6 +60,9 @@ def _parse_env_file(path: str | Path) -> dict[str, str]:
 
         values[key] = _VAR_RE.sub(_replace, val)
     return values
+
+
+_parse_env_file = parse_env_file
 
 
 def _lookup_env(env_map: dict[str, str], *keys: str) -> str | None:

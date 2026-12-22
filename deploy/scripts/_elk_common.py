@@ -6,7 +6,6 @@ import argparse
 import base64
 import json
 import os
-import re
 import ssl
 import sys
 import urllib.error
@@ -18,7 +17,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_DIR = REPO_ROOT / "deploy"
-_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def ensure_repo_on_path() -> None:
@@ -29,30 +27,11 @@ def ensure_repo_on_path() -> None:
 
 
 def load_env_file(path: str | Path) -> dict[str, str]:
-    """Parse KEY=VALUE pairs from a .env file, expanding simple ${VAR} references."""
-    env_path = Path(path)
-    if not env_path.is_file():
-        raise FileNotFoundError(f"Env file not found: {env_path}")
+    """Parse KEY=VALUE pairs from a .env file, reusing core.siem.live_session.parse_env_file."""
+    ensure_repo_on_path()
+    from core.siem.live_session import parse_env_file
 
-    values: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        key, raw_val = line.split("=", 1)
-        key = key.strip()
-        val = raw_val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-
-        def _replace(match: re.Match[str]) -> str:
-            var_name = match.group(1)
-            return values.get(var_name) or os.environ.get(var_name, "")
-
-        values[key] = _VAR_RE.sub(_replace, val)
-    return values
+    return parse_env_file(path)
 
 
 @dataclass(frozen=True)
@@ -167,14 +146,19 @@ def resolve_connection(args: argparse.Namespace) -> ELKConnection:
 
 def build_es_client(conn: ELKConnection) -> Any:
     """Create a lazy-imported Elasticsearch client from an ELKConnection."""
-    from elasticsearch import Elasticsearch
+    ensure_repo_on_path()
+    from core.siem.config import ElasticConfig
+    from core.siem.live_session import build_elasticsearch_client
 
-    kwargs: dict[str, Any] = {"verify_certs": conn.verify_certs}
-    if conn.api_key:
-        kwargs["api_key"] = conn.api_key
-    elif conn.password:
-        kwargs["basic_auth"] = (conn.username or "elastic", conn.password)
-    return Elasticsearch(conn.es_url, **kwargs)
+    return build_elasticsearch_client(
+        ElasticConfig(
+            url=conn.es_url,
+            api_key=conn.api_key,
+            username=conn.username,
+            password=conn.password,
+            verify_certs=conn.verify_certs,
+        )
+    )
 
 
 def _encode_multipart_file(field_name: str, file_path: Path) -> tuple[bytes, str]:

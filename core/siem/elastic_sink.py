@@ -65,16 +65,18 @@ class ElasticsearchAlertSink:
             self._client = client
             self._owns_client = False
         else:
-            from elasticsearch import Elasticsearch  # lazy: elastic extra
-            from core.siem.live_session import normalize_api_key
+            from core.siem.config import ElasticConfig
+            from core.siem.live_session import build_elasticsearch_client
 
-            kwargs: dict[str, Any] = {"verify_certs": verify_certs}
-            norm_key = normalize_api_key(api_key)
-            if norm_key:
-                kwargs["api_key"] = norm_key
-            elif username and password:
-                kwargs["basic_auth"] = (username, password)
-            self._client = Elasticsearch(es_url or "http://localhost:9200", **kwargs)
+            self._client = build_elasticsearch_client(
+                ElasticConfig(
+                    url=es_url or "http://localhost:9200",
+                    api_key=api_key,
+                    username=username,
+                    password=password,
+                    verify_certs=verify_certs,
+                )
+            )
             self._owns_client = True
 
         self._lock = threading.Lock()
