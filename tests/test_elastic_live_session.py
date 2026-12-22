@@ -328,3 +328,108 @@ def test_format_elasticsearch_error_includes_additional_credentials_detail() -> 
     msg = format_elasticsearch_error(detailed)
     assert "AuthenticationException(401, 'security_exception')" in msg
     assert "API key: unable to find apikey with id abc123" in msg
+
+
+def test_generate_synthetic_entity_without_saving_parquet(tmp_path: Path) -> None:
+    from core.synthetic import generate_synthetic_entity
+
+    prof = ecs_auth_profile()
+    df, out_path, sdv_rep = generate_synthetic_entity(
+        prof,
+        num_events=45,
+        scenario="impossible_travel",
+        entity_id="synth_mem_01",
+        seed=7,
+        output_dir=str(tmp_path),
+        synthesizer="heuristic",
+        save_parquet=False,
+    )
+    assert df.height >= 25
+    assert out_path == ""
+    assert sdv_rep is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_seed_synthetic_entity_to_source_uses_synthetic_module(tmp_path: Path) -> None:
+    fake = _FakeESClient()
+    cfg = WorkerConfig(
+        elastic=ElasticConfig(
+            source_index="rba-lstm-demo-auth",
+            alert_index="rba-lstm-alerts",
+            batch_size=50,
+        ),
+        state=StateConfig(db_path=str(tmp_path / "state.db")),
+        detector=DetectorConfig(seq_len=4, warmup_events=10, hidden_dim=8, num_layers=1),
+        api=ApiConfig(enabled=False),
+    )
+    session = LiveElasticSession(cfg, client=fake, ensure_template=True, reset_state=True)
+    try:
+        res = session.seed_synthetic_entity_to_source(
+            user_id="synth_es_01",
+            num_events=40,
+            scenario="brute_force_burst",
+            synthesizer="heuristic",
+            seed=99,
+            evaluate_sdv=False,
+            align_to_now=True,
+        )
+        assert res["indexed"] >= 25
+        assert res["user_id"] == "synth_es_01"
+        assert res["scenario"] == "brute_force_burst"
+        stored = fake.store["rba-lstm-demo-auth"]
+        assert len(stored) == res["indexed"]
+        last_ts = datetime.fromisoformat(stored[-1]["@timestamp"].replace("Z", "+00:00"))
+        assert abs((datetime.now(UTC) - last_ts).total_seconds()) < 10.0
+
+        poll_res = session.poll_once()
+        assert poll_res["processed"] == res["indexed"]
+        assert "synth_es_01" in session.active_users()
+    finally:
+        session.close()
+
+
+def test_index_dataframe_to_elasticsearch_chunks_and_maps_rba_profile() -> None:
+    from core.presets import rba_dataset_profile
+    from core.siem.live_session import index_dataframe_to_elasticsearch
+    from core.synthetic import generate_synthetic_entity
+
+    prof = rba_dataset_profile()
+    df, _, _ = generate_synthetic_entity(
+        prof,
+        num_events=45,
+        scenario="impossible_travel",
+        entity_id="rba_synth_01",
+        seed=13,
+        synthesizer="heuristic",
+        save_parquet=False,
+    )
+
+    class _CountingBulkClient(_FakeESClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bulk_calls = 0
+
+        def bulk(self, *, operations: list[dict[str, Any]], refresh: str | None = None) -> dict[str, Any]:
+            self.bulk_calls += 1
+            return super().bulk(operations=operations, refresh=refresh)
+
+    fake = _CountingBulkClient()
+    cfg = ElasticConfig(source_index="rba-lstm-rba-auth")
+    res = index_dataframe_to_elasticsearch(
+        df,
+        prof,
+        cfg,
+        entity_id="rba_synth_01",
+        align_to_now=True,
+        batch_size=15,
+        client=fake,
+    )
+    assert res["indexed"] == df.height
+    assert res["index"] == "rba-lstm-rba-auth"
+    assert res["entity_id"] == "rba_synth_01"
+    assert fake.bulk_calls >= 2
+    docs = fake.store["rba-lstm-rba-auth"]
+    assert len(docs) == df.height
+    assert docs[0]["event"]["category"] == ["authentication"]
+    last_ts = datetime.fromisoformat(docs[-1]["@timestamp"].replace("Z", "+00:00"))
+    assert abs((datetime.now(UTC) - last_ts).total_seconds()) < 10.0

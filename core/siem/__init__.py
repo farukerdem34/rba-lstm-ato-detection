@@ -22,6 +22,8 @@ from core.siem.engine import (
 from core.siem.live_session import (
     CompositeAlertSink,
     LiveElasticSession,
+    dataframe_to_event_records,
+    index_dataframe_to_elasticsearch,
     load_elastic_env_file,
     provision_elasticsearch_assets,
     test_elasticsearch_connection,
@@ -55,6 +57,8 @@ __all__ = [
     "StreamingDetector",
     "alerts_to_jsonl",
     "create_siem_session",
+    "dataframe_to_event_records",
+    "index_dataframe_to_elasticsearch",
     "load_elastic_env_file",
     "load_siem_meta",
     "parse_timestamp",

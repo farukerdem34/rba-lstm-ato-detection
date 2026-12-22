@@ -11,6 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import polars as pl
+
+from core.features.parsing import parse_timestamp_value
 from core.presets import ecs_auth_profile
 from core.schema import DatasetProfile
 from core.siem.adapters import AlertSink, AnomalyInjectorFactory, InMemorySink
@@ -277,6 +280,119 @@ def derive_write_index(index_pattern: str) -> str:
     return concrete.strip("-") or "rba-lstm-demo-auth"
 
 
+def dataframe_to_event_records(
+    df: pl.DataFrame,
+    profile: DatasetProfile,
+    *,
+    entity_id: str | None = None,
+    source: str = "synthetic",
+    align_to_now: bool = True,
+) -> list[EventRecord]:
+    """Convert a Polars DataFrame into ECS-ready ``EventRecord`` objects ordered by timestamp."""
+    if df.is_empty():
+        return []
+    sorted_df = df.sort(profile.timestamp_col) if profile.timestamp_col in df.columns else df
+    rows = sorted_df.to_dicts()
+    if align_to_now and profile.timestamp_col in sorted_df.columns:
+        parsed_ts = [
+            parse_timestamp_value(row[profile.timestamp_col], profile.timestamp_format)
+            for row in rows
+        ]
+        shift = datetime.now(UTC).replace(tzinfo=None) - parsed_ts[-1]
+        for row, ts in zip(rows, parsed_ts, strict=True):
+            row[profile.timestamp_col] = ts + shift
+    return [
+        EventRecord.from_row(row, profile, entity_id=entity_id, source=source)
+        for row in rows
+    ]
+
+
+def bulk_index_event_records(
+    client: Any,
+    events: Sequence[EventRecord],
+    *,
+    profile: DatasetProfile,
+    index: str,
+    batch_size: int = 500,
+) -> int:
+    """Bulk-index ``EventRecord`` objects into Elasticsearch in chunks as strict ECS JSON."""
+    if not events:
+        return 0
+    target_index = index.strip()
+    op_name = "create" if target_index.startswith("logs-") else "index"
+    chunk_size = max(1, int(batch_size))
+    total = len(events)
+
+    for start in range(0, total, chunk_size):
+        chunk = events[start : start + chunk_size]
+        ops: list[dict[str, Any]] = []
+        for ev in chunk:
+            doc = ev.to_ecs_dict(profile=profile)
+            ops.append({op_name: {"_index": target_index, "_id": str(ev.event_id)}})
+            ops.append(doc)
+        is_last = start + chunk_size >= total
+        resp = client.bulk(operations=ops, refresh="wait_for" if is_last else None)
+        if resp.get("errors"):
+            items = resp.get("items", [])
+            failed = sum(
+                1
+                for item in items
+                if int(next(iter(item.values())).get("status", 200)) >= 300
+            )
+            if failed:
+                first_err = next(
+                    (
+                        next(iter(item.values())).get("error")
+                        for item in items
+                        if int(next(iter(item.values())).get("status", 200)) >= 300
+                    ),
+                    "unknown bulk error",
+                )
+                raise RuntimeError(f"Bulk inject failed for {failed}/{len(chunk)} event(s): {first_err}")
+    return total
+
+
+def index_dataframe_to_elasticsearch(
+    df: pl.DataFrame,
+    profile: DatasetProfile,
+    cfg: ElasticConfig,
+    *,
+    target_index: str | None = None,
+    entity_id: str | None = None,
+    align_to_now: bool = True,
+    batch_size: int = 500,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Serialize a Polars DataFrame to ECS documents and bulk-index them into Elasticsearch."""
+    index = (target_index or derive_write_index(cfg.source_index)).strip()
+    records = dataframe_to_event_records(
+        df,
+        profile,
+        entity_id=entity_id,
+        source="synthetic",
+        align_to_now=align_to_now,
+    )
+    resolved_entity_id = entity_id or (records[0].entity_id if records else "")
+    if not records:
+        return {"indexed": 0, "index": index, "entity_id": resolved_entity_id}
+
+    owns_client = client is None
+    es = client if client is not None else build_elasticsearch_client(cfg)
+    try:
+        count = bulk_index_event_records(
+            es,
+            records,
+            profile=profile,
+            index=index,
+            batch_size=batch_size,
+        )
+        return {"indexed": count, "index": index, "entity_id": resolved_entity_id}
+    finally:
+        if owns_client and hasattr(es, "close"):
+            with contextlib.suppress(Exception):
+                es.close()
+
+
 class LiveElasticSession:
     """Interactive live Elasticsearch SIEM session wrapping ``SIEMWorker`` and UI state."""
 
@@ -401,32 +517,61 @@ class LiveElasticSession:
         if not events:
             return 0
         index = (target_index or derive_write_index(self.config.elastic.source_index)).strip()
-        op_name = "create" if index.startswith("logs-") else "index"
-        ops: list[dict[str, Any]] = []
-        for ev in events:
-            doc = ev.to_ecs_dict(profile=self.profile)
-            ops.append({op_name: {"_index": index, "_id": str(ev.event_id)}})
-            ops.append(doc)
+        return bulk_index_event_records(
+            self._client,
+            events,
+            profile=self.profile,
+            index=index,
+            batch_size=max(200, int(self.config.elastic.batch_size)),
+        )
 
-        resp = self._client.bulk(operations=ops, refresh="wait_for")
-        if resp.get("errors"):
-            items = resp.get("items", [])
-            failed = sum(
-                1
-                for item in items
-                if int(next(iter(item.values())).get("status", 200)) >= 300
-            )
-            if failed:
-                first_err = next(
-                    (
-                        next(iter(item.values())).get("error")
-                        for item in items
-                        if int(next(iter(item.values())).get("status", 200)) >= 300
-                    ),
-                    "unknown bulk error",
-                )
-                raise RuntimeError(f"Bulk inject failed for {failed}/{len(events)} event(s): {first_err}")
-        return len(events)
+    def seed_synthetic_entity_to_source(
+        self,
+        user_id: str = "demo_user_00",
+        num_events: int = 60,
+        scenario: str | None = None,
+        synthesizer: str = "heuristic",
+        seed: int = 42,
+        sdv_epochs: int = 30,
+        evaluate_sdv: bool = True,
+        align_to_now: bool = True,
+        target_index: str | None = None,
+    ) -> dict[str, Any]:
+        """Generate a synthetic entity via ``core.synthetic`` and bulk-index it into Elasticsearch."""
+        from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
+
+        avail = available_synthetic_scenarios(self.profile)
+        chosen_scenario = scenario or avail[0]
+        uid = (user_id or "demo_user_00").strip()
+        index = (target_index or derive_write_index(self.config.elastic.source_index)).strip()
+
+        df, _, sdv_report = generate_synthetic_entity(
+            self.profile,
+            num_events=int(num_events),
+            scenario=chosen_scenario,
+            entity_id=uid,
+            seed=int(seed),
+            synthesizer=synthesizer,
+            sdv_epochs=int(sdv_epochs),
+            evaluate_sdv=evaluate_sdv,
+            save_parquet=False,
+        )
+        records = dataframe_to_event_records(
+            df,
+            self.profile,
+            entity_id=uid,
+            source="synthetic",
+            align_to_now=align_to_now,
+        )
+        indexed = self.inject_events_to_source(records, target_index=index)
+        return {
+            "indexed": indexed,
+            "index": index,
+            "user_id": uid,
+            "scenario": chosen_scenario,
+            "synthesizer": synthesizer,
+            "sdv_report": sdv_report,
+        }
 
     def seed_demo_user_to_source(
         self,
@@ -436,57 +581,18 @@ class LiveElasticSession:
         seed: int = 42,
         target_index: str | None = None,
     ) -> int:
-        """Generate normal + attack ECS events for one user ending at UTC now and index them."""
-        import numpy as np
-
-        from core.synthetic import _generate_heuristic_normal_rows
-
-        base_start = datetime(2025, 1, 15, 9, 0, 0, tzinfo=UTC)
-        target_end = datetime.now(UTC)
-
-        probe_anom = AnomalyInjectorFactory.generate(
-            scenario,
-            profile=self.profile,
-            entity_id=user_id,
-            last_timestamp=base_start,
+        """Backward-compatible wrapper delegating to ``seed_synthetic_entity_to_source``."""
+        res = self.seed_synthetic_entity_to_source(
+            user_id=user_id,
+            num_events=num_events,
+            scenario=scenario,
+            synthesizer="heuristic",
+            seed=seed,
+            evaluate_sdv=False,
+            align_to_now=True,
+            target_index=target_index,
         )
-        n_anom = len(probe_anom)
-        n_normal = max(1, int(num_events) - n_anom)
-
-        rng = np.random.default_rng(int(seed))
-        normal_rows = _generate_heuristic_normal_rows(
-            self.profile,
-            n_normal,
-            entity_id=user_id,
-            rng=rng,
-            start_time=base_start,
-        )
-        normal_records = [EventRecord.from_row(row, self.profile, source="replay") for row in normal_rows]
-        last_normal = normal_records[-1]
-        anom_records = AnomalyInjectorFactory.generate(
-            scenario,
-            profile=self.profile,
-            entity_id=user_id,
-            last_timestamp=last_normal.timestamp,
-            baseline_fields=last_normal.fields,
-        )
-        all_records = [*normal_records, *anom_records]
-        if all_records:
-            shift = target_end - all_records[-1].timestamp
-            all_records = [
-                replace(
-                    rec,
-                    timestamp=rec.timestamp + shift,
-                    fields={
-                        **rec.fields,
-                        self.profile.timestamp_col: (rec.timestamp + shift).isoformat(),
-                    }
-                    if self.profile.timestamp_col in rec.fields
-                    else dict(rec.fields),
-                )
-                for rec in all_records
-            ]
-        return self.inject_events_to_source(all_records, target_index=target_index)
+        return int(res["indexed"])
 
     def submit_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
         """Apply closed-loop SOC feedback to a user's detector and update the matching in-memory alert."""
