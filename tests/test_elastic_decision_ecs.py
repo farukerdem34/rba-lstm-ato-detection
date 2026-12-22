@@ -237,12 +237,12 @@ def test_streaming_detector_propagates_suppression_fields() -> None:
 
     suppress_rule = CustomRuleSpec(
         rule_id="suppress_corp_ip",
-        name="Suppress Corp IP",
-        target_tier="ALLOW",
+        label="Suppress Corp IP",
+        tier="MFA",
         action="suppress",
-        conditions=[RuleCondition(field="is_private_ip", op="eq", value=1)],
+        conditions=(RuleCondition(feature="is_private_ip", op="==", value=1),),
     )
-    profile = replace(ecs_auth_profile(), rules=[suppress_rule])
+    profile = replace(ecs_auth_profile(), rules=(suppress_rule,))
     det = StreamingDetector.from_cold_start(
         profile=profile,
         seq_len=3,
