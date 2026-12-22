@@ -218,3 +218,13 @@ def test_monitoring_normalized_score_cp_snapshot_skip_rule_and_scaler_floor() ->
         a = det_skip.score_event(_make_event("u1", t0 + timedelta(minutes=i), country="US", event_id=f"s-{i}"))
     assert a.phase == "MONITORING"
     assert a.model_updated is False
+
+
+def test_population_sketch_expires_stale_failures() -> None:
+    tracker = PopulationSketchTracker(window_sec=3600.0)
+    t0 = 1_700_000_000.0
+    for i in range(4):
+        tracker.update(ip="198.51.100.77", asn="64512", user_id=f"u{i}", failed=True, timestamp_sec=t0 + i * 10)
+    assert tracker.query_ip("198.51.100.77", timestamp_sec=t0 + 60)["distinct_failed_users"] == 4
+    # After > 1 hour, those failures expire
+    assert tracker.query_ip("198.51.100.77", timestamp_sec=t0 + 4000)["distinct_failed_users"] == 0

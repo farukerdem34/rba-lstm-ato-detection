@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -433,48 +434,74 @@ class PopulationSketchTracker:
         cms_width: int = 2048,
         max_tracked_keys: int = 4096,
         max_users_per_key: int = 256,
+        window_sec: float = 3600.0,
     ) -> None:
         self.cms_depth = int(cms_depth)
         self.cms_width = int(cms_width)
         self.max_tracked_keys = int(max_tracked_keys)
         self.max_users_per_key = int(max_users_per_key)
+        self.window_sec = max(1.0, float(window_sec))
         self._lock = threading.Lock()
 
         self._ip_cms = _CountMinSketch(self.cms_depth, self.cms_width)
         self._asn_cms = _CountMinSketch(self.cms_depth, self.cms_width)
-        self._ip_users: OrderedDict[str, set[str]] = OrderedDict()
-        self._ip_failed_users: OrderedDict[str, set[str]] = OrderedDict()
-        self._asn_users: OrderedDict[str, set[str]] = OrderedDict()
+        self._ip_users: OrderedDict[str, dict[str, float]] = OrderedDict()
+        self._ip_failed_users: OrderedDict[str, dict[str, float]] = OrderedDict()
+        self._asn_users: OrderedDict[str, dict[str, float]] = OrderedDict()
 
-    def _add_distinct(self, store: OrderedDict[str, set[str]], key: str, user_id: str) -> None:
+    def _prune_expired(self, store: OrderedDict[str, dict[str, float]], key: str, now_sec: float) -> dict[str, float]:
+        users = store.get(key)
+        if not users:
+            return {}
+        cutoff = now_sec - self.window_sec
+        expired = [u for u, ts in users.items() if ts < cutoff]
+        for u in expired:
+            del users[u]
+        if not users:
+            del store[key]
+            return {}
+        return users
+
+    def _add_distinct(
+        self,
+        store: OrderedDict[str, dict[str, float]],
+        key: str,
+        user_id: str,
+        now_sec: float,
+    ) -> None:
         if key in store:
             store.move_to_end(key)
-            s = store[key]
+            users = self._prune_expired(store, key, now_sec)
+            if not users:
+                users = {}
+                store[key] = users
         else:
-            s = set()
-            store[key] = s
+            users = {}
+            store[key] = users
             while len(store) > self.max_tracked_keys:
                 store.popitem(last=False)
-        if len(s) < self.max_users_per_key:
-            s.add(user_id)
+        if user_id in users or len(users) < self.max_users_per_key:
+            users[user_id] = now_sec
 
-    def query_ip(self, ip: str | None) -> dict[str, int]:
+    def query_ip(self, ip: str | None, *, timestamp_sec: float | None = None) -> dict[str, int]:
         if not ip:
             return {"total_count": 0, "distinct_users": 0, "distinct_failed_users": 0}
+        now_sec = time.time() if timestamp_sec is None else float(timestamp_sec)
         with self._lock:
             return {
                 "total_count": self._ip_cms.query(ip),
-                "distinct_users": len(self._ip_users.get(ip, ())),
-                "distinct_failed_users": len(self._ip_failed_users.get(ip, ())),
+                "distinct_users": len(self._prune_expired(self._ip_users, ip, now_sec)),
+                "distinct_failed_users": len(self._prune_expired(self._ip_failed_users, ip, now_sec)),
             }
 
-    def query_asn(self, asn: str | None) -> dict[str, int]:
+    def query_asn(self, asn: str | None, *, timestamp_sec: float | None = None) -> dict[str, int]:
         if not asn:
             return {"total_count": 0, "distinct_users": 0}
+        now_sec = time.time() if timestamp_sec is None else float(timestamp_sec)
         with self._lock:
             return {
                 "total_count": self._asn_cms.query(asn),
-                "distinct_users": len(self._asn_users.get(asn, ())),
+                "distinct_users": len(self._prune_expired(self._asn_users, asn, now_sec)),
             }
 
     def update(
@@ -484,14 +511,16 @@ class PopulationSketchTracker:
         asn: str | None,
         user_id: str,
         failed: bool = False,
+        timestamp_sec: float | None = None,
     ) -> None:
         uid = str(user_id)
+        now_sec = time.time() if timestamp_sec is None else float(timestamp_sec)
         with self._lock:
             if ip:
                 self._ip_cms.add(ip)
-                self._add_distinct(self._ip_users, ip, uid)
+                self._add_distinct(self._ip_users, ip, uid, now_sec)
                 if failed:
-                    self._add_distinct(self._ip_failed_users, ip, uid)
+                    self._add_distinct(self._ip_failed_users, ip, uid, now_sec)
             if asn:
                 self._asn_cms.add(asn)
-                self._add_distinct(self._asn_users, asn, uid)
+                self._add_distinct(self._asn_users, asn, uid, now_sec)

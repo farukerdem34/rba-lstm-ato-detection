@@ -14,7 +14,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from core.siem.detector import StreamingDetector
@@ -146,8 +146,21 @@ class DetectorManager:
         asn = event.fields.get("ASN") or event.fields.get("asn")
         ip_str = None if ip is None else str(ip)
         asn_str = None if asn is None else str(asn)
-        ip_stats = self.population_tracker.query_ip(ip_str) if self.population_tracker is not None else None
-        asn_stats = self.population_tracker.query_asn(asn_str) if self.population_tracker is not None else None
+        ts_sec = (
+            event.timestamp.replace(tzinfo=UTC).timestamp()
+            if event.timestamp.tzinfo is None
+            else event.timestamp.astimezone(UTC).timestamp()
+        )
+        ip_stats = (
+            self.population_tracker.query_ip(ip_str, timestamp_sec=ts_sec)
+            if self.population_tracker is not None
+            else None
+        )
+        asn_stats = (
+            self.population_tracker.query_asn(asn_str, timestamp_sec=ts_sec)
+            if self.population_tracker is not None
+            else None
+        )
 
         while True:
             entry = self._acquire_entry(user_id)
@@ -179,7 +192,7 @@ class DetectorManager:
             if self.population_tracker is not None:
                 login_ok = event.fields.get("Login Successful", True)
                 failed = not bool(login_ok) if isinstance(login_ok, bool) else str(login_ok).lower() in ("false", "0", "no")
-                self.population_tracker.update(ip=ip_str, asn=asn_str, user_id=user_id, failed=failed)
+                self.population_tracker.update(ip=ip_str, asn=asn_str, user_id=user_id, failed=failed, timestamp_sec=ts_sec)
             with self._registry_lock:
                 self._total_events += 1
             return alert
