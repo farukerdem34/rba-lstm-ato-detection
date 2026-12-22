@@ -47,19 +47,6 @@ def _file_mtime(path: str) -> float:
 
 
 @st.cache_data(show_spinner=False)
-def _load_profile_cached(dataset_id: str, root_dir: str, mtime: float) -> dict[str, Any]:
-    _ = mtime
-    return PipelineManager(root_dir=root_dir).load_profile(dataset_id).to_dict()
-
-
-def load_dataset_profile(dataset_id: str, root_dir: str = DEFAULT_ARTIFACTS_ROOT) -> DatasetProfile:
-    from core.artifacts import dataset_profile_path
-
-    p_path = dataset_profile_path(dataset_id, root_dir)
-    return DatasetProfile.from_dict(_load_profile_cached(dataset_id, root_dir, _file_mtime(p_path)))
-
-
-@st.cache_data(show_spinner=False)
 def load_candidate_entities(
     dataset_id: str,
     root_dir: str = DEFAULT_ARTIFACTS_ROOT,
@@ -279,7 +266,6 @@ def compute_sigma_sweep(
 
 def clear_artifact_caches() -> None:
     for fn in (
-        _load_profile_cached,
         load_candidate_entities,
         _load_entity_parquet_cached,
         _load_engineered_features_cached,
@@ -304,7 +290,6 @@ __all__ = [
     "has_processed_artifacts",
     "has_siem_artifacts",
     "load_candidate_entities",
-    "load_dataset_profile",
     "load_engineered_features",
     "load_entity_parquet",
     "load_evaluation_bundle",

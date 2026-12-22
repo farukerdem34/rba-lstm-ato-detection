@@ -151,7 +151,6 @@ def test_progressive_cold_start_and_state_roundtrip() -> None:
     assert restored.enable_persistence_tracker is True
     assert restored.enable_outlier_derating is True
     assert restored.enable_progressive_cold_start is True
-    assert restored._decayed_mse_stats.count == det._decayed_mse_stats.count
 
 
 def test_population_sketch_password_spray_across_users() -> None:

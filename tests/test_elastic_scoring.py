@@ -13,7 +13,6 @@ from core.scoring import (
     FeatureEqualizer,
     OneOfNScoreModel,
     ScoreNormalizer,
-    aggregate_two_signal,
     piecewise_raw_score,
 )
 from core.train import train_model
@@ -76,20 +75,6 @@ def test_score_normalizer_non_saturation_and_cold_start() -> None:
     restored = ScoreNormalizer.from_dict(norm.to_dict())
     assert restored.n_seen == norm.n_seen
     assert np.isclose(restored.hist_max, norm.hist_max)
-
-
-def test_aggregate_two_signal_extreme_and_sidak() -> None:
-    # 1 extreme feature (-30) + 25 quiet features (-0.1)
-    row_extreme = np.full((1, 26), -0.1, dtype=np.float64)
-    row_extreme[0, 0] = -30.0
-    agg_ext = aggregate_two_signal(row_extreme)
-    assert agg_ext[0] < np.log(0.05)
-
-    # 1 feature with p=0.04 + 24 normal features (p=0.50): Sidak protects against false alarm
-    row_quiet = np.full((1, 25), np.log(0.50), dtype=np.float64)
-    row_quiet[0, 0] = np.log(0.04)
-    agg_quiet = aggregate_two_signal(row_quiet)
-    assert agg_quiet[0] == 0.0
 
 
 def test_feature_equalizer() -> None:

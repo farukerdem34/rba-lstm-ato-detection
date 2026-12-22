@@ -348,51 +348,6 @@ class ScoreNormalizer:
         return obj
 
 
-def aggregate_two_signal(
-    log_p_matrix: np.ndarray,
-    joint_weight: float = 0.5,
-    extreme_weight: float = 0.5,
-    max_extreme: int = 3,
-) -> np.ndarray:
-    """Log-space Joint + Sidak-corrected M-of-N Extreme probability aggregation.
-
-    Applies a p >= 0.05 significance gate (returns 0.0 log_p when gated).
-    """
-    lp = np.asarray(log_p_matrix, dtype=np.float64)
-    if lp.ndim == 1:
-        lp = lp[None, :]
-    n_samples, n_features = lp.shape
-    if n_features == 0:
-        return np.zeros(n_samples, dtype=np.float64)
-
-    lp = np.minimum(lp, 0.0)
-
-    # 1. Joint signal: Fisher's combined log-p
-    fisher_stat = -2.0 * np.sum(lp, axis=1)
-    log_p_joint = np.minimum(stats.chi2.logsf(fisher_stat, df=2 * n_features), 0.0)
-
-    # 2. Extreme signal: top-M smallest log-p with Sidak multiple-testing correction
-    m = min(max(1, int(max_extreme)), n_features)
-    sorted_lp = np.sort(lp, axis=1)[:, :m]
-    # Sidak: p_sidak = 1 - (1 - p)^N; in log space: log(N) + log_p for small p, exact via log1p/expm1
-    log1m_p = np.log1p(-np.exp(np.minimum(sorted_lp, -1e-15)))
-    # 1 - (1 - p)^N = -expm1(N * log(1 - p))
-    sidak_p = -np.expm1(n_features * log1m_p)
-    log_p_sidak = np.log(np.clip(sidak_p, 1e-300, 1.0))
-    # Combine top-M Sidak log-p values (Fisher on M)
-    extreme_stat = -2.0 * np.sum(log_p_sidak, axis=1)
-    log_p_extreme = np.minimum(stats.chi2.logsf(extreme_stat, df=2 * m), 0.0)
-
-    w_sum = max(joint_weight + extreme_weight, _EPS)
-    jw = joint_weight / w_sum
-    ew = extreme_weight / w_sum
-    combined = jw * log_p_joint + ew * log_p_extreme
-
-    # Significance gate: p >= 0.05 -> 0.0 (log_p = 0.0)
-    combined = np.where(combined >= _LOG_005, 0.0, combined)
-    return combined
-
-
 @dataclass
 class FeatureEqualizer:
     """Per-feature log-error moment equalizer with CV floor."""

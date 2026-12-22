@@ -577,27 +577,6 @@ class LiveElasticSession:
             "sdv_report": sdv_report,
         }
 
-    def seed_demo_user_to_source(
-        self,
-        user_id: str = "demo_user_00",
-        num_events: int = 35,
-        scenario: str = "impossible_travel",
-        seed: int = 42,
-        target_index: str | None = None,
-    ) -> int:
-        """Backward-compatible wrapper delegating to ``seed_synthetic_entity_to_source``."""
-        res = self.seed_synthetic_entity_to_source(
-            user_id=user_id,
-            num_events=num_events,
-            scenario=scenario,
-            synthesizer="heuristic",
-            seed=seed,
-            evaluate_sdv=False,
-            align_to_now=True,
-            target_index=target_index,
-        )
-        return int(res["indexed"])
-
     def submit_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
         """Apply closed-loop SOC feedback to a user's detector and update the matching in-memory alert."""
         uid = str(user_id)
