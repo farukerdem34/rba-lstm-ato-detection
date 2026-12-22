@@ -19,6 +19,13 @@ from core.siem.engine import (
     run_siem_simulation,
     summarize_siem_alerts,
 )
+from core.siem.live_session import (
+    CompositeAlertSink,
+    LiveElasticSession,
+    load_elastic_env_file,
+    provision_elasticsearch_assets,
+    test_elasticsearch_connection,
+)
 from core.siem.manager import DetectorManager
 from core.siem.schema import (
     ANALYST_TAGS,
@@ -33,11 +40,13 @@ __all__ = [
     "ANALYST_TAGS",
     "AlertSink",
     "AnomalyInjectorFactory",
+    "CompositeAlertSink",
     "DetectorManager",
     "EventRecord",
     "EventSource",
     "InMemorySink",
     "JsonlFileSink",
+    "LiveElasticSession",
     "ParquetReplaySource",
     "SIEMAlert",
     "SIEMSimulationEngine",
@@ -46,9 +55,12 @@ __all__ = [
     "StreamingDetector",
     "alerts_to_jsonl",
     "create_siem_session",
+    "load_elastic_env_file",
     "load_siem_meta",
     "parse_timestamp",
     "preprocess_siem_stream",
+    "provision_elasticsearch_assets",
     "run_siem_simulation",
     "summarize_siem_alerts",
+    "test_elasticsearch_connection",
 ]

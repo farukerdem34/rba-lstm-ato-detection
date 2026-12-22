@@ -66,10 +66,12 @@ class ElasticsearchAlertSink:
             self._owns_client = False
         else:
             from elasticsearch import Elasticsearch  # lazy: elastic extra
+            from core.siem.live_session import normalize_api_key
 
             kwargs: dict[str, Any] = {"verify_certs": verify_certs}
-            if api_key:
-                kwargs["api_key"] = api_key
+            norm_key = normalize_api_key(api_key)
+            if norm_key:
+                kwargs["api_key"] = norm_key
             elif username and password:
                 kwargs["basic_auth"] = (username, password)
             self._client = Elasticsearch(es_url or "http://localhost:9200", **kwargs)
