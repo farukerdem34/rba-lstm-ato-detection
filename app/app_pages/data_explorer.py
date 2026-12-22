@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from app.components.column_dnd import apply_column_dtype_assignments, render_column_dnd_board
+from app.components.siem_elastic import build_elastic_config, init_elastic_state
 from app.components.studio_preprocess import render_preprocess_card
 from app.utils.artifacts import (
     clear_artifact_caches,
@@ -44,6 +45,12 @@ from core.schema import (
     slugify_name,
 )
 from core.sdv_engine import SYNTHESIZER_CHOICES
+from core.siem import (
+    index_dataframe_to_elasticsearch,
+    load_elastic_env_file,
+    test_elasticsearch_connection,
+)
+from core.siem.live_session import format_elasticsearch_error
 from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
 
 root = st.session_state.artifacts_root
@@ -805,6 +812,7 @@ with st.container(border=True):
         )
         if synth_exp.open:
             with synth_exp:
+                init_elastic_state()
                 with st.form("synth_generate_form"):
                     sc1, sc2, sc3 = st.columns(3)
                     with sc1:
@@ -846,6 +854,11 @@ with st.container(border=True):
                             value=30,
                             help=TERMS["sdv_epochs"],
                         )
+                    s_push_es = st.checkbox(
+                        t("siem.es_push_after_generate"),
+                        value=False,
+                        key="de_synth_push_es",
+                    )
                     s_submit = st.form_submit_button(
                         t("explorer.synth_generate_btn"),
                         type="primary",
@@ -883,9 +896,198 @@ with st.container(border=True):
                                 f"SDV Quality: {sdv_rep['overall_quality_pct']:.1f}% · "
                                 f"Diagnostic: {sdv_rep['diagnostic_pct']:.1f}%"
                             )
-                        st.rerun()
+                        if s_push_es:
+                            try:
+                                es_cfg = build_elastic_config()
+                                with st.spinner(t("siem.es_sending_spinner")):
+                                    push_res = index_dataframe_to_elasticsearch(
+                                        df_s,
+                                        prof,
+                                        es_cfg,
+                                        entity_id=ws_target.entity_id,
+                                        align_to_now=bool(st.session_state.get("de_es_align_now", True)),
+                                    )
+                                st.success(
+                                    t(
+                                        "siem.es_send_success",
+                                        count=push_res["indexed"],
+                                        entity=ws_target.entity_id,
+                                        index=push_res["index"],
+                                    ),
+                                    icon=":material/check_circle:",
+                                )
+                            except Exception as es_exc:  # noqa: BLE001
+                                st.error(format_elasticsearch_error(es_exc), title=t("siem.es_send_err_title"))
+                        else:
+                            st.rerun()
                     except Exception as exc:  # noqa: BLE001
                         st.error(str(exc))
+
+                with st.expander(t("siem.es_direct_send_expander"), expanded=False):
+                    env_c1, env_c2 = st.columns([4, 1], vertical_alignment="bottom")
+                    with env_c1:
+                        st.text_input(
+                            t("siem.es_env_file_label"),
+                            placeholder="elastic/elastic-start-local/.env",
+                            key="es_env_file",
+                        )
+                    with env_c2:
+                        if st.button(
+                            t("siem.es_load_env_btn"),
+                            icon=":material/upload_file:",
+                            width="stretch",
+                            key="de_es_btn_load_env",
+                        ):
+                            env_path = (st.session_state.get("es_env_file") or "").strip()
+                            if not env_path:
+                                st.warning(t("siem.es_env_path_missing"))
+                            else:
+                                try:
+                                    loaded = load_elastic_env_file(env_path)
+                                    st.session_state["es_url"] = loaded["url"]
+                                    st.session_state["es_kibana_url"] = loaded["kibana_url"]
+                                    st.session_state["es_verify_certs"] = bool(loaded["verify_certs"])
+                                    st.session_state["es_source_index"] = loaded["source_index"]
+                                    st.session_state["es_alert_index"] = loaded["alert_index"]
+                                    if loaded.get("api_key"):
+                                        st.session_state["es_api_key"] = loaded["api_key"]
+                                        st.session_state["_es_saved_api_key"] = loaded["api_key"]
+                                        st.session_state["es_auth_mode"] = "api_key"
+                                    elif loaded.get("password"):
+                                        uname = loaded.get("username") or "elastic"
+                                        st.session_state["es_username"] = uname
+                                        st.session_state["es_password"] = loaded["password"]
+                                        st.session_state["_es_saved_username"] = uname
+                                        st.session_state["_es_saved_password"] = loaded["password"]
+                                        st.session_state["es_auth_mode"] = "basic"
+                                    else:
+                                        st.session_state["es_auth_mode"] = "none"
+                                    st.success(t("siem.es_env_loaded_ok", path=env_path), icon=":material/check_circle:")
+                                    st.rerun()
+                                except Exception as exc:  # noqa: BLE001
+                                    st.error(str(exc), title=t("siem.es_env_err_title"))
+
+                    de_u1, de_u2, de_u3 = st.columns([2, 1.6, 1.4])
+                    with de_u1:
+                        st.text_input("Elasticsearch URL", key="es_url", help=TERMS["siem_es_url"])
+                    with de_u2:
+                        st.text_input(
+                            t("siem.es_source_index_label"),
+                            key="es_source_index",
+                            help=TERMS["siem_es_source_index"],
+                        )
+                    with de_u3:
+                        st.segmented_control(
+                            t("siem.es_auth_mode_label"),
+                            options=["none", "basic", "api_key"],
+                            format_func=lambda m: {
+                                "none": t("siem.es_auth_none"),
+                                "basic": "Basic Auth",
+                                "api_key": "API Key",
+                            }[m],
+                            required=True,
+                            key="es_auth_mode",
+                        )
+
+                    de_auth = st.session_state.get("es_auth_mode", "none")
+                    if de_auth == "basic":
+                        if "es_username" not in st.session_state:
+                            st.session_state["es_username"] = st.session_state.get("_es_saved_username", "elastic")
+                        if "es_password" not in st.session_state:
+                            st.session_state["es_password"] = st.session_state.get("_es_saved_password", "")
+                        ac1, ac2 = st.columns(2)
+                        with ac1:
+                            st.text_input("Username", key="es_username")
+                        with ac2:
+                            st.text_input("Password", type="password", key="es_password")
+                        st.session_state["_es_saved_username"] = st.session_state.get("es_username", "elastic")
+                        st.session_state["_es_saved_password"] = st.session_state.get("es_password", "")
+                    elif de_auth == "api_key":
+                        if "es_api_key" not in st.session_state:
+                            st.session_state["es_api_key"] = st.session_state.get("_es_saved_api_key", "")
+                        st.text_input("API Key", type="password", key="es_api_key")
+                        st.session_state["_es_saved_api_key"] = st.session_state.get("es_api_key", "")
+
+                    de_opt1, de_opt2 = st.columns(2)
+                    with de_opt1:
+                        st.toggle(t("siem.es_verify_certs_label"), key="es_verify_certs")
+                    with de_opt2:
+                        de_align = st.toggle(
+                            t("siem.es_align_now_label"),
+                            value=True,
+                            key="de_es_align_now",
+                        )
+
+                    de_b1, de_b2 = st.columns(2)
+                    with de_b1:
+                        if st.button(
+                            t("siem.es_test_conn_btn"),
+                            icon=":material/network_check:",
+                            width="stretch",
+                            key="de_es_btn_test",
+                        ):
+                            try:
+                                es_cfg = build_elastic_config()
+                                with st.spinner(t("siem.es_testing_spinner")):
+                                    info = test_elasticsearch_connection(es_cfg)
+                                src_label = (
+                                    f"{info['source_doc_count']}"
+                                    if info["source_index_exists"]
+                                    else t("siem.es_index_missing")
+                                )
+                                alert_label = (
+                                    f"{info['alert_doc_count']}"
+                                    if info["alert_index_exists"]
+                                    else t("siem.es_index_missing")
+                                )
+                                st.success(
+                                    t(
+                                        "siem.es_test_conn_ok",
+                                        cluster=info["cluster_name"],
+                                        version=info["version"],
+                                        status=info["status"],
+                                        nodes=info["number_of_nodes"],
+                                        source_index=es_cfg.source_index,
+                                        source_count=src_label,
+                                        alert_index=es_cfg.alert_index,
+                                        alert_count=alert_label,
+                                    ),
+                                    icon=":material/check_circle:",
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                st.error(format_elasticsearch_error(exc), title=t("siem.es_test_conn_err"))
+                    with de_b2:
+                        if st.button(
+                            t("siem.es_send_active_btn"),
+                            type="primary",
+                            icon=":material/send:",
+                            width="stretch",
+                            disabled=(not wf["entity_ready"] or wf["workspace"] is None),
+                            key="de_es_btn_send_active",
+                        ):
+                            assert wf["workspace"] is not None
+                            try:
+                                es_cfg = build_elastic_config()
+                                active_df = load_entity_parquet(wf["workspace"].events_path)
+                                with st.spinner(t("siem.es_sending_spinner")):
+                                    push_res = index_dataframe_to_elasticsearch(
+                                        active_df,
+                                        prof,
+                                        es_cfg,
+                                        entity_id=wf["workspace"].entity_id,
+                                        align_to_now=bool(de_align),
+                                    )
+                                st.success(
+                                    t(
+                                        "siem.es_send_success",
+                                        count=push_res["indexed"],
+                                        entity=wf["workspace"].entity_id,
+                                        index=push_res["index"],
+                                    ),
+                                    icon=":material/check_circle:",
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                st.error(format_elasticsearch_error(exc), title=t("siem.es_send_err_title"))
 
         # Preprocess card once an entity Parquet is available
         if wf["entity_ready"] and wf["workspace"] is not None:

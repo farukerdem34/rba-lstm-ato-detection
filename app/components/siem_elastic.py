@@ -14,6 +14,7 @@ from app.utils.glossary import TERMS
 from app.utils.i18n import t, translate_feature_reason, translate_rule_text
 from app.utils.ui import card_header, format_cli_command, render_cli_tip
 from core.presets import ecs_auth_profile
+from core.sdv_engine import SYNTHESIZER_CHOICES
 from core.siem import (
     ANALYST_TAGS,
     AnomalyInjectorFactory,
@@ -26,12 +27,14 @@ from core.siem import (
 )
 from core.siem.config import ApiConfig, DetectorConfig, ElasticConfig, StateConfig, WorkerConfig
 from core.siem.live_session import derive_write_index, format_elasticsearch_error
+from core.synthetic import available_synthetic_scenarios
 
 _DEFAULT_ENV_CANDIDATE = "elastic/elastic-start-local/.env"
 _DEFAULT_STATE_DB = "artifacts/rba_lstm_streamlit_es_state.db"
 
 
-def _init_es_state() -> None:
+def init_elastic_state() -> None:
+    """Initialize shared Elasticsearch connection session-state keys if absent."""
     default_env = _DEFAULT_ENV_CANDIDATE if Path(_DEFAULT_ENV_CANDIDATE).is_file() else ""
     defaults: dict[str, Any] = {
         "es_env_file": default_env,
@@ -69,7 +72,12 @@ def _init_es_state() -> None:
             st.session_state[key] = val
 
 
-def _build_elastic_config() -> ElasticConfig:
+def _init_es_state() -> None:
+    init_elastic_state()
+
+
+def build_elastic_config() -> ElasticConfig:
+    """Build an ``ElasticConfig`` from the shared Streamlit session state."""
     auth_mode = st.session_state.get("es_auth_mode", "none")
     raw_api_key = (
         st.session_state.get("es_api_key")
@@ -101,6 +109,10 @@ def _build_elastic_config() -> ElasticConfig:
         poll_interval_sec=float(st.session_state.get("es_poll_interval", 2.0)),
         min_alert_tier=str(st.session_state.get("es_min_tier", "ALLOW")),
     )
+
+
+def _build_elastic_config() -> ElasticConfig:
+    return build_elastic_config()
 
 
 def _build_worker_config() -> WorkerConfig:
@@ -544,7 +556,8 @@ def render_elastic_siem_workspace() -> None:
         active_uids = session.active_users()
         default_uid = active_uids[0] if active_uids else "demo_user_00"
 
-        ic1, ic2, ic3 = st.columns([2, 2, 1.5], vertical_alignment="bottom")
+        avail_synth_scens = available_synthetic_scenarios(profile)
+        ic1, ic2 = st.columns(2)
         with ic1:
             target_index = st.text_input(
                 t("siem.es_target_index_label"),
@@ -557,26 +570,102 @@ def render_elastic_siem_workspace() -> None:
                 value=default_uid,
                 key="es_inject_user_id",
             )
-        with ic3:
+
+        sc1, sc2, sc3, sc4 = st.columns([1.1, 1.4, 1.2, 0.9])
+        with sc1:
+            synth_num = st.number_input(
+                t("explorer.synth_num_events_label"),
+                min_value=30,
+                max_value=5000,
+                value=60,
+                key="es_synth_num_events",
+                help=TERMS["synth_num_events"],
+            )
+        with sc2:
+            synth_scen = st.selectbox(
+                t("explorer.synth_scenario_label"),
+                options=avail_synth_scens,
+                key="es_synth_scenario",
+                help=TERMS["ato_scenario"],
+            )
+        with sc3:
+            synth_model = st.selectbox(
+                t("explorer.synth_model_label"),
+                options=list(SYNTHESIZER_CHOICES),
+                key="es_synth_model",
+                help=TERMS["sdv_synthesizer"],
+            )
+        with sc4:
+            synth_seed = st.number_input(
+                "Seed",
+                min_value=0,
+                max_value=99999,
+                value=42,
+                key="es_synth_seed",
+                help=TERMS["seed"],
+            )
+
+        opt_c1, opt_c2, opt_c3 = st.columns([1, 1.2, 1.8], vertical_alignment="bottom")
+        with opt_c1:
+            synth_epochs = st.number_input(
+                "SDV epochs",
+                min_value=10,
+                max_value=200,
+                value=30,
+                disabled=(str(synth_model) == "heuristic"),
+                key="es_synth_epochs",
+                help=TERMS["sdv_epochs"],
+            )
+        with opt_c2:
+            synth_align = st.toggle(
+                t("siem.es_align_now_label"),
+                value=True,
+                key="es_synth_align_now",
+            )
+        with opt_c3:
             if st.button(
-                t("siem.es_seed_demo_btn"),
-                icon=":material/group_add:",
+                t("siem.es_seed_synth_btn"),
+                type="primary",
+                icon=":material/science:",
                 width="stretch",
-                key="es_btn_seed_demo",
+                key="es_btn_seed_synth",
             ):
                 try:
-                    n = session.seed_demo_user_to_source(
-                        user_id=(inject_user_id or "demo_user_00").strip(),
-                        num_events=35,
-                        scenario="impossible_travel",
-                        target_index=target_index.strip() or None,
+                    resolved_target = target_index.strip() or default_target
+                    uid = (inject_user_id or "demo_user_00").strip()
+                    with st.spinner(t("siem.es_seeding_synth_spinner", model=synth_model)):
+                        res = session.seed_synthetic_entity_to_source(
+                            user_id=uid,
+                            num_events=int(synth_num),
+                            scenario=str(synth_scen),
+                            synthesizer=str(synth_model),
+                            seed=int(synth_seed),
+                            sdv_epochs=int(synth_epochs),
+                            evaluate_sdv=(str(synth_model) != "heuristic"),
+                            align_to_now=bool(synth_align),
+                            target_index=resolved_target,
+                        )
+                    st.toast(
+                        t(
+                            "siem.es_seeded_synth_toast",
+                            count=res["indexed"],
+                            user_id=res["user_id"],
+                            model=res["synthesizer"],
+                            scenario=res["scenario"],
+                            index=res["index"],
+                        )
                     )
-                    st.toast(t("siem.es_seeded_toast", count=n, index=target_index.strip() or default_target))
+                    sdv_rep = res.get("sdv_report")
+                    if sdv_rep and "overall_quality_pct" in sdv_rep:
+                        st.caption(
+                            f"SDV Quality: {sdv_rep['overall_quality_pct']:.1f}% · "
+                            f"Diagnostic: {sdv_rep['diagnostic_pct']:.1f}%"
+                        )
                     if not is_streaming:
                         session.poll_once()
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
-                    st.error(str(exc))
+                    st.error(format_elasticsearch_error(exc))
 
         avail_scenarios = AnomalyInjectorFactory.available_scenarios(profile)
         with st.container(horizontal=True):
