@@ -1281,6 +1281,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },
+    { name = "pyyaml" },
     { name = "scikit-learn" },
     { name = "torch" },
 ]
@@ -1339,6 +1340,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'research'", specifier = ">=2.2.0" },
     { name = "polars", marker = "extra == 'research'", specifier = ">=1.20.0" },
     { name = "pyarrow", marker = "extra == 'research'", specifier = ">=18.0.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "rba-lstm", extras = ["research"], marker = "extra == 'app'" },
     { name = "rba-lstm", extras = ["research", "app", "plot", "elastic", "api"], marker = "extra == 'all'" },
     { name = "scikit-learn", specifier = ">=1.6.0" },
