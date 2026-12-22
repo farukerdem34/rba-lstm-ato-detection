@@ -20,6 +20,54 @@ Every step has a dedicated Python script under `deploy/scripts/`, plus a one-sho
 
 ---
 
+## Step 0: Start a Local Elasticsearch + Kibana Stack (Optional)
+
+If you do not already have an Elasticsearch + Kibana cluster running, you can spin one up locally using Docker and Elastic's `start-local` script.
+
+> **Prerequisite:** Docker must be installed and running on your machine.
+
+From the repository root:
+
+```bash
+mkdir -p elastic
+cd elastic
+curl -fsSL https://elastic.co/start-local | sh
+```
+
+This creates `elastic/elastic-start-local/` containing:
+- `docker-compose.yml` for a local single-node **Elasticsearch** (`http://localhost:9200`) and **Kibana** (`http://localhost:5601`).
+- `.env` with generated credentials (`ES_LOCAL_PASSWORD` and `ES_LOCAL_API_KEY`).
+
+Return to the repository root when it finishes:
+
+```bash
+cd ..
+```
+
+### Lifecycle Commands
+
+Run these from inside `elastic/elastic-start-local/`:
+
+```bash
+docker compose up -d       # Start the stack in the background
+docker compose stop        # Stop containers without deleting data
+docker compose down -v     # Stop and remove containers + data volumes
+```
+
+### Connect Your Local Stack to `rba_lstm`
+
+- **One-shot CLI demo:**
+  ```bash
+  uv run python deploy/scripts/run_elk_demo.py --env-file elastic/elastic-start-local/.env
+  ```
+- **Streamlit UI:**
+  ```bash
+  uv run streamlit run app/main.py
+  ```
+  Open **SIEM Simulation** → select **Use existing Elasticsearch** → click **Load from `.env`** (`elastic/elastic-start-local/.env` is auto-detected) → **Test Connection** → **Connect & Start Live Polling**.
+
+---
+
 ## Fast Path: One-Shot Demo
 
 Run all 4 steps in a single command:
