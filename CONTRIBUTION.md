@@ -233,16 +233,16 @@ New to the project? These contributions are beginner-friendly, well-scoped, and 
 | **Add a new synthetic scenario** | Python, basic ML concepts | `core/synthetic.py` — follow `impossible_travel` pattern |
 | **Improve a CLI help message** | argparse, Python | `cli/*.py` — `add_arguments()` functions |
 | **Create a benchmark script** | Python, timing | `core/benchmark.py` — add a new benchmark type |
-| **Enhance Streamlit chart** | Streamlit, matplotlib/plotly | `app/utils/charts.py` |
+| **Enhance Streamlit chart** | Streamlit, Apache ECharts | `app/utils/charts.py` |
 
 ### Advanced (3–5 days)
 
 | Task | Skills Needed | Where to Start |
 |------|--------------|----------------|
-| **Implement a new SIEM adapter** | Python, API design | `core/siem/adapters.py` — follow `ParquetReplaySource` pattern |
-| **Add Mahalanobis scoring mode** | PyTorch, statistics | `core/evaluate.py` — see [SUGGESTIONS.md](SUGGESTIONS.md) §1 |
-| **Per-feature explainability** | ML interpretability | `core/explain.py`, `core/evaluate.py` |
-| **Cold-start detection** | ML engineering | `core/preprocess.py`, `core/evaluate.py` |
+| **10K-user load & memory soak test (`P2.1`)** | Python, profiling, pytest | `core/siem/manager.py`, `core/benchmark.py` — see [docs/roadmap.md](docs/roadmap.md) |
+| **FastAPI auth / mTLS & DLQ (`P2.2`)** | FastAPI, security, JSON logging | `core/siem/api.py`, `core/siem/worker.py` — see [docs/roadmap.md](docs/roadmap.md) |
+| **Optional Redis `StateStore` / Kafka `EventSource` (`P2.3`)** | Python protocols, Redis/Kafka | `core/siem/state_store.py`, `core/siem/adapters.py` |
+| **Live Splunk `EventSource` / `AlertSink` (`P3.1`)** | Python, Splunk REST / HEC | `core/siem/adapters.py`, `core/siem/schema.py` |
 
 ### Finding Good First Issues on GitHub
 
