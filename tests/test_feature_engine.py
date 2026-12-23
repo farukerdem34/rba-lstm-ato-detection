@@ -260,3 +260,31 @@ def test_causal_stream_state_caps_categorical_counters() -> None:
     assert len(st._counts["ip"]) <= 1024
     assert len(st._dirichlet_counts["ip"]) <= 1024
     assert len(st._counts["ip_subnet_16"]) <= 1024
+
+
+def test_stream_mutate_false_matches_pending_and_distinct_counts() -> None:
+    base = datetime(2025, 3, 30, 0, 30, 0)
+    profile = DatasetProfile(
+        profile_id="shadow_parity",
+        name="Shadow Parity",
+        timestamp_col="ts",
+        entity_col=None,
+        label_col=None,
+        feature_packs=("temporal", "geo", "outcome", "categorical_novelty"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("ip", dtype="categorical", role="ip", track_novelty=True, distinct_24h=True),
+            ColumnSpec("country", dtype="categorical", role="country", track_novelty=True, distinct_24h=True),
+            ColumnSpec("ok", dtype="binary", role="outcome"),
+        ),
+    )
+    st = FeatureEngine(profile).create_stream_state()
+    st.update_and_extract({"ts": base, "ip": "1.2.3.4", "country": "US", "ok": 0}, timestamp=base, mutate=True)
+    snap = st.to_state_dict()
+    t2 = base + timedelta(minutes=10)
+    row2 = {"ts": t2, "ip": "5.6.7.8", "country": "DE", "ok": 1}
+    f_shadow, _ = st.update_and_extract(row2, timestamp=t2, mutate=False)
+    assert st.to_state_dict() == snap
+    f_live, _ = st.update_and_extract(row2, timestamp=t2, mutate=True)
+    for k in ("event_count_1h", "event_count_24h", "failed_count_1h", "failed_count_24h", "distinct_ip_24h", "distinct_country_24h"):
+        assert f_shadow[k] == f_live[k] == 1.0

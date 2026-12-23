@@ -346,7 +346,7 @@ def fit_and_sample_normal_events(
         "synthesizer": synth_key,
         "training_rows": len(train_df),
         "sampled_normal_rows": len(sampled),
-        "cag_constraints": constraint_labels,
+        "cag_constraints": [] if synth_key == "par" else constraint_labels,
     }
     if evaluate:
         report.update(_evaluate_sdv_reports(train_df, sampled, cols, metadata))

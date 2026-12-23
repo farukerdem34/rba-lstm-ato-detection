@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter, deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -15,13 +15,11 @@ if TYPE_CHECKING:
 
 from core.features.parsing import (
     AUTO_UA_RE,
-    IP_SUBNET_16_RE,
     LEGACY_OS_RE,
     clean_categorical_value,
     extract_browser_family,
     extract_ip_subnet,
     extract_os_family,
-    extract_prefix,
     is_private_ip_value,
     normalize_binary_series,
     normalize_binary_value,
@@ -454,6 +452,7 @@ class CausalStreamState:
             "profile": self.profile.to_dict(),
             "fail_window": self.fail_window,
             "fast_switch_sec": self.fast_switch_sec,
+            "max_tracked_categories": self.max_tracked_categories,
             "total_seen": self.total_seen,
             "prev_timestamp": self.prev_timestamp.isoformat() if self.prev_timestamp else None,
             "prev_cat_vals": dict(self.prev_cat_vals),
@@ -497,6 +496,7 @@ class CausalStreamState:
             resolved_plan,
             fail_window=int(data["fail_window"]),
             fast_switch_sec=int(data["fast_switch_sec"]),
+            max_tracked_categories=int(data.get("max_tracked_categories", 1024)),
         )
         st.total_seen = int(data["total_seen"])
         ts = data["prev_timestamp"]
@@ -632,8 +632,17 @@ class CausalStreamState:
             failed_count_1h = self._failed_1h
             failed_count_24h = self._failed_24h
         else:
-            w1 = [f for t_ev, f in self._window_1h if cutoff_1h <= t_ev < ts]
-            w24 = [f for t_ev, f, _ in self._window_24h if cutoff_24h <= t_ev < ts]
+            pending_in_1h = [
+                f for t_ev, f, _ in self._pending_events if cutoff_1h <= t_ev < ts
+            ]
+            pending_in_24h = [
+                (t_ev, f, vals) for t_ev, f, vals in self._pending_events if cutoff_24h <= t_ev < ts
+            ]
+            w1 = [f for t_ev, f in self._window_1h if cutoff_1h <= t_ev < ts] + pending_in_1h
+            w24_entries = [
+                (t_ev, f, vals) for t_ev, f, vals in self._window_24h if cutoff_24h <= t_ev < ts
+            ] + pending_in_24h
+            w24 = [f for _, f, _ in w24_entries]
             event_count_1h = len(w1)
             event_count_24h = len(w24)
             failed_count_1h = sum(w1)
@@ -645,7 +654,7 @@ class CausalStreamState:
         if plan.has_temporal:
             frac_hour = float(hour) + float(ts.minute) / 60.0
             tod_group = 1 if weekday >= 6 else 0
-            ts_sec_tod = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            ts_sec_tod = math.floor(ts.replace(tzinfo=UTC).timestamp() * 1000.0) / 1000.0
             hist_g = self._tod_hist[tod_group]
             if self._tod_last_ts[tod_group] is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
                 decay_tod = math.exp(
@@ -716,8 +725,8 @@ class CausalStreamState:
                     z = 0.0
                 features[f"causal_z_{key}"] = z
 
-                # Update Welford state AFTER scoring current event
-                if mutate:
+                # Update Welford state AFTER scoring current event (skip out-of-order events)
+                if mutate and (self.prev_timestamp is None or ts >= self.prev_timestamp):
                     eff_count += 1.0
                     w_new = w_decayed + 1.0
                     d1 = transformed - mean
@@ -814,11 +823,14 @@ class CausalStreamState:
 
             for idx, col in enumerate(plan.distinct_24h_cols):
                 key = plan.col_keys[col.name]
-                cnt = len(self._distinct_24h_counts[idx])
+                if mutate:
+                    cnt = len(self._distinct_24h_counts[idx])
+                else:
+                    cnt = len({vals[idx] for _, _, vals in w24_entries})
                 features[f"distinct_{key}_24h"] = float(cnt)
                 features[f"log_distinct_{key}_24h"] = math.log1p(cnt)
 
-            ts_sec_stream = math.floor(ts.timestamp() * 1000.0) / 1000.0
+            ts_sec_stream = math.floor(ts.replace(tzinfo=UTC).timestamp() * 1000.0) / 1000.0
             ln2 = math.log(2.0)
             for col in plan.novelty_cols:
                 key = plan.col_keys[col.name]

@@ -46,7 +46,9 @@ def list_candidate_entities(
     label_col = profile.label_col if (profile.label_col and profile.label_col in schema) else None
     if label_col is not None:
         lbl_dtype = schema[label_col]
-        if lbl_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64, pl.Float32, pl.Float64):
+        if lbl_dtype in (pl.Float32, pl.Float64):
+            aggs.append((pl.col(label_col).fill_nan(0).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count"))
+        elif lbl_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
             aggs.append((pl.col(label_col).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count"))
         else:
             aggs.append(
@@ -63,7 +65,9 @@ def list_candidate_entities(
     if outcome_spec is not None and outcome_spec.name in schema:
         oc = outcome_spec.name
         oc_dtype = schema[oc]
-        if oc_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.Float32, pl.Float64):
+        if oc_dtype in (pl.Float32, pl.Float64):
+            aggs.append((pl.col(oc).fill_nan(0).fill_null(0) != 0).cast(pl.Float64).mean().alias("outcome_rate"))
+        elif oc_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
             aggs.append((pl.col(oc).fill_null(0) != 0).cast(pl.Float64).mean().alias("outcome_rate"))
         else:
             aggs.append(

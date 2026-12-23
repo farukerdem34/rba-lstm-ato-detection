@@ -263,6 +263,9 @@ def _pick_preset_match(
     present_names = {c.name for c in present_specs}
     for extra in df.columns:
         if extra not in present_names:
+            if slugify_name(extra) in ("is_attack_ip", "attack_ip"):
+                present_specs.append(ColumnSpec(extra, dtype="ignore", role="attack_ip"))
+                continue
             series = df[extra]
             dtype = "numeric" if _is_numeric_dtype(series.dtype) else "categorical"
             present_specs.append(ColumnSpec(extra, dtype=dtype, track_novelty=(dtype == "categorical")))

@@ -17,15 +17,11 @@ AUTO_UA_REGEX = (
     r"(?i)(curl/|python-requests|python-urllib|wget|headless|phantomjs|"
     r"selenium|playwright|puppeteer|scrapy|go-http-client|httpie|libwww-perl)"
 )
-PRIVATE_IP_REGEX = r"^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)"
 NON_DIGIT_PREFIX_REGEX = r"^([^\d]+)"
-IP_SUBNET_16_REGEX = r"^(\d+\.\d+)"
 
 LEGACY_OS_RE = re.compile(LEGACY_OS_REGEX)
 AUTO_UA_RE = re.compile(AUTO_UA_REGEX)
-PRIVATE_IP_RE = re.compile(PRIVATE_IP_REGEX)
 NON_DIGIT_PREFIX_RE = re.compile(NON_DIGIT_PREFIX_REGEX)
-IP_SUBNET_16_RE = re.compile(IP_SUBNET_16_REGEX)
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _UA_BROWSER_RE = re.compile(
