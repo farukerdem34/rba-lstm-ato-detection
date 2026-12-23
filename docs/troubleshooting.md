@@ -461,6 +461,59 @@ AuthenticationException: security_exception
 
 ---
 
+## Clean Reset / Fresh Start (Same Machine)
+
+Reset only the layer you need from the repository root:
+
+### 1. Artifacts, Synthetic Data & SQLite State/Cursor DBs
+
+Remove trained models, `PipelineManager` workspaces, synthetic Parquet files, and local SQLite state/cursor databases (`.db`, `-wal`, `-shm`):
+
+```bash
+rm -rf artifacts/ data/
+```
+
+To reset only the demo state/cursor DB without deleting other artifacts:
+
+```bash
+uv run python deploy/scripts/run_demo_detection.py --reset-state
+```
+
+*(Note: `run_elk_demo.py` resets the demo state DB by default unless `--keep-state` is passed.)*
+
+### 2. Elasticsearch, Kibana & Sidecar Docker Volumes
+
+- **Root `docker-compose.yml`:**
+  ```bash
+  docker compose down -v
+  ```
+- **`elastic-start-local` stack:**
+  ```bash
+  cd elastic/elastic-start-local && docker compose down -v
+  cd ../..
+  # Optional: remove elastic/ to regenerate .env credentials from scratch
+  rm -rf elastic/
+  ```
+  To recreate the local ELK stack afterward, see [ELK Quickstart — Step 0](elk-quickstart.md#step-0-start-a-local-elasticsearch--kibana-stack-optional).
+
+### 3. Python Virtual Environment & Caches (Full Factory Reset)
+
+```bash
+rm -rf .venv .pytest_cache
+uv cache clean                 # optional: also clear uv's download cache
+uv sync --all-extras           # or sidecar-only: uv sync --extra elastic --extra api
+```
+
+### 4. Verify the Clean Setup
+
+```bash
+uv run pytest -q
+# If using local ELK:
+uv run python deploy/scripts/run_elk_demo.py --env-file elastic/elastic-start-local/.env
+```
+
+---
+
 ## General Tips
 
 ### Enable Verbose Logging

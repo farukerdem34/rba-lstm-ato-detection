@@ -431,6 +431,8 @@ uv run python -m cli synthetic ...
 
 See [Troubleshooting](troubleshooting.md) for more issues and solutions.
 
+Need a clean slate on the same machine? See [Clean Reset / Fresh Start](troubleshooting.md#clean-reset--fresh-start-same-machine).
+
 ---
 
 ## What's Next?
