@@ -95,6 +95,29 @@ uv run python -m cli extract --entity-id 7470558100220665624 --output-dir data
 
 > **Never commit raw data or generated artifacts.** `data/`, `artifacts/`, `*.csv`, and `*.zip` are intentionally ignored in `.gitignore`.
 
+### AI Coding Agents & MCP Setup
+
+This repository ships agent guidelines in [`.agents/AGENTS.md`](.agents/AGENTS.md) and bundled skills under `.agents/skills/` (symlinked from `.claude/skills/`).
+
+To let AI coding agents query the local code knowledge graph instead of brute-force grep/glob, install **[`codebase-memory-mcp`](https://github.com/DeusData/codebase-memory-mcp)**:
+
+```bash
+# macOS / Linux (recommended)
+curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh | bash
+
+# Alternative (cross-platform PyPI wrapper)
+pip install codebase-memory-mcp
+```
+
+For Windows or manual binaries, download the archive for your platform from the [GitHub Releases](https://github.com/DeusData/codebase-memory-mcp/releases) page.
+
+After installation:
+
+1. Restart your IDE or coding agent so it loads the registered MCP server.
+2. On first use, run `index_repository` on the repository root (project name: `rba_lstm`).
+
+> **Skills note:** `ponytail` is already bundled in `.agents/skills/`. The `atomic-commits` skill referenced in `.agents/AGENTS.md` should be installed in your agent environment if you use it; otherwise follow the commit guidelines in Section 8 below.
+
 ---
 
 ## 2. Project Structure & Dependency Boundaries
