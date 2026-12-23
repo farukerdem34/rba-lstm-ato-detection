@@ -33,21 +33,85 @@ def test_kibana_detection_rule_and_dashboard_ndjson() -> None:
     assert "rba-lstm-alerts*" in rule["index"]
 
     lines = [ln for ln in (ROOT / "deploy" / "kibana" / "dashboard.ndjson").read_text("utf-8").splitlines() if ln.strip()]
-    assert len(lines) == 3
+    assert len(lines) == 4
     by_id = {}
     for ln in lines:
         obj = json.loads(ln)
         assert "id" in obj and "type" in obj
         by_id[obj["id"]] = obj
 
-    # Referential integrity: dashboard -> search -> index-pattern
-    dash_ref = by_id["rba-lstm-soc-overview"]["references"][0]
+    assert "rba-lstm-source-auth-dataview" in by_id
+    assert by_id["rba-lstm-source-auth-dataview"]["type"] == "index-pattern"
+
+    # event.id URL field formatter on alerts data view & column in Discover search
+    fmt_map = json.loads(by_id["rba-lstm-alerts-dataview"]["attributes"]["fieldFormatMap"])
+    assert fmt_map["event.id"]["id"] == "url"
+    assert "rba-lstm-source-auth-dataview" in fmt_map["event.id"]["params"]["urlTemplate"]
+    assert "event.id" in by_id["rba-lstm-alerts-search"]["attributes"]["columns"]
+
+    # Referential integrity: every reference resolves to an existing object with matching type
+    for obj in by_id.values():
+        for ref in obj.get("references", []):
+            assert ref["id"] in by_id, f"Broken reference {ref} in {obj['id']}"
+            assert by_id[ref["id"]]["type"] == ref["type"], f"Type mismatch for {ref} in {obj['id']}"
+
+    dash = by_id["rba-lstm-soc-overview"]
+    dash_ref = dash["references"][0]
     assert dash_ref["type"] == "search"
-    assert dash_ref["id"] in by_id and by_id[dash_ref["id"]]["type"] == "search"
+    assert dash_ref["id"] == "rba-lstm-alerts-search"
 
     search_ref = by_id[dash_ref["id"]]["references"][0]
     assert search_ref["type"] == "index-pattern"
-    assert search_ref["id"] in by_id and by_id[search_ref["id"]]["type"] == "index-pattern"
+    assert search_ref["id"] == "rba-lstm-alerts-dataview"
+
+    # Dashboard panels: 14 inline Lens + 1 Discover search, valid 48-col grid with no overlaps
+    panels = json.loads(dash["attributes"]["panelsJSON"])
+    assert len(panels) == 15
+    lens_panels = [p for p in panels if p["type"] == "lens"]
+    search_panels = [p for p in panels if p["type"] == "search"]
+    assert len(lens_panels) == 14
+    assert len(search_panels) == 1
+    assert search_panels[0]["gridData"]["y"] == max(p["gridData"]["y"] for p in panels)
+
+    ref_names = {r["name"] for r in dash["references"]}
+    drilldown_panels = {}
+    for p in lens_panels:
+        state = p["embeddableConfig"]["attributes"]["state"]
+        assert 'not anomaly_engine.result_type : "bucket"' in state["query"]["query"]
+        layers = state["datasourceStates"]["formBased"]["layers"]
+        assert len(layers) == 1
+        layer_id = next(iter(layers))
+        assert f"{p['panelIndex']}:indexpattern-datasource-layer-{layer_id}" in ref_names
+        evs = p["embeddableConfig"].get("enhancements", {}).get("dynamicActions", {}).get("events", [])
+        if evs:
+            drilldown_panels[p["panelIndex"]] = evs
+
+    assert set(drilldown_panels) == {
+        "trend-rba-tier-volume",
+        "table-top-risky-users",
+        "bar-top-source-ips",
+        "bar-top-source-countries",
+    }
+    for pid, evs in drilldown_panels.items():
+        assert evs[0]["action"]["factoryId"] == "URL_DRILLDOWN", f"Missing URL_DRILLDOWN on {pid}"
+        assert "rba-lstm-source-auth-dataview" in evs[0]["action"]["config"]["url"]["template"]
+
+    for i, a in enumerate(panels):
+        ga = a["gridData"]
+        assert 0 <= ga["x"] and ga["w"] > 0 and ga["h"] > 0 and ga["x"] + ga["w"] <= 48
+        for b in panels[i + 1 :]:
+            gb = b["gridData"]
+            overlap_x = ga["x"] < gb["x"] + gb["w"] and gb["x"] < ga["x"] + ga["w"]
+            overlap_y = ga["y"] < gb["y"] + gb["h"] and gb["y"] < ga["y"] + ga["h"]
+            assert not (overlap_x and overlap_y), f"Panels overlap: {a['panelIndex']} vs {b['panelIndex']}"
+
+    # Controls: 4 dropdown controls with matching data view references
+    ctrl_group = dash["attributes"]["controlGroupInput"]
+    ctrl_panels = json.loads(ctrl_group["panelsJSON"])
+    ctrl_fields = {c["explicitInput"]["fieldName"] for c in ctrl_panels.values()}
+    assert ctrl_fields == {"event.code", "user.id", "rule.name", "anomaly_engine.result_type"}
+    for cid in ctrl_panels:
+        assert f"controlGroup_{cid}:optionsListDataView" in ref_names
 
 
 def test_seed_sample_events_dry_run_produces_valid_ecs() -> None:
