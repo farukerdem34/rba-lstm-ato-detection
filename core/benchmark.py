@@ -28,6 +28,7 @@ from core.siem.engine import (
     StreamingDetector,
     preprocess_siem_stream,
 )
+from core.siem.soak import run_soak_benchmark
 from core.synthetic import available_synthetic_scenarios, generate_synthetic_entity
 from core.train import train_model
 
@@ -368,5 +369,86 @@ def format_markdown_report(results: dict[str, Any]) -> str:
             lines.append(
                 f"| `{reg}` | {st['post_drift_normal_events']} | {st['post_drift_false_alerts']} | {st['post_drift_far_pct']} | {st['post_drift_anomaly_detected']} |"
             )
+        lines.append("")
+    if "soak" in results:
+        s = results["soak"]
+        cfg = s["config"]
+        tl = s["throughput_and_latency"]
+        mem = s["memory"]
+        io = s["sqlite_io"]
+        wc = s["workload_counters"]
+        rp = s["restart_parity"]
+        lines.append("## Multi-User Soak Benchmark")
+        lines.append(
+            f"Config: `num_users={cfg['num_users']}`, `total_events={cfg['total_events']}`, "
+            f"`max_active_users={cfg['max_active_users']}`, `distribution={cfg['distribution']}`, "
+            f"`rnn={cfg['rnn_type']}`, `hidden_dim={cfg['hidden_dim']}`, `num_layers={cfg['num_layers']}`, "
+            f"`seq_len={cfg['seq_len']}`, `warmup={cfg['warmup_events']}`."
+        )
+        lines.append("")
+        lines.append("### Throughput & Latency")
+        lines.append("| Slice | Events | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | EPS |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        ov = tl["overall"]
+        lines.append(
+            f"| `overall` | {ov['events_measured']} | {ov['mean_ms']} | {ov['p50_ms']} | "
+            f"{ov['p95_ms']} | {ov['p99_ms']} | {ov['max_ms']} | {ov['throughput_eps']} |"
+        )
+        for reg, st in tl["by_regime"].items():
+            lines.append(
+                f"| `{reg}` | {st['events_measured']} | {st['mean_ms']} | {st['p50_ms']} | "
+                f"{st['p95_ms']} | {st['p99_ms']} | {st['max_ms']} | {st['throughput_eps']} |"
+            )
+        lines.append("")
+        lines.append("### Memory & Working Set")
+        lines.append("| Metric | Value |")
+        lines.append("|---|---:|")
+        lines.append(f"| Peak RSS (MiB) | {mem['peak_rss_mb']} |")
+        lines.append(f"| tracemalloc Peak / Final (MiB) | {mem['tracemalloc_peak_mb']} / {mem['tracemalloc_final_mb']} |")
+        lines.append(f"| Est. RAM per Active User (KiB) | {mem['ram_per_active_user_kb']} |")
+        lines.append(
+            f"| Post-Saturation Slope (MiB / 1k events) | {mem['post_saturation_slope_mb_per_1k_events']} |"
+        )
+        lines.append(f"| Bounded After Saturation | {mem['bounded_after_saturation']} |")
+        lines.append("")
+        lines.append("### SQLite StateStore I/O")
+        sv = io["save_latency_ms"]
+        ld = io["load_latency_ms"]
+        pl_b = io["payload_bytes"]
+        lines.append("| Metric | Count / Size | p50 | p95 | p99 | Max |")
+        lines.append("|---|---:|---:|---:|---:|---:|")
+        lines.append(
+            f"| Save latency (ms) | {sv['count']} | {sv['p50']} | {sv['p95']} | {sv['p99']} | {sv['max']} |"
+        )
+        lines.append(
+            f"| Load latency (ms) | {ld['count']} | {ld['p50']} | {ld['p95']} | {ld['p99']} | {ld['max']} |"
+        )
+        lines.append(
+            f"| Payload size (bytes) | {pl_b['count']} | {pl_b['p50']} | {pl_b['p95']} | {pl_b['p99']} | {pl_b['max']} |"
+        )
+        lines.append("")
+        lines.append(
+            f"- Disk: `.db` = {io['final_db_bytes']} B, `-wal` = {io['final_wal_bytes']} B, "
+            f"total = {io['total_disk_bytes']} B ({io['bytes_per_persisted_user']} B/user across {io['persisted_users']} users)"
+        )
+        lines.append(
+            f"- Evictions: LRU = {io['evictions_lru']}, TTL = {io['evictions_ttl']}"
+        )
+        lines.append(
+            f"- Workload: unique_users={wc['unique_users_seen']}, duplicates={wc['duplicates_detected']}/{wc['duplicates_injected']}, "
+            f"out_of_order={wc['out_of_order_detected']}/{wc['out_of_order_injected']}, "
+            f"feedback={wc['feedback_succeeded']}/{wc['feedback_calls']}"
+        )
+        if io["flush_all_runs"]:
+            last_f = io["flush_all_runs"][-1]
+            lines.append(
+                f"- Final `flush_all()`: {last_f['users_flushed']} users in {last_f['duration_ms']} ms"
+            )
+        lines.append("")
+        lines.append(
+            f"### Restart Parity: `{'PASS' if rp['passed'] else 'FAIL'}` "
+            f"({rp['sampled_users']} sampled: {rp['sampled_resident']} resident, {rp['sampled_evicted']} evicted, "
+            f"{len(rp['failures'])} failures)"
+        )
         lines.append("")
     return "\n".join(lines)

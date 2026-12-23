@@ -19,11 +19,12 @@ from core.benchmark import (
     run_drift_study,
     run_latency_benchmark,
     run_scenario_eval,
+    run_soak_benchmark,
 )
 
 
-def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--profile", type=str, default="rba_dataset", help="profile.json path, preset name, or dataset ID")
+def _add_common_args(parser: argparse.ArgumentParser, *, default_profile: str = "rba_dataset") -> None:
+    parser.add_argument("--profile", type=str, default=default_profile, help="profile.json path, preset name, or dataset ID")
     parser.add_argument("--artifacts-root", type=str, default="artifacts")
     parser.add_argument("--json-out", type=str, default=None)
     parser.add_argument("--markdown-out", type=str, default=None)
@@ -68,6 +69,28 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_all.add_argument("--sigma", type=float, default=3.0)
     p_all.add_argument("--seed", type=int, default=42)
     _add_common_args(p_all)
+
+    p_soak = sub.add_parser("soak", help="Run multi-user ECS soak benchmark with LRU eviction & SQLite parity")
+    p_soak.add_argument("--num-users", type=int, default=1_000)
+    p_soak.add_argument("--events-per-user", type=int, default=5)
+    p_soak.add_argument("--total-events", type=int, default=None)
+    p_soak.add_argument("--max-active-users", type=int, default=500)
+    p_soak.add_argument("--distribution", choices=["zipf", "uniform"], default="zipf")
+    p_soak.add_argument("--zipf-alpha", type=float, default=1.2)
+    p_soak.add_argument("--hidden-dim", type=int, default=16)
+    p_soak.add_argument("--num-layers", type=int, default=1)
+    p_soak.add_argument("--seq-len", type=int, default=8)
+    p_soak.add_argument("--warmup-events", type=int, default=15)
+    p_soak.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
+    p_soak.add_argument("--seed", type=int, default=42)
+    p_soak.add_argument("--duplicate-rate", type=float, default=0.01)
+    p_soak.add_argument("--out-of-order-rate", type=float, default=0.01)
+    p_soak.add_argument("--feedback-interval", type=int, default=500)
+    p_soak.add_argument("--checkpoint-interval", type=int, default=0)
+    p_soak.add_argument("--parity-sample-size", type=int, default=50)
+    p_soak.add_argument("--no-tracemalloc", action="store_true")
+    p_soak.add_argument("--db-path", type=str, default=None)
+    _add_common_args(p_soak, default_profile="ecs_auth")
 
 
 def _emit_outputs(results: dict, args: argparse.Namespace) -> None:
@@ -127,6 +150,29 @@ def run(args: argparse.Namespace) -> None:
         results["latency"] = run_latency_benchmark(profile, num_events=args.num_events, seed=args.seed)
         results["scenarios"] = run_scenario_eval(profile, epochs=args.epochs, sigma=args.sigma, seed=args.seed)
         results["drift"] = run_drift_study(profile, seed=args.seed)
+    elif action == "soak":
+        results["soak"] = run_soak_benchmark(
+            profile,
+            num_users=args.num_users,
+            events_per_user=args.events_per_user,
+            total_events=args.total_events,
+            max_active_users=args.max_active_users,
+            distribution=args.distribution,
+            zipf_alpha=args.zipf_alpha,
+            hidden_dim=args.hidden_dim,
+            num_layers=args.num_layers,
+            seq_len=args.seq_len,
+            warmup_events=args.warmup_events,
+            rnn_type=args.rnn_type,
+            seed=args.seed,
+            duplicate_rate=args.duplicate_rate,
+            out_of_order_rate=args.out_of_order_rate,
+            feedback_interval=args.feedback_interval,
+            checkpoint_interval=args.checkpoint_interval,
+            parity_sample_size=args.parity_sample_size,
+            track_tracemalloc=not args.no_tracemalloc,
+            db_path=args.db_path,
+        )
 
     _emit_outputs(results, args)
 
