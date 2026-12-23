@@ -38,6 +38,13 @@ _TIER_TO_ECS_SEVERITY: dict[str, int] = {
     "BLOCK": 95,
 }
 
+_TIER_MIN_RISK_SCORE: dict[str, float] = {
+    "ALLOW": 0.0,
+    "MFA": 40.0,
+    "ALERT": 70.0,
+    "BLOCK": 90.0,
+}
+
 ANALYST_TAGS: tuple[str, ...] = ("default", "false_positive", "false_negative")
 
 # ECS flat keys handled directly inside standard ECS top-level objects (not copied into `labels`).
@@ -558,7 +565,8 @@ class SIEMAlert:
 
         severity = _TIER_TO_ECS_SEVERITY.get(self.tier, 1)
         raw_risk = self.normalized_score if self.normalized_score is not None else self.percentile * 100.0
-        risk_score = round(min(100.0, max(0.0, float(raw_risk))), 2)
+        raw_risk = max(float(raw_risk), _TIER_MIN_RISK_SCORE.get(self.tier, 0.0))
+        risk_score = round(min(100.0, max(0.0, raw_risk)), 2)
         risk_score_norm = risk_score
 
         categories, types = _domain_event_taxonomy(

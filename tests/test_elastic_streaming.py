@@ -227,3 +227,81 @@ def test_population_sketch_expires_stale_failures() -> None:
     assert tracker.query_ip("198.51.100.77", timestamp_sec=t0 + 60)["distinct_failed_users"] == 4
     # After > 1 hour, those failures expire
     assert tracker.query_ip("198.51.100.77", timestamp_sec=t0 + 4000)["distinct_failed_users"] == 0
+
+
+def test_normalized_score_and_ecs_risk_score_monotonic_by_tier() -> None:
+    import numpy as np
+
+    det = StreamingDetector.from_cold_start(seq_len=4, warmup_events=10)
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+    # Rule-escalated WARMUP alert must carry tier floor >= 72
+    ev_rule = _make_event("u_warmup", t0, ip="203.0.113.1", asn="64500", country="RU", login_ok=True, event_id="w-0")
+    det.score_event(ev_rule)
+    ev_rule2 = _make_event(
+        "u_warmup",
+        t0 + timedelta(minutes=2),
+        ip="198.51.100.200",
+        asn="64599",
+        country="CN",
+        login_ok=True,
+        event_id="w-1",
+    )
+    a_warmup_esc = det.score_event(ev_rule2)
+    assert a_warmup_esc.phase == "WARMUP"
+    assert a_warmup_esc.tier == "ALERT"
+    assert a_warmup_esc.normalized_score is not None and a_warmup_esc.normalized_score >= 70.0
+    assert a_warmup_esc.to_ecs_document().event.risk_score >= 70.0
+
+    # MONITORING monotonic calibration across ALLOW / MFA / ALERT / BLOCK
+    for i in range(12):
+        det.score_event(_make_event("u_mon", t0 + timedelta(hours=1, minutes=i), event_id=f"m-{i}"))
+    assert det.current_phase == "MONITORING"
+    val_errs = det.active_val_errors
+    thrs = det.tier_thresholds
+    v_mean = float(np.mean(val_errs))
+
+    s_allow = det._compute_normalized_score(v_mean * 0.9, val_errs, "ALLOW")
+    s_mfa = det._compute_normalized_score(float(thrs["MFA"]) * 1.01, val_errs, "MFA")
+    s_alert = det._compute_normalized_score(float(thrs["ALERT"]) * 1.01, val_errs, "ALERT")
+    s_block = det._compute_normalized_score(float(thrs["BLOCK"]) * 2.0, val_errs, "BLOCK")
+    assert s_allow < 35.0
+    assert 40.0 <= s_mfa < 70.0
+    assert 70.0 <= s_alert < 90.0
+    assert 90.0 <= s_block <= 100.0
+    assert s_allow < s_mfa < s_alert < s_block
+
+    # Rule-escalated ALERT with low raw ML score still hits ECS risk_score floor
+    low_score_alert = det.score_event(
+        _make_event("u_mon", t0 + timedelta(hours=1, minutes=20), event_id="m-last")
+    )
+    from dataclasses import replace as _replace
+
+    esc_ecs = _replace(low_score_alert, tier="ALERT", tier_level=2, escalated=True, normalized_score=12.0).to_ecs_document()
+    blk_ecs = _replace(low_score_alert, tier="BLOCK", tier_level=3, escalated=True, normalized_score=3.1).to_ecs_document()
+    assert esc_ecs.event.risk_score >= 70.0
+    assert blk_ecs.event.risk_score >= 90.0
+
+
+def test_normal_stream_has_low_far_without_persistence_lockout() -> None:
+    import numpy as np
+
+    det = StreamingDetector.from_cold_start(
+        seq_len=6,
+        warmup_events=25,
+        hidden_dim=16,
+        num_layers=1,
+        adaptive_threshold=True,
+        enable_persistence_tracker=True,
+    )
+    rng = np.random.default_rng(42)
+    t0 = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    alerts = 0
+    total = 150
+    for i in range(total):
+        ts = t0 + timedelta(days=i, hours=int(rng.integers(0, 4)))
+        ev = _make_event("u_normal", ts, login_ok=bool(rng.random() > 0.03), event_id=f"norm-{i}")
+        a = det.score_event(ev)
+        if a.tier in ("ALERT", "BLOCK"):
+            alerts += 1
+    assert alerts / total < 0.05, f"Expected <5% FAR on normal stream, got {alerts}/{total}"

@@ -594,6 +594,38 @@ class StreamingDetector:
             return num_seq, cat_seq
         return np.stack(self._window_num, axis=0), np.stack(self._window_cat, axis=0)
 
+    @staticmethod
+    def _tier_risk_floor(tier: str) -> float:
+        return {"ALLOW": 0.0, "MFA": 45.0, "ALERT": 72.0, "BLOCK": 90.0}.get(str(tier), 0.0)
+
+    def _compute_normalized_score(
+        self,
+        score: float,
+        val_errs: np.ndarray,
+        tier: str,
+    ) -> float:
+        """Map raw reconstruction error monotonically onto [0, 100] with tier-aligned floors."""
+        base = 0.0
+        if len(val_errs) >= 5 and math.isfinite(score):
+            v_mean = max(0.0, float(np.mean(val_errs)))
+            thrs = self.tier_thresholds
+            k_mfa = max(v_mean + 1e-6, float(thrs["MFA"]))
+            k_alert = max(k_mfa + 1e-6, float(thrs["ALERT"]))
+            k_block = max(k_alert + 1e-6, float(thrs["BLOCK"]))
+            s = max(0.0, float(score))
+            if s <= v_mean:
+                base = 10.0 * (s / max(v_mean, 1e-9))
+            elif s <= k_mfa:
+                base = 10.0 + 25.0 * (s - v_mean) / (k_mfa - v_mean)
+            elif s <= k_alert:
+                base = 40.0 + 28.0 * (s - k_mfa) / (k_alert - k_mfa)
+            elif s <= k_block:
+                base = 70.0 + 19.0 * (s - k_alert) / (k_block - k_alert)
+            else:
+                base = 90.0 + 10.0 * (1.0 - math.exp(-(s - k_block) / max(k_block - k_alert, 1e-6)))
+        floor = self._tier_risk_floor(tier)
+        return round(min(100.0, max(0.0, max(base, floor))), 2)
+
     def _score_cold_event(self, event: EventRecord) -> SIEMAlert:
         """Pre-fit warmup step: rule-only decision; buffer raw features of non-ALERT/BLOCK events."""
         t0 = time.perf_counter()
@@ -616,6 +648,11 @@ class StreamingDetector:
         event_index = self._event_counter
         if clean and len(self._cold_buffer) >= self.warmup_events:
             self._fit_cold_start()
+        norm_score: float | None = (
+            self._compute_normalized_score(0.0, np.empty(0, dtype=np.float64), decision["tier"])
+            if int(decision["tier_level"]) >= 1
+            else None
+        )
         alert = SIEMAlert(
             event=event,
             event_index=event_index,
@@ -635,6 +672,7 @@ class StreamingDetector:
             phase="WARMUP",
             model_updated=clean and self.is_initialized,
             train_loss=self.last_train_loss if clean and self.is_initialized else None,
+            normalized_score=norm_score,
             suppressed=bool(decision.get("suppressed", False)),
             suppressed_by=list(decision.get("suppressed_by", [])),
             annotations=list(decision.get("annotations", [])),
@@ -1290,6 +1328,11 @@ class StreamingDetector:
             top_k=3,
             lang=self.lang,
         )
+        norm_score: float | None = None
+        if len(val_errs) >= 5 and self.current_phase == "MONITORING":
+            norm_score = self._compute_normalized_score(float(score), val_errs, decision["tier"])
+        elif int(decision["tier_level"]) >= 1:
+            norm_score = self._compute_normalized_score(float(score), np.empty(0, dtype=np.float64), decision["tier"])
         return SIEMAlert(
             event=event,
             event_index=-1,
@@ -1309,6 +1352,7 @@ class StreamingDetector:
             phase=self.current_phase,
             model_updated=False,
             is_out_of_order=True,
+            normalized_score=norm_score,
             suppressed=bool(decision.get("suppressed", False)),
             suppressed_by=list(decision.get("suppressed_by", [])),
             annotations=list(decision.get("annotations", [])),
@@ -1460,6 +1504,11 @@ class StreamingDetector:
         if len(val_errs) >= 5 and math.isfinite(score):
             _v_mean = float(np.mean(val_errs))
             _v_std = max(1e-6, float(np.std(val_errs)))
+            if self.adaptive_threshold:
+                _v_std = max(_v_std, 0.15 * abs(_v_mean))
+                _alert_thr = float(self.tier_thresholds["ALERT"])
+                if _alert_thr > _v_mean and self.sigma > 0.0:
+                    _v_std = max(_v_std, (_alert_thr - _v_mean) / float(self.sigma))
             z_score = (float(score) - _v_mean) / _v_std
         else:
             z_score = 0.0
@@ -1586,15 +1635,18 @@ class StreamingDetector:
 
         inference_ms = (time.perf_counter() - t0) * 1000.0
         norm_score: float | None = None
-        if phase == "MONITORING":
-            from core.scoring import ScoreNormalizer
-
-            ref_errs = self.active_val_errors
-            if len(ref_errs) >= 5:
-                if getattr(self, "_score_normalizer", None) is None:
-                    self._score_normalizer = ScoreNormalizer().fit(np.asarray(ref_errs, dtype=np.float64))
-                log_p = float(np.log(max(1e-12, 1.0 - min(0.999999, percentile))))
-                norm_score = float(self._score_normalizer.normalize_one(float(score), log_p=log_p))
+        if phase == "MONITORING" and len(self.active_val_errors) >= 5:
+            norm_score = self._compute_normalized_score(
+                float(score),
+                self.active_val_errors,
+                decision["tier"],
+            )
+        elif int(decision["tier_level"]) >= 1:
+            norm_score = self._compute_normalized_score(
+                float(score),
+                np.empty(0, dtype=np.float64),
+                decision["tier"],
+            )
 
         alert = SIEMAlert(
             event=event,

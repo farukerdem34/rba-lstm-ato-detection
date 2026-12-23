@@ -184,6 +184,7 @@ class DetectorManager:
                     escalated=True,
                     triggered_rules=new_rules,
                     top_reasons=new_reasons,
+                    normalized_score=max(float(alert.normalized_score or 0.0), 72.0),
                 )
             if asn_stats is not None and asn_stats["distinct_users"] >= self.population_asn_threshold:
                 if alert.tier_level >= 1:
