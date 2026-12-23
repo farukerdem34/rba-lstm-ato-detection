@@ -23,6 +23,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> None:
     cfg = WorkerConfig.from_file(args.config) if args.config else WorkerConfig.from_env()
+    if cfg.api.enabled and not args.no_api:
+        if cfg.api.host not in ("127.0.0.1", "localhost", "::1") and not cfg.api.token:
+            raise SystemExit(
+                "Refusing to bind API to non-loopback host without RBA_LSTM_API_TOKEN / api.token."
+            )
+
     worker = SIEMWorker(cfg)
 
     if args.ensure_template and hasattr(worker.sink, "ensure_index_template"):
@@ -46,10 +52,6 @@ def run(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     if cfg.api.enabled and not args.no_api:
-        if cfg.api.host not in ("127.0.0.1", "localhost", "::1") and not cfg.api.token:
-            raise SystemExit(
-                "Refusing to bind API to non-loopback host without RBA_LSTM_API_TOKEN / api.token."
-            )
         import uvicorn
 
         from core.siem.api import create_app

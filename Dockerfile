@@ -7,7 +7,7 @@ COPY core ./core
 COPY cli ./cli
 COPY deploy ./deploy
 
-RUN pip install --no-cache-dir ".[elastic,api]" pyyaml \
+RUN pip install --no-cache-dir ".[elastic,api]" \
     && useradd --create-home --shell /bin/bash rba \
     && mkdir -p /var/lib/rba-lstm \
     && chown -R rba:rba /app /var/lib/rba-lstm

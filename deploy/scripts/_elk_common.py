@@ -162,7 +162,9 @@ def build_es_client(conn: ELKConnection) -> Any:
 
 
 def _encode_multipart_file(field_name: str, file_path: Path) -> tuple[bytes, str]:
-    boundary = "----RbaLstmKibanaBoundary7MA4YWxkTrZu0gW"
+    import uuid
+
+    boundary = f"----RbaLstm{uuid.uuid4().hex}"
     content = file_path.read_bytes()
     parts = [
         f"--{boundary}\r\n".encode("utf-8"),

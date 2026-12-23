@@ -16,7 +16,7 @@ from core.extract import extract_entity_events, list_candidate_entities
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--source", type=str, default=None, help="Local CSV/Parquet/JSONL path or glob")
+    parser.add_argument("--source", type=str, required=True, help="Local CSV/Parquet/JSONL path or glob")
     parser.add_argument("--profile", type=str, default=None, help="profile.json path, preset name, or dataset ID")
     parser.add_argument("--entity-id", type=str, default=None, help="Target entity ID (defaults to top candidate)")
     parser.add_argument("--min-events", type=int, default=100, help="Minimum events per candidate entity")

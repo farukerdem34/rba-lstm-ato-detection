@@ -51,7 +51,12 @@ def run(args: argparse.Namespace) -> None:
 
     print(f"Scoring Mode            : {eval_bundle['scoring_mode'].upper()}")
     print(f"Evaluation Mode         : {'SUPERVISED' if metrics['supervised'] else 'UNSUPERVISED'}")
-    print(f"Threshold (Mean+{args.sigma}*Std): {metrics['threshold']:.4f}")
+    thresh_label = (
+        f"Threshold (Percentile, σ={args.sigma})"
+        if args.decision_mode == "percentile"
+        else f"Threshold (Mean+{args.sigma}*Std)"
+    )
+    print(f"{thresh_label:<24}: {metrics['threshold']:.4f}")
     if metrics["far"] is not None:
         print(f"False Alarm Rate (FAR)  : {metrics['far'] * 100:.2f}%")
     else:

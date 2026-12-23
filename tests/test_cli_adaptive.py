@@ -214,3 +214,18 @@ def test_cli_pipeline_autotune_applies_tuned_params_and_evaluate_no_plot(
     eval_out = capsys.readouterr().out
     assert "Plot saved" not in eval_out
     assert "Scoring Mode" in eval_out
+
+
+def test_cli_worker_help_without_polars() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "sys.modules['polars'] = None; "
+        "from cli.main import main; "
+        "main(['worker', '--help'])"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0
+    assert "worker" in res.stdout.lower()
