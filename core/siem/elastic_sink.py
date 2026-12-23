@@ -44,6 +44,7 @@ class ElasticsearchAlertSink:
         on_permanent_failure: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
         enable_bucket_rollup: bool = False,
         bucket_seconds: int = 300,
+        max_buffer_size: int = 10_000,
     ) -> None:
         tier_key = min_tier.upper()
         if tier_key not in _TIER_ORDER:
@@ -52,6 +53,7 @@ class ElasticsearchAlertSink:
         self.profile = profile
         self.min_tier_level = _TIER_ORDER[tier_key]
         self.batch_size = max(1, int(batch_size))
+        self.max_buffer_size = max(self.batch_size, int(max_buffer_size))
         self.flush_interval_sec = max(0.1, float(flush_interval_sec))
         self.max_retries = max(0, int(max_retries))
         self.backoff_base_sec = max(0.0, float(backoff_base_sec))
@@ -118,7 +120,10 @@ class ElasticsearchAlertSink:
         if should_flush:
             self.flush()
 
-    def _send_bulk(self, items: list[tuple[str, dict[str, Any]]]) -> None:
+    def _send_bulk(
+        self, items: list[tuple[str, dict[str, Any]]]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], Exception | None]:
+        """Send items in bulk with retry; returns remaining unsent items and the last error."""
         pending = list(items)
         attempt = 0
         while pending:
@@ -131,37 +136,44 @@ class ElasticsearchAlertSink:
                 resp = self._client.bulk(operations=ops)
             except Exception as exc:
                 if attempt >= self.max_retries:
-                    raise
+                    return pending, exc
                 delay = self.backoff_base_sec * (2**attempt) + random.uniform(0.0, 0.1 * self.backoff_base_sec)
                 attempt += 1
                 logger.warning("ES bulk transport retry %d/%d after error: %s", attempt, self.max_retries, exc)
                 self._sleep(delay)
                 continue
             if not resp.get("errors"):
-                self.indexed_docs += len(pending)
-                return
+                with self._lock:
+                    self.indexed_docs += len(pending)
+                return [], None
 
             retryable: list[tuple[str, dict[str, Any]]] = []
+            ok_count = 0
+            fail_count = 0
             for pair, item_res in zip(pending, resp.get("items", [])):
                 action_res = next(iter(item_res.values()))
                 status = int(action_res.get("status", 200))
                 if status < 300:
-                    self.indexed_docs += 1
+                    ok_count += 1
                     continue
                 if status in _RETRYABLE_STATUSES and attempt < self.max_retries:
                     retryable.append(pair)
                 else:
-                    self.failed_docs += 1
+                    fail_count += 1
                     logger.warning("Permanent ES bulk item failure (status=%s): %s", status, action_res.get("error"))
                     if self._on_permanent_failure is not None:
                         self._on_permanent_failure(pair[1], action_res)
+            with self._lock:
+                self.indexed_docs += ok_count
+                self.failed_docs += fail_count
 
             if not retryable:
-                return
+                return [], None
             delay = self.backoff_base_sec * (2**attempt) + random.uniform(0.0, 0.1 * self.backoff_base_sec)
             attempt += 1
             self._sleep(delay)
             pending = retryable
+        return [], None
 
     def flush(self) -> None:
         with self._lock:
@@ -174,11 +186,27 @@ class ElasticsearchAlertSink:
             self._buffer = []
             self._last_flush = time.monotonic()
         try:
-            self._send_bulk(batch)
+            unsent, last_exc = self._send_bulk(batch)
         except Exception:
             with self._lock:
-                self._buffer = batch + self._buffer
+                combined = batch + self._buffer
+                if len(combined) > self.max_buffer_size:
+                    dropped = len(combined) - self.max_buffer_size
+                    logger.warning("ES sink buffer exceeded %d; dropping %d oldest doc(s).", self.max_buffer_size, dropped)
+                    combined = combined[dropped:]
+                self._buffer = combined
             raise
+        if unsent:
+            with self._lock:
+                combined = unsent + self._buffer
+                if len(combined) > self.max_buffer_size:
+                    dropped = len(combined) - self.max_buffer_size
+                    logger.warning("ES sink buffer exceeded %d; dropping %d oldest doc(s).", self.max_buffer_size, dropped)
+                    combined = combined[dropped:]
+                self._buffer = combined
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError(f"Elasticsearch bulk flush failed after {self.max_retries} retries ({len(unsent)} unsent doc(s)).")
 
     def close(self) -> None:
         with self._lock:

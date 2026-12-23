@@ -144,8 +144,8 @@ class DetectorManager:
     # ------------------------------------------------------------------ public API
     def score_event(self, event: EventRecord) -> SIEMAlert:
         user_id = str(event.entity_id)
-        ip = event.fields.get("IP Address") or event.fields.get("ip")
-        asn = event.fields.get("ASN") or event.fields.get("asn")
+        ip = event.fields.get("IP Address") or event.fields.get("ip") or event.fields.get("source.ip")
+        asn = event.fields.get("ASN") or event.fields.get("asn") or event.fields.get("source.as.number")
         ip_str = None if ip is None else str(ip)
         asn_str = None if asn is None else str(asn)
         ts_sec = (
@@ -191,9 +191,12 @@ class DetectorManager:
                         alert,
                         top_reasons=[*alert.top_reasons, {"feature": "asn", "reason": "org_wide_asn_shift"}],
                     )
-            if self.population_tracker is not None:
-                login_ok = event.fields.get("Login Successful", True)
-                failed = not bool(login_ok) if isinstance(login_ok, bool) else str(login_ok).lower() in ("false", "0", "no")
+            if self.population_tracker is not None and not alert.is_duplicate:
+                if "event.outcome" in event.fields and "Login Successful" not in event.fields:
+                    failed = str(event.fields.get("event.outcome", "")).lower() in ("failure", "failed", "deny", "denied", "error")
+                else:
+                    login_ok = event.fields.get("Login Successful", True)
+                    failed = not bool(login_ok) if isinstance(login_ok, bool) else str(login_ok).lower() in ("false", "0", "no")
                 self.population_tracker.update(ip=ip_str, asn=asn_str, user_id=user_id, failed=failed, timestamp_sec=ts_sec)
             with self._registry_lock:
                 self._total_events += 1
@@ -203,15 +206,20 @@ class DetectorManager:
         uid = str(user_id)
         with self._registry_lock:
             entry = self._entries.get(uid)
+            pending = self._evicting.get(uid)
         if entry is None:
-            if self.state_store is not None:
-                payload = self.state_store.load(uid)
-                if payload is not None:
-                    entry = self._acquire_entry(uid, preloaded_payload=payload)
-                else:
-                    raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
-            else:
+            if self.state_store is None:
                 raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
+            if pending is not None:
+                # Wait for in-flight eviction to finish before checking/reloading from SQLite.
+                pending.wait()
+            with self._registry_lock:
+                entry = self._entries.get(uid)
+            if entry is None:
+                payload = self.state_store.load(uid)
+                if payload is None:
+                    raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
+                entry = self._acquire_entry(uid, preloaded_payload=payload)
         with entry.lock:
             if entry.evicted:
                 raise KeyError(f"Unknown or evicted user_id {user_id!r}.")

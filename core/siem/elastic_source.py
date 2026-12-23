@@ -155,6 +155,7 @@ class ElasticsearchEventSource:
             self._owns_client = True
 
         self._cursor = self.cursor_store.load(self.source_name) if self.cursor_store else CursorState()
+        self._pending_cursor: CursorState | None = None
         self._buffer: deque[EventRecord] = deque()
         self.malformed_hits: int = 0
 
@@ -216,8 +217,11 @@ class ElasticsearchEventSource:
             resp = self._call_with_retry(lambda: self._client.search(body=body))
 
         hits = resp.get("hits", {}).get("hits", [])
-        if "pit_id" in resp:
-            self._cursor.pit_id = resp["pit_id"]
+        next_cursor = CursorState(
+            pit_id=resp.get("pit_id", self._cursor.pit_id),
+            last_sort=list(self._cursor.last_sort) if self._cursor.last_sort is not None else None,
+            last_timestamp=self._cursor.last_timestamp,
+        )
 
         events: list[EventRecord] = []
         for hit in hits:
@@ -225,7 +229,7 @@ class ElasticsearchEventSource:
             if not isinstance(src, dict):
                 self.malformed_hits += 1
                 if hit.get("sort") is not None:
-                    self._cursor.last_sort = list(hit["sort"])
+                    next_cursor.last_sort = list(hit["sort"])
                 continue
             try:
                 if "event" not in src or not isinstance(src.get("event"), dict) or not src["event"].get("id"):
@@ -240,21 +244,26 @@ class ElasticsearchEventSource:
                 self.malformed_hits += 1
                 logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
                 if hit.get("sort") is not None:
-                    self._cursor.last_sort = list(hit["sort"])
+                    next_cursor.last_sort = list(hit["sort"])
                 if isinstance(src, dict) and src.get("@timestamp") is not None:
-                    self._cursor.last_timestamp = str(src["@timestamp"])
+                    next_cursor.last_timestamp = str(src["@timestamp"])
                 continue
             if hit.get("sort") is not None:
-                self._cursor.last_sort = list(hit["sort"])
+                next_cursor.last_sort = list(hit["sort"])
             if src.get("@timestamp") is not None:
-                self._cursor.last_timestamp = str(src["@timestamp"])
+                next_cursor.last_timestamp = str(src["@timestamp"])
 
+        self._cursor.pit_id = next_cursor.pit_id
+        self._pending_cursor = next_cursor
         if hits and self.auto_commit:
             self.commit_cursor()
         return events
 
     def commit_cursor(self) -> None:
         """Persist the latest read cursor after downstream scoring and alert flush succeed."""
+        if self._pending_cursor is not None:
+            self._cursor = self._pending_cursor
+            self._pending_cursor = None
         if self.cursor_store is not None:
             self.cursor_store.save(self.source_name, self._cursor)
 

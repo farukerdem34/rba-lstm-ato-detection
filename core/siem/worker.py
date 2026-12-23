@@ -155,9 +155,12 @@ class SIEMWorker:
                     logger.exception("SIEMWorker poll error")
                 now = time.monotonic()
                 if now - last_flush >= self.config.state.flush_interval_sec:
-                    self.manager.prune_idle()
-                    self.manager.flush_all()
-                    last_flush = now
+                    try:
+                        self.manager.prune_idle()
+                        self.manager.flush_all()
+                        last_flush = now
+                    except Exception:
+                        logger.exception("SIEMWorker state flush error")
                 stop.wait(self.config.elastic.poll_interval_sec)
         finally:
             self.running = False
@@ -213,10 +216,14 @@ class SIEMWorker:
         with contextlib.suppress(Exception):
             self.manager.flush_all()
         if self._owns_sink and hasattr(self.sink, "close"):
-            self.sink.close()
+            with contextlib.suppress(Exception):
+                self.sink.close()
         if self._owns_source and hasattr(self.source, "close"):
-            self.source.close()
+            with contextlib.suppress(Exception):
+                self.source.close()
         if self._cursor_store is not None:
-            self._cursor_store.close()
+            with contextlib.suppress(Exception):
+                self._cursor_store.close()
         if self._owns_store:
-            self.state_store.close()
+            with contextlib.suppress(Exception):
+                self.state_store.close()

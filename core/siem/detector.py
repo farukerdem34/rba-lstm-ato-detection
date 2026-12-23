@@ -752,7 +752,11 @@ class StreamingDetector:
             self.model.load_state_dict(restored.model.state_dict())
             self.optimizer.load_state_dict(restored.optimizer.state_dict())
         self._adaptive_mse_buffer = restored._adaptive_mse_buffer
+        self._adaptive_mse_ids = restored._adaptive_mse_ids
         self._adaptive_maha_buffer = restored._adaptive_maha_buffer
+        self._adaptive_maha_ids = restored._adaptive_maha_ids
+        self._res_buffer = restored._res_buffer
+        self._res_ids = restored._res_ids
         self._replay_windows = restored._replay_windows
         self._cp_snapshot_bytes = None
         self._change_point.consume_snapshot()

@@ -444,6 +444,7 @@ class LiveElasticSession:
             pit_keep_alive=config.elastic.pit_keep_alive,
             query_filter=query_filter,
             cursor_store=self.cursor_store,
+            auto_commit=False,
         )
         self.es_sink = ElasticsearchAlertSink(
             index=config.elastic.alert_index,

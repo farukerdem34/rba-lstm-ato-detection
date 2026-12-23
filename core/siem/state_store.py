@@ -48,6 +48,8 @@ class SQLiteStateStore:
             if row is None:
                 c.execute("INSERT INTO schema_version (version) VALUES (?)", (STORE_SCHEMA_VERSION,))
             elif int(row[0]) != STORE_SCHEMA_VERSION:
+                c.close()
+                self._conn = None
                 raise ValueError(
                     f"Unsupported state store schema_version {row[0]}; expected {STORE_SCHEMA_VERSION}."
                 )
@@ -88,7 +90,8 @@ class SQLiteStateStore:
                 )
                 db.execute("COMMIT")
             except Exception:
-                db.execute("ROLLBACK")
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
                 raise
         return len(rows)
 
