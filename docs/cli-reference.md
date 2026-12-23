@@ -345,9 +345,17 @@ uv run python -m cli benchmark latency --profile transactions --num-events 400 -
 | `benchmark latency` | `--num-events`, `--warmup-events`, `--seq-len`, `--hidden-dim`, `--num-layers`, `--rnn-type`, `--parquet` | Measures `scoring_only`, `online_learning`, and `e2e_ecs_jsonl` mean/p50/p95/p99 latency & EPS. |
 | `benchmark scenarios` | `--scenarios`, `--num-events`, `--seq-len`, `--epochs`, `--hidden-dim`, `--sigma` | Evaluates batch & SIEM detection across all profile-compatible anomaly scenarios. |
 | `benchmark drift` | `--phase-a`, `--phase-b`, `--warmup-events`, `--seq-len` | Compares static vs. adaptive online learning across sudden and gradual behavioral drift. |
+| `benchmark soak` | `--num-users`, `--events-per-user`, `--total-events`, `--max-active-users`, `--distribution`, `--zipf-alpha`, `--hidden-dim`, `--num-layers`, `--seq-len`, `--warmup-events`, `--rnn-type`, `--duplicate-rate`, `--out-of-order-rate`, `--feedback-interval`, `--checkpoint-interval`, `--parity-sample-size`, `--no-tracemalloc`, `--db-path` | Runs a self-contained multi-user ECS soak benchmark with LRU eviction, SQLite I/O timing, RSS/`tracemalloc` leak checks, and restart parity verification (default `--profile ecs_auth`). |
 | `benchmark all` | `--num-events`, `--epochs`, `--sigma` | Executes latency, scenario, and drift benchmarks together. |
 
-Common flags on all benchmark subcommands: `--profile` (default `rba_dataset`), `--artifacts-root`, `--json-out`, `--markdown-out`, `--json`.
+Common flags on all benchmark subcommands: `--profile` (default `rba_dataset`, or `ecs_auth` for `soak`), `--artifacts-root`, `--json-out`, `--markdown-out`, `--json`.
+
+```bash
+uv run rba-lstm benchmark soak \
+  --num-users 10000 --total-events 30000 --max-active-users 1000 \
+  --distribution zipf --checkpoint-interval 10000 \
+  --json-out /tmp/soak.json --markdown-out /tmp/soak.md
+```
 
 ---
 
