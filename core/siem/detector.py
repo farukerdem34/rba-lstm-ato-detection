@@ -1548,6 +1548,7 @@ class StreamingDetector:
             if decision["tier"] != "BLOCK" and not decision["escalated"]:
                 cp_res = self._change_point.update(float(score))
                 if cp_res.shift_detected:
+                    self._cp_snapshot_bytes = None  # prevent recursive snapshot nesting in save_state()
                     self._cp_snapshot_bytes = self.save_state()
                     self._in_drift_recovery = 5
                 elif cp_res.probation_committed:

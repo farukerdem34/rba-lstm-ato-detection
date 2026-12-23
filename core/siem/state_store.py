@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol, Self, runtime_checkable
 
@@ -69,6 +70,27 @@ class SQLiteStateStore:
                 "ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
                 (str(user_id), sqlite3.Binary(payload), time.time()),
             )
+
+    def save_many(self, items: Iterable[tuple[str, bytes]]) -> int:
+        """Atomically persist multiple (user_id, payload) pairs inside a single WAL transaction."""
+        now = time.time()
+        rows = [(str(uid), sqlite3.Binary(payload), now) for uid, payload in items]
+        if not rows:
+            return 0
+        with self._lock:
+            db = self._db()
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.executemany(
+                    "INSERT INTO detector_state (user_id, payload, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at",
+                    rows,
+                )
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise
+        return len(rows)
 
     def load(self, user_id: str) -> bytes | None:
         with self._lock:

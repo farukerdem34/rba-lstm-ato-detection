@@ -248,11 +248,29 @@ class DetectorManager:
             self.state_store.save(str(user_id), entry.detector.save_state())
         return True
 
-    def flush_all(self) -> int:
+    def flush_all(self, *, batch_size: int = 128) -> int:
         """Checkpoint every active user (graceful shutdown / periodic checkpoint). Returns users written."""
+        if self.state_store is None:
+            raise RuntimeError("flush_all requires a state_store.")
         with self._registry_lock:
-            uids = list(self._entries)
-        return sum(1 for uid in uids if self.flush_user(uid))
+            snapshot = list(self._entries.items())
+        save_many = getattr(self.state_store, "save_many", None)
+        if callable(save_many):
+            total_written = 0
+            chunk_cap = max(1, int(batch_size))
+            batch: list[tuple[str, bytes]] = []
+            for uid, entry in snapshot:
+                with entry.lock:
+                    if entry.evicted:
+                        continue
+                    batch.append((uid, entry.detector.save_state()))
+                if len(batch) >= chunk_cap:
+                    total_written += int(save_many(batch))
+                    batch.clear()
+            if batch:
+                total_written += int(save_many(batch))
+            return total_written
+        return sum(1 for uid, _ in snapshot if self.flush_user(uid))
 
     def prune_idle(self, now: datetime | None = None) -> list[str]:
         """Evict users idle longer than ``idle_ttl_sec``.
