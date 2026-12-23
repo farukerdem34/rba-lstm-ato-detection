@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -109,6 +110,21 @@ _INCIDENT_PLAN: tuple[tuple[int, str, float], ...] = (
 )
 
 
+def probe_and_fallback_auth(conn: Any) -> tuple[Any, bool]:
+    """Return ``(effective_conn, fell_back_to_basic)``, falling back on ApiKey 401 when password exists."""
+    if conn.api_key and conn.password:
+        probe = build_es_client(conn)
+        try:
+            probe.info()
+        except Exception as exc:
+            if "401" in str(exc) or "AuthenticationException" in type(exc).__name__:
+                return replace(conn, api_key=None), True
+            raise
+        finally:
+            probe.close()
+    return conn, False
+
+
 def _remove_sqlite_files(db_path: Path) -> None:
     for suffix in ("", "-shm", "-wal"):
         candidate = Path(f"{db_path}{suffix}")
@@ -197,19 +213,25 @@ def generate_enterprise_365d_events(
                 last_timestamp=baseline_rec.timestamp,
                 baseline_fields=baseline_rec.fields,
             )
-            # Insert attack events right after baseline_rec, keeping strict monotonic timestamps
+            # Preserve injector timing (e.g. cadence_shift's +12h / 2s burst) while enforcing monotonicity
+            max_ts = now_utc - timedelta(minutes=2)
             cur_ts = baseline_rec.timestamp
+            if cur_ts.tzinfo is None:
+                cur_ts = cur_ts.replace(tzinfo=UTC)
             adjusted_anom: list[EventRecord] = []
-            for a_idx, a_rec in enumerate(anom_records):
-                gap_sec = 180 + a_idx * 90
-                cur_ts = cur_ts + timedelta(seconds=gap_sec)
-                adjusted_anom.append(replace(a_rec, timestamp=cur_ts, ecs=None))
+            for a_rec in anom_records:
+                raw_a_ts = a_rec.timestamp if a_rec.timestamp.tzinfo is not None else a_rec.timestamp.replace(tzinfo=UTC)
+                ts = raw_a_ts if raw_a_ts > cur_ts else cur_ts + timedelta(seconds=1)
+                if ts > max_ts:
+                    ts = max_ts if max_ts > cur_ts else cur_ts + timedelta(seconds=1)
+                cur_ts = ts
+                adjusted_anom.append(replace(a_rec, timestamp=ts, ecs=None))
 
             # Nudge any subsequent normal event that overlaps the attack burst
             after = user_records[insert_pos:]
             adjusted_after: list[EventRecord] = []
             for rec in after:
-                ts = rec.timestamp
+                ts = rec.timestamp if rec.timestamp.tzinfo is not None else rec.timestamp.replace(tzinfo=UTC)
                 if ts <= cur_ts:
                     ts = cur_ts + timedelta(seconds=300)
                 cur_ts = ts
@@ -243,12 +265,13 @@ def generate_enterprise_365d_events(
     return docs, manifest, target_user_set
 
 
-def _bulk_index_chunked(
+def bulk_index_chunked(
     client: Any,
     index: str,
     docs: list[dict[str, Any]],
     *,
     chunk_size: int = 1000,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> None:
     total = len(docs)
     for start in range(0, total, chunk_size):
@@ -263,43 +286,46 @@ def _bulk_index_chunked(
             first_err = next((i for i in resp.get("items", []) if "error" in i.get("index", {})), None)
             raise RuntimeError(f"Bulk indexing errors in chunk {start}..{start + len(chunk)}: {first_err}")
         done = min(total, start + chunk_size)
-        if done % max(chunk_size * 5, 1) == 0 or is_last:
+        if on_progress is not None:
+            on_progress(done, total)
+        elif done % max(chunk_size * 5, 1) == 0 or is_last:
             print(f"  Indexed {done:,}/{total:,} docs into {index}")
 
 
-def _summarize_results(
+_bulk_index_chunked = bulk_index_chunked
+
+
+def collect_demo_summary(
     client: Any,
     alert_index: str,
     manifest: list[dict[str, Any]],
     target_users: set[str],
-    total_processed: int,
-    elapsed_sec: float,
-    kibana_url: str,
-) -> None:
+    *,
+    recent_alert_limit: int = 50,
+) -> dict[str, Any]:
+    """Query Elasticsearch for tier counts, normal-user FAR, injected incident results, and recent alerts."""
     client.indices.refresh(index=alert_index)
 
     agg_resp = client.search(
         index=alert_index,
         size=0,
-        body={
-            "aggs": {
-                "tiers": {"terms": {"field": "event.code", "size": 10}},
-                "normal_alerts": {
-                    "filter": {
-                        "bool": {
-                            "must": [{"term": {"event.kind": "alert"}}],
-                            "must_not": [{"terms": {"user.name": sorted(target_users)}}],
-                        }
+        aggs={
+            "tiers": {"terms": {"field": "event.code", "size": 10}},
+            "normal_alerts": {
+                "filter": {
+                    "bool": {
+                        "must": [{"term": {"event.kind": "alert"}}],
+                        "must_not": [{"terms": {"user.name": sorted(target_users)}}],
                     }
-                },
-                "normal_events": {
-                    "filter": {
-                        "bool": {
-                            "must_not": [{"terms": {"user.name": sorted(target_users)}}],
-                        }
+                }
+            },
+            "normal_events": {
+                "filter": {
+                    "bool": {
+                        "must_not": [{"terms": {"user.name": sorted(target_users)}}],
                     }
-                },
-            }
+                }
+            },
         },
     )
     aggs = agg_resp.get("aggregations", {})
@@ -308,22 +334,14 @@ def _summarize_results(
     normal_events = max(1, int(aggs.get("normal_events", {}).get("doc_count", 1)))
     normal_far = 100.0 * normal_alerts / normal_events
 
-    print("\n=== Customer Demo Summary (50 users x 365 days) ===")
-    print(f"Processed events : {total_processed:,}")
-    print(f"Elapsed wall time: {elapsed_sec:.1f}s ({total_processed / max(elapsed_sec, 1e-6):.1f} EPS)")
-    print(f"Tier breakdown   : {tier_counts}")
-    print(f"Normal-user FAR  : {normal_alerts:,}/{normal_events:,} ({normal_far:.2f}% ALERT/BLOCK)")
-
-    print("\n=== Injected Incident Detection Table ===")
-    print(f"{'User':<18} {'Scenario':<22} {'Date':<12} {'Tier':<7} {'Risk':>6}  {'Primary Event ID'}")
-    print("-" * 92)
+    incident_rows: list[dict[str, Any]] = []
     detected_count = 0
     tier_rank = {"ALLOW": 0, "MFA": 1, "ALERT": 2, "BLOCK": 3}
     for inc in manifest:
         resp = client.search(
             index=alert_index,
             size=len(inc["event_ids"]) + 5,
-            body={"query": {"terms": {"event.id": inc["event_ids"]}}},
+            query={"terms": {"event.id": inc["event_ids"]}},
         )
         hits = [h["_source"] for h in resp.get("hits", {}).get("hits", [])]
         best = max(
@@ -337,14 +355,84 @@ def _summarize_results(
         best_tier = best.get("event", {}).get("code", "N/A") if best else "MISS"
         best_risk = float(best.get("event", {}).get("risk_score", 0.0)) if best else 0.0
         best_id = best.get("event", {}).get("id", inc["primary_event_id"]) if best else inc["primary_event_id"]
+        best_idx = best.get("anomaly_engine", {}).get("event_index") if best else None
         if tier_rank.get(best_tier, 0) >= 2:
             detected_count += 1
-        print(
-            f"{inc['user']:<18} {inc['scenario']:<22} {inc['timestamp'][:10]:<12} "
-            f"{best_tier:<7} {best_risk:>6.1f}  {best_id}"
+        incident_rows.append(
+            {
+                "user": inc["user"],
+                "scenario": inc["scenario"],
+                "date": inc["timestamp"][:10],
+                "tier": best_tier,
+                "risk_score": best_risk,
+                "event_id": best_id,
+                "event_index": best_idx,
+            }
         )
 
-    print(f"\nIncident detection rate: {detected_count}/{len(manifest)} (ALERT/BLOCK)")
+    recent_resp = client.search(
+        index=alert_index,
+        size=recent_alert_limit,
+        query={"term": {"event.kind": "alert"}},
+        sort=[{"@timestamp": {"order": "desc"}}],
+    )
+    recent_alerts: list[dict[str, Any]] = []
+    for h in recent_resp.get("hits", {}).get("hits", []):
+        src = h.get("_source", {})
+        ev = src.get("event", {})
+        ae = src.get("anomaly_engine", {})
+        recent_alerts.append(
+            {
+                "user_id": src.get("user", {}).get("name", ""),
+                "event_index": ae.get("event_index"),
+                "tier": ev.get("code", ""),
+                "risk_score": float(ev.get("risk_score", 0.0)),
+                "scenario": ae.get("anomaly_scenario") or "ml_anomaly",
+                "event_id": ev.get("id", ""),
+            }
+        )
+
+    return {
+        "tier_counts": tier_counts,
+        "normal_alerts": normal_alerts,
+        "normal_events": normal_events,
+        "normal_far": normal_far,
+        "incident_rows": incident_rows,
+        "detected_count": detected_count,
+        "recent_alerts": recent_alerts,
+    }
+
+
+def _summarize_results(
+    client: Any,
+    alert_index: str,
+    manifest: list[dict[str, Any]],
+    target_users: set[str],
+    total_processed: int,
+    elapsed_sec: float,
+    kibana_url: str,
+) -> None:
+    summary = collect_demo_summary(client, alert_index, manifest, target_users)
+
+    print("\n=== Customer Demo Summary (50 users x 365 days) ===")
+    print(f"Processed events : {total_processed:,}")
+    print(f"Elapsed wall time: {elapsed_sec:.1f}s ({total_processed / max(elapsed_sec, 1e-6):.1f} EPS)")
+    print(f"Tier breakdown   : {summary['tier_counts']}")
+    print(
+        f"Normal-user FAR  : {summary['normal_alerts']:,}/{summary['normal_events']:,} "
+        f"({summary['normal_far']:.2f}% ALERT/BLOCK)"
+    )
+
+    print("\n=== Injected Incident Detection Table ===")
+    print(f"{'User':<18} {'Scenario':<22} {'Date':<12} {'Tier':<7} {'Risk':>6}  {'Primary Event ID'}")
+    print("-" * 92)
+    for row in summary["incident_rows"]:
+        print(
+            f"{row['user']:<18} {row['scenario']:<22} {row['date']:<12} "
+            f"{row['tier']:<7} {row['risk_score']:>6.1f}  {row['event_id']}"
+        )
+
+    print(f"\nIncident detection rate: {summary['detected_count']}/{len(manifest)} (ALERT/BLOCK)")
 
     links = kibana_links(kibana_url)
     print("\n=== Kibana URLs (set time picker to 'Last 1 year') ===")
@@ -379,18 +467,9 @@ def main(argv: list[str] | None = None) -> None:
 
     conn = resolve_connection(args)
 
-    # If both API key and password are present in .env (e.g. stale elastic-start-local API key),
-    # fall back to Basic auth when ApiKey gets a 401.
-    if conn.api_key and conn.password:
-        probe = build_es_client(conn)
-        try:
-            probe.info()
-        except Exception as exc:
-            if "401" in str(exc) or "AuthenticationException" in type(exc).__name__:
-                print("Note: ES API key returned 401; falling back to Basic auth from .env.")
-                conn = replace(conn, api_key=None)
-        finally:
-            probe.close()
+    conn, fell_back = probe_and_fallback_auth(conn)
+    if fell_back:
+        print("Note: ES API key returned 401; falling back to Basic auth from .env.")
 
     print("=== [1/4] Provision Elasticsearch & Kibana ===")
     setup_elasticsearch(conn=conn)
