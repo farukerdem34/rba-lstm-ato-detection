@@ -213,10 +213,17 @@ class OneOfNScoreModel:
 
         lo = 0.0
         hi = max(float(np.exp(self.lognorm_params["mu"])), 1e-3)
+        f_lo = float(self.log_pvalues(lo)) - target_lp
+        if f_lo <= 0.0:
+            return lo
+        f_hi = float(self.log_pvalues(hi)) - target_lp
         for _ in range(60):
-            if float(self.log_pvalues(hi)) <= target_lp:
+            if f_hi <= 0.0:
                 break
             hi *= 2.0
+            f_hi = float(self.log_pvalues(hi)) - target_lp
+        if f_hi > 0.0:
+            return hi
 
         return float(optimize.brentq(lambda s: float(self.log_pvalues(s)) - target_lp, lo, hi, maxiter=100))
 
@@ -313,7 +320,12 @@ class ScoreNormalizer:
         out = np.minimum(out, sample_ceil)
 
         if log_p is not None:
-            lp = np.atleast_1d(np.asarray(log_p, dtype=np.float64))
+            lp = np.nan_to_num(
+                np.atleast_1d(np.asarray(log_p, dtype=np.float64)),
+                nan=0.0,
+                posinf=0.0,
+                neginf=-1e6,
+            )
             # Ceiling 1: noise floor ceiling (p >= 0.05 -> 0.0)
             abs_ceil = np.asarray(piecewise_raw_score(lp), dtype=np.float64)
             out = np.where(lp >= _LOG_005, 0.0, np.minimum(out, abs_ceil))

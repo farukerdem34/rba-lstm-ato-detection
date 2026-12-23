@@ -131,6 +131,8 @@ def compute_test_errors(
             last_sq_errors_list.append((last_res ** 2).numpy())
             last_inputs_list.append(batch_num[:, -1, :].numpy())
 
+    if not last_residuals_list:
+        raise ValueError("test.pt contains 0 windows; cannot compute test errors.")
     test_mse_errors = np.array(test_mse_list, dtype=np.float64)
     test_last_residuals = np.concatenate(last_residuals_list, axis=0).astype(np.float64)
     test_last_sq_errors = np.concatenate(last_sq_errors_list, axis=0).astype(np.float64)
@@ -189,6 +191,9 @@ def evaluate_predictions(
     test_arr = np.asarray(test_errors, dtype=np.float64)
     val_arr = np.asarray(val_errors, dtype=np.float64)
     y_arr = np.asarray(y_test, dtype=int)
+
+    if len(val_arr) == 0:
+        raise ValueError("val_errors must be non-empty.")
 
     val_mean = float(np.mean(val_arr))
     val_std = float(np.std(val_arr))

@@ -63,7 +63,8 @@ def _mirror_version_to_root(model_dir: str, version_dir: str) -> None:
         src = os.path.join(version_dir, fname)
         if not os.path.exists(src):
             raise FileNotFoundError(f"Model version artifact missing: {src}")
-        _atomic_copy_file(src, os.path.join(model_dir, fname))
+    for fname in REQUIRED_ARTIFACT_FILES:
+        _atomic_copy_file(os.path.join(version_dir, fname), os.path.join(model_dir, fname))
 
     for fname in OPTIONAL_ARTIFACT_FILES:
         src = os.path.join(version_dir, fname)
@@ -199,6 +200,8 @@ def check_version_compatibility(
     data_dir: str,
 ) -> tuple[bool, str]:
     """Check whether a stored model version matches data_dir/meta.json."""
+    if os.path.basename(version_id) != version_id or version_id in ("", ".", ".."):
+        return False, f"Invalid version_id: {version_id!r}."
     meta_path = os.path.join(data_dir, "meta.json")
     if not os.path.exists(meta_path):
         return True, "meta.json not found; compatibility check skipped."

@@ -172,7 +172,7 @@ def explain_window(
     if use_equalized:
         mu = np.asarray(val_feat_log_mean, dtype=np.float64)
         std = np.maximum(np.asarray(val_feat_log_std, dtype=np.float64), 1e-4)
-        eq_z = np.maximum(0.0, (np.log(errs + 1e-12) - mu) / std)
+        eq_z = np.maximum(0.0, (np.log(errs + 1e-9) - mu) / std)
         eq_total = float(np.sum(eq_z))
         top_indices = np.argsort(eq_z)[::-1][:k]
     else:

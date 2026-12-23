@@ -220,3 +220,22 @@ def test_cli_model_list_rollback_prune(
 
     cli_main(["model", "prune", "--model-dir", str(model_dir), "--keep-last", "2"])
     assert "nothing to prune" in capsys.readouterr().out.lower()
+
+
+def test_mirror_version_validates_all_files_and_rejects_traversal(tmp_path: Path) -> None:
+    from core.registry import _mirror_version_to_root, check_version_compatibility
+
+    model_dir = tmp_path / "model"
+    version_dir = tmp_path / "incomplete_v"
+    model_dir.mkdir()
+    version_dir.mkdir()
+    (model_dir / "best_model.pt").write_bytes(b"good")
+    (version_dir / "best_model.pt").write_bytes(b"bad")
+
+    with pytest.raises(FileNotFoundError):
+        _mirror_version_to_root(str(model_dir), str(version_dir))
+    assert (model_dir / "best_model.pt").read_bytes() == b"good"
+
+    ok, msg = check_version_compatibility(str(model_dir), "../escape", str(tmp_path))
+    assert not ok
+    assert "Invalid version_id" in msg

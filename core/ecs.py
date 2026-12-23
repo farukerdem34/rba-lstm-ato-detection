@@ -86,6 +86,8 @@ def _as_str_tuple(value: Any) -> tuple[str, ...]:
 def _json_safe(value: Any) -> Any:
     if isinstance(value, datetime):
         return format_ecs_timestamp(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     if isinstance(value, dict):
@@ -111,7 +113,7 @@ def _unflatten_dotted(doc: dict[str, Any]) -> dict[str, Any]:
     """Convert any top-level dotted keys (e.g. 'source.ip') into nested dicts without losing nested objects."""
     result: dict[str, Any] = {}
     for key, val in doc.items():
-        if "." in key and key not in ("labels",):
+        if "." in key:
             parts = key.split(".")
             cur = result
             for part in parts[:-1]:

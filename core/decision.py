@@ -316,6 +316,8 @@ def decide_batch(
     cfg = config or DecisionConfig()
     scores = np.asarray(test_errors, dtype=np.float64)
     val_arr = np.asarray(val_errors, dtype=np.float64)
+    if len(val_arr) == 0:
+        raise ValueError("val_errors must be non-empty.")
     val_mean = float(np.mean(val_arr))
     val_std = float(np.std(val_arr))
     percentiles = compute_empirical_percentiles(scores, val_arr)

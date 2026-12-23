@@ -29,7 +29,7 @@ from core.preprocess import run_preprocessing
 from core.presets import get_preset
 from core.profiler import AutoProfiler
 from core.registry import compute_meta_hash
-from core.schema import DatasetProfile, SourceSpec, slugify_name
+from core.schema import DatasetProfile, SourceSpec, atomic_write_json, slugify_name
 from core.train import train_model
 
 
@@ -336,8 +336,7 @@ class PipelineManager:
                 k: v.tolist() if hasattr(v, "tolist") else v
                 for k, v in metrics.items()
             }
-            with open(os.path.join(ws.eval_dir, "metrics.json"), "w", encoding="utf-8") as f:
-                json.dump(serializable_metrics, f, ensure_ascii=False, indent=2)
+            atomic_write_json(os.path.join(ws.eval_dir, "metrics.json"), serializable_metrics)
             if save_plot:
                 plot_path = os.path.join(ws.eval_dir, "anomaly_scores.png")
                 save_anomaly_plot(

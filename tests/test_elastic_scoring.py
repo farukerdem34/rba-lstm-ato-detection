@@ -178,3 +178,26 @@ def test_train_and_evaluate_regression(tmp_path) -> None:
     assert bundle["val_feat_log_mean"] is not None
     assert bundle["val_feat_log_std"] is not None
     assert bundle["val_feat_log_mean"].shape == (n_num,)
+
+
+def test_scoring_edge_cases_and_empty_val_guard() -> None:
+    import pytest
+
+    from core.decision import decide_batch
+    from core.evaluate import evaluate_predictions
+    from core.scoring import OneOfNScoreModel, ScoreNormalizer
+
+    m = OneOfNScoreModel().fit(np.array([1.0, 2.0, 3.0, 4.0]))
+    assert np.isfinite(m.threshold_for_alpha(1e-12))
+
+    m_const = OneOfNScoreModel().fit(np.array([1e-8] * 30))
+    assert np.isfinite(m_const.threshold_for_alpha(0.9))
+
+    norm = ScoreNormalizer().fit(np.array([0.1, 0.2, 0.3, 0.4, 0.5]))
+    out = norm.normalize(np.array([0.2]), log_p=np.array([np.nan]))
+    assert np.all(np.isfinite(out))
+
+    with pytest.raises(ValueError, match="val_errors must be non-empty"):
+        evaluate_predictions(np.array([0.1, 0.2]), np.array([]), np.array([0, 1]))
+    with pytest.raises(ValueError, match="val_errors must be non-empty"):
+        decide_batch(np.array([0.1, 0.2]), np.array([]))

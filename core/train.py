@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader
 
 from core.model import LSTMAutoencoder, RBADataset
 from core.registry import allocate_version_dir, commit_version, compute_meta_hash
+from core.schema import atomic_write_json
 from core.scoring import FeatureEqualizer, OneOfNScoreModel, ScoreNormalizer
 
 
@@ -112,6 +113,10 @@ def train_model(
 
     train_data = torch.load(os.path.join(data_dir, "train.pt"), weights_only=True)
     val_data = torch.load(os.path.join(data_dir, "val.pt"), weights_only=True)
+    if len(train_data["X_num"]) == 0:
+        raise ValueError("train.pt contains 0 windows; cannot train model.")
+    if len(val_data["X_num"]) == 0:
+        raise ValueError("val.pt contains 0 windows; cannot train model.")
 
     train_loader = DataLoader(
         RBADataset(train_data["X_num"], train_data["X_cat"]),
@@ -274,8 +279,7 @@ def train_model(
         "one_of_n_model": one_of_n_model.to_dict(),
         "score_normalizer": score_normalizer.to_dict(),
     }
-    with open(os.path.join(version_dir, "model_config.json"), "w", encoding="utf-8") as f:
-        json.dump(train_config, f, indent=2)
+    atomic_write_json(os.path.join(version_dir, "model_config.json"), train_config)
 
     commit_version(
         output_dir,
