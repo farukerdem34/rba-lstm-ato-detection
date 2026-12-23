@@ -136,11 +136,12 @@ def render_evaluation_section(
 
         sig_col, btn_col = st.columns([3, 2], vertical_alignment="bottom")
         with sig_col:
+            if "studio_sigma_slider" not in st.session_state:
+                st.session_state["studio_sigma_slider"] = float(st.session_state.sigma)
             sigma = st.slider(
                 t("studio.sigma_slider_label"),
                 min_value=0.5,
                 max_value=20.0,
-                value=float(st.session_state.sigma),
                 step=0.1,
                 help=TERMS["threshold_sigma"],
                 key="studio_sigma_slider",

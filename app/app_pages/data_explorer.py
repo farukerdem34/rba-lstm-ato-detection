@@ -599,10 +599,8 @@ with st.container(border=True):
             try:
                 if edited_cols is not None:
                     orig_map = {c.name: c for c in draft_prof.columns}
-                    rebuilt_cols: list[ColumnSpec] = []
-                    ts_col = draft_prof.timestamp_col
-                    ent_col: str | None = None
-                    lbl_col: str | None = None
+                    assignments: dict[str, str] = {}
+                    row_meta: dict[str, dict[str, object]] = {}
                     for _, row in edited_cols.iterrows():
                         cname = str(row["name"])
                         cdtype = str(row["dtype"])
@@ -611,31 +609,43 @@ with st.container(border=True):
                             cdtype = "ignore"
                         elif cdtype == "ignore":
                             crole = "none"
-                        if cdtype == "timestamp":
-                            ts_col = cname
-                        elif cdtype == "entity":
-                            ent_col = cname
-                        elif cdtype == "label":
-                            lbl_col = cname
+                        assignments[cname] = cdtype
+                        row_meta[cname] = {
+                            "role": crole,
+                            "embed": bool(row["embed"]),
+                            "track_novelty": bool(row["track_novelty"]),
+                            "track_change": bool(row["track_change"]),
+                            "distinct_24h": bool(row["distinct_24h"]),
+                            "log_scale": bool(row["log_scale"]),
+                        }
+                    # Enforce single-slot uniqueness for timestamp/entity/label.
+                    enforced_prof = apply_column_dtype_assignments(draft_prof, assignments)
+                    enforced_dtypes = {c.name: c.dtype for c in enforced_prof.columns}
+                    rebuilt_cols: list[ColumnSpec] = []
+                    for c in enforced_prof.columns:
+                        cname = c.name
+                        cdtype = enforced_dtypes[cname]
+                        rm = row_meta[cname]
+                        crole = str(rm["role"]) if cdtype != "ignore" else ("attack_ip" if rm["role"] == "attack_ip" else "none")
                         rebuilt_cols.append(
                             ColumnSpec(
                                 name=cname,
                                 dtype=cdtype,
                                 role=crole,
-                                embed=bool(row["embed"]) if cdtype != "ignore" else False,
-                                track_novelty=bool(row["track_novelty"]) if cdtype != "ignore" else False,
-                                track_change=bool(row["track_change"]) if cdtype != "ignore" else False,
-                                distinct_24h=bool(row["distinct_24h"]) if cdtype != "ignore" else False,
-                                log_scale=bool(row["log_scale"]) if cdtype != "ignore" else False,
+                                embed=bool(rm["embed"]) if cdtype != "ignore" else False,
+                                track_novelty=bool(rm["track_novelty"]) if cdtype != "ignore" else False,
+                                track_change=bool(rm["track_change"]) if cdtype != "ignore" else False,
+                                distinct_24h=bool(rm["distinct_24h"]) if cdtype != "ignore" else False,
+                                log_scale=bool(rm["log_scale"]) if cdtype != "ignore" else False,
                                 null_sentinels=orig_map[cname].null_sentinels,
                             )
                         )
                     updated_prof = replace(
                         draft_prof,
                         name=new_name.strip() or draft_prof.name,
-                        timestamp_col=ts_col,
-                        entity_col=ent_col,
-                        label_col=lbl_col,
+                        timestamp_col=enforced_prof.timestamp_col,
+                        entity_col=enforced_prof.entity_col,
+                        label_col=enforced_prof.label_col,
                         split_policy=str(new_split),
                         feature_packs=tuple(new_packs or ("temporal", "numeric", "categorical_novelty")),
                         columns=tuple(rebuilt_cols),
