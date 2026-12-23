@@ -228,3 +228,6 @@ artifacts/
 *.zip
 *.csv
 *.swp
+
+# Local AI agent overrides
+.claude/settings.local.json
