@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected behavior in rba_lstm
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please share concise reproduction steps so we can isolate and fix it quickly.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Briefly describe what went wrong.
+      placeholder: Short description of the issue
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - core/siem
+        - core/features / ML
+        - cli
+        - app (Streamlit)
+        - deploy / Elasticsearch / Kibana
+        - docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Include the exact command, config flags, or minimal snippet.
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, PyTorch version, and Elasticsearch/Kibana version if applicable.
+      placeholder: |
+        - OS:
+        - Python:
+        - PyTorch:
+        - Elasticsearch / Kibana (if applicable):
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Traceback
+      description: Paste any error output (redact API keys, passwords, or tokens).
+      render: text

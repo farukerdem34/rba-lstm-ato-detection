@@ -1,0 +1,81 @@
+name: Feature / Work Package
+description: Propose a feature, milestone work package, or structured improvement aligned with rba-lstm-po
+title: ""
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for milestone work packages and feature proposals. Keep scope small, measurable, and aligned with our architectural guardrails (`docs/roadmap.md`, `.agents/AGENTS.md`).
+
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective & Product Value
+      description: What problem does this solve, and why does it matter for operators or contributors?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Elasticsearch Sidecar / Worker
+        - Core ML / Streaming Detector
+        - Splunk / Adapter
+        - Streamlit UI
+        - Benchmarks / Tech Debt
+        - Docs / Examples
+    validations:
+      required: true
+
+  - type: textarea
+    id: in_scope
+    attributes:
+      label: In Scope
+      description: Concrete deliverables included in this work package.
+      placeholder: |
+        - Deliverable 1
+        - Deliverable 2
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of Scope
+      description: Explicitly list what will NOT be changed in this issue to prevent scope creep.
+      placeholder: |
+        - Non-goal 1
+
+  - type: textarea
+    id: interface_contract
+    attributes:
+      label: Proposed Interface Contract (Optional)
+      description: Protocols, classes, CLI flags, config/env keys, or file boundaries.
+
+  - type: textarea
+    id: dod
+    attributes:
+      label: Definition of Done (DoD)
+      description: Measurable, testable acceptance criteria.
+      value: |
+        - [ ] Implementation matches scope and interface contract
+        - [ ] Unit/integration tests added and `uv run pytest -q` passes 100%
+        - [ ] Relevant `docs/` updated (keeping `README.md` concise)
+        - [ ] Core/SIEM import hygiene remains leak-free
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: guardrails
+    attributes:
+      label: Guardrails Acknowledgment
+      options:
+        - label: Respects `torch.load(..., weights_only=True)` and ML zero-leakage rules (chronological split, normal-only train/val)
+          required: true
+        - label: Does not add heavy optional packages (e.g., `polars`, `streamlit`, `kafka`, `redis`) as mandatory core dependencies
+          required: true
+        - label: Preserves strict ECS 8.11 mapping compliance when touching SIEM event/alert schemas
+          required: false

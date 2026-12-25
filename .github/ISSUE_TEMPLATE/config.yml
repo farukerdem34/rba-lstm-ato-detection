@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Project Roadmap
+    url: https://github.com/farukerdem34/rba-lstm-ato-detection/blob/main/docs/roadmap.md
+    about: High-level phases, priorities, and release direction.
+  - name: Contributing Guide
+    url: https://github.com/farukerdem34/rba-lstm-ato-detection/blob/main/CONTRIBUTION.md
+    about: Setup instructions, coding conventions, and AI coding agent / MCP setup.
