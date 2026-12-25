@@ -6,7 +6,7 @@ In addition to batch training in Model Studio, `rba_lstm` includes a standalone 
 
 ```mermaid
 flowchart LR
-    SRC["EventSource\n(ParquetReplaySource / Injected / Custom JSON)"] --> FEAT["StreamFeatureState\nO(1) Causal Features"]
+    SRC["EventSource\n(ParquetReplaySource / Injected / Custom JSON)"] --> FEAT["CausalStreamState\nO(1) Causal Features"]
     FEAT --> DET["StreamingDetector\nTest-then-Train LSTM/GRU"]
     DET --> DEC["4-Tier RBA Decision\n+ Post-Inference Rules"]
     DEC --> SINK["AlertSink\n(InMemorySink / ECS JSONL / Splunk HEC)"]
@@ -30,8 +30,8 @@ To guarantee **zero label leakage** in streaming mode:
 
 1. **`WARMUP` Phase (first `warmup_events`, default `30`):**
    - Builds the initial sliding window buffer and performs initial gradient updates (`warmup_grad_steps`) so the autoencoder establishes a baseline error distribution.
-2. **`ONLINE` Phase (every subsequent event):**
-   - **Step 1 — Blind Scoring:** Extract causal features via `StreamFeatureState`, scale with the warmup-fit `StandardScaler`, score with `MSE` or `Mahalanobis`, compute empirical percentile, and apply 4-tier RBA decision + post-inference rules.
+2. **`MONITORING` Phase (every subsequent event):**
+   - **Step 1 — Blind Scoring:** Extract causal features via `CausalStreamState`, scale with the warmup-fit `StandardScaler`, score with `MSE` or `Mahalanobis`, compute empirical percentile, and apply 4-tier RBA decision + post-inference rules.
    - **Step 2 — ALLOW-Only Online Update:** Only windows classified as `ALLOW` are admitted into the replay buffer for online gradient steps (`online_grad_steps`) and rolling adaptive threshold calibration (`adaptive_window`), preventing anomalies from poisoning the baseline.
    - **Step 3 — Emit `SIEMAlert`:** Push structured alert with score, threshold, tier, top-3 feature explanations, triggered rules, and inference latency to all attached sinks.
 

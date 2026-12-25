@@ -4,6 +4,7 @@ Productization roadmap for **RBA-LSTM**, aligned with the project's locked archi
 
 - **Product Model:** Open-Core / Self-Hosted On-Prem SIEM plugin for SecOps & SIEM engineers (data stays on-prem).
 - **License:** **GNU GPLv3** (`LICENSE`).
+- **Active Backlog:** Tracked in [GitHub Issues & Milestones](https://github.com/farukerdem34/rba-lstm-ato-detection/issues).
 - **Release Cadence:** Milestone-based phases with measurable Definition of Done (DoD) gates (**70% productization / 30% R&D**).
 
 ---
@@ -40,18 +41,19 @@ Productization roadmap for **RBA-LSTM**, aligned with the project's locked archi
 
 ---
 
-## Phase 2 — Operational Maturity & Pilot Readiness (`v1.1`) `[PLANNED]`
+## Phase 2 — Operational Maturity & Pilot Readiness (`v1.1`) `[IN PROGRESS]`
 
-- [ ] **P2.1 · Load & Memory Soak Test:** 10K active users + continuous stream benchmark covering RAM ceiling, p99 inference latency, and checkpoint I/O overhead.
-- [ ] **P2.2 · Security & Enterprise Hygiene:** API key / mTLS authentication on FastAPI endpoints, structured JSON logging, and dead-letter queue for malformed ECS documents.
-- [ ] **P2.3 · Optional Horizontal Scaling Adapters:** Redis `StateStore` and Kafka `EventSource` plugins built on top of the existing v1.0 protocols.
+- [x] **P2.1 · Load & Memory Soak Test:** 10K-user soak benchmark (`rba-lstm benchmark soak`), `SQLiteStateStore.save_many()`, chunked `DetectorManager.flush_all(batch_size=128)`, sizing guide, and P2.3 triggers documented in [`docs/benchmarks.md`](benchmarks.md) Section 4 (100% restart parity).
+- [x] **P2.2 · Security & Enterprise Hygiene (`#5`):** mTLS/custom CA for ES client & FastAPI server, loopback-by-default + Bearer token `/feedback`, structured JSON logging with secret redaction, JSONL/ES Dead-Letter Queue (`rba_lstm_dlq_written_total`), and SOC source drill-down labels (`labels.source_index`, `labels.source_doc_id`).
+- [ ] **P2.3 · Optional Horizontal Scaling Adapters (`#3`):** Redis `StateStore` and Kafka `EventSource` plugins built on top of the existing v1.0 protocols.
+- [ ] **Tech Debt · Hot-User `save_state()` Payload Optimization (`#1`):** Reduce Zipf hot-user serialized state skew (17.5 MiB max vs. 14.8 KiB median) in `core/siem/_state_codec.py`.
 
 ---
 
 ## Phase 3 — Splunk Integration (`v2.0`) `[PLANNED]`
 
-- [ ] **P3.1 · `SplunkEventSource` & `SplunkHECSink`:** Live REST Search / Modular Input source and HEC sink over the existing CIM/HEC mappers.
-- [ ] **P3.2 · Splunk Technology Add-on (TA) / App Packaging:** CIM Authentication-compatible dashboards and alert actions.
+- [ ] **P3.1 · `SplunkEventSource` & `SplunkHECSink` (`#2`):** Live REST Search / Modular Input source and HEC sink over the existing CIM/HEC mappers.
+- [ ] **P3.2 · Splunk Technology Add-on (TA) / App Packaging (`#4`):** CIM Authentication-compatible dashboards and alert actions.
 
 ---
 

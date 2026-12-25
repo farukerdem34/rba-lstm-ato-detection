@@ -80,9 +80,10 @@ uv run rba-lstm worker --config deploy/worker.yaml --ensure-template
 
 - **Kibana (automated):** Run `uv run python deploy/scripts/setup_kibana.py --env-file <path>` to idempotently import [`deploy/kibana/dashboard.ndjson`](../deploy/kibana/dashboard.ndjson) (Data View `rba-lstm-alerts-dataview`, Discover search `rba-lstm-alerts-search`, Dashboard `rba-lstm-soc-overview`) and upsert [`deploy/kibana/detection-rule.json`](../deploy/kibana/detection-rule.json) (Security Detection Rule for `ALERT`/`BLOCK`).
 - **Health & Metrics:** `GET /health` and `GET /metrics` (Prometheus text format).
-- **SOC Analyst Feedback:**
+- **SOC Analyst Feedback:** `rba-lstm worker` binds to `127.0.0.1` by default and refuses non-loopback binds without `RBA_LSTM_API_TOKEN` / `api.token`:
   ```bash
-  curl -X POST http://localhost:8080/feedback \
+  curl -X POST http://127.0.0.1:8080/feedback \
+    -H "Authorization: Bearer $RBA_LSTM_API_TOKEN" \
     -H "Content-Type: application/json" \
     -d '{"user_id": "alice", "event_index": 42, "tag": "false_positive"}'
   ```

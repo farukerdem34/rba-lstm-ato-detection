@@ -434,7 +434,7 @@ ConnectionError: Connection refused by localhost:9200
    ```
 3. Start ES:
    ```bash
-   docker-compose -f deploy/docker-compose.yml up -d
+   docker compose up -d
    ```
 
 See [ELK Quickstart](elk-quickstart.md) for setup instructions.
@@ -456,7 +456,7 @@ AuthenticationException: security_exception
   ```
 - Or use the setup scripts:
   ```bash
-  uv run python deploy/scripts/01_setup_elasticsearch.py
+  uv run python deploy/scripts/setup_elasticsearch.py --env-file elastic/elastic-start-local/.env
   ```
 
 ---
