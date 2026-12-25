@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def _validate_file_exists(label: str, path: str | None) -> None:
+    if path and not Path(path).is_file():
+        raise FileNotFoundError(f"{label} file not found: {path}")
 
 
 @dataclass
@@ -16,12 +22,25 @@ class ElasticConfig:
     username: str | None = None
     password: str | None = None
     verify_certs: bool = True
+    ca_certs: str | None = None
+    client_cert: str | None = None
+    client_key: str | None = None
+    ssl_assert_fingerprint: str | None = None
     source_index: str = "logs-auth-*"
     alert_index: str = "rba-lstm-alerts"
     batch_size: int = 200
     poll_interval_sec: float = 2.0
     pit_keep_alive: str = "5m"
     min_alert_tier: str = "ALLOW"
+
+    def validate_tls(self) -> None:
+        if bool(self.client_cert) != bool(self.client_key):
+            raise ValueError(
+                "Both client_cert and client_key must be set together for Elasticsearch mTLS."
+            )
+        _validate_file_exists("Elasticsearch TLS ca_certs", self.ca_certs)
+        _validate_file_exists("Elasticsearch TLS client_cert", self.client_cert)
+        _validate_file_exists("Elasticsearch TLS client_key", self.client_key)
 
 
 @dataclass
@@ -60,6 +79,35 @@ class ApiConfig:
     host: str = "127.0.0.1"
     port: int = 8080
     token: str | None = None
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
+    ssl_ca_certs: str | None = None
+    require_client_cert: bool = False
+
+    def validate_tls(self) -> None:
+        if bool(self.ssl_certfile) != bool(self.ssl_keyfile):
+            raise ValueError("Both ssl_certfile and ssl_keyfile must be set together for API TLS.")
+        if self.require_client_cert:
+            if not (self.ssl_certfile and self.ssl_keyfile):
+                raise ValueError("require_client_cert requires ssl_certfile and ssl_keyfile.")
+            if not self.ssl_ca_certs:
+                raise ValueError("require_client_cert requires ssl_ca_certs.")
+        _validate_file_exists("API TLS ssl_certfile", self.ssl_certfile)
+        _validate_file_exists("API TLS ssl_keyfile", self.ssl_keyfile)
+        _validate_file_exists("API TLS ssl_ca_certs", self.ssl_ca_certs)
+
+    def uvicorn_ssl_kwargs(self) -> dict[str, Any]:
+        self.validate_tls()
+        kwargs: dict[str, Any] = {}
+        if self.ssl_certfile:
+            kwargs["ssl_certfile"] = self.ssl_certfile
+        if self.ssl_keyfile:
+            kwargs["ssl_keyfile"] = self.ssl_keyfile
+        if self.ssl_ca_certs:
+            kwargs["ssl_ca_certs"] = self.ssl_ca_certs
+        if self.require_client_cert:
+            kwargs["ssl_cert_reqs"] = ssl.CERT_REQUIRED
+        return kwargs
 
 
 @dataclass
@@ -106,6 +154,14 @@ class WorkerConfig:
             self.elastic.password = v
         if v := env.get("RBA_LSTM_ES_VERIFY_CERTS"):
             self.elastic.verify_certs = v.lower() in ("1", "true", "yes")
+        if v := env.get("RBA_LSTM_ES_CA_CERTS"):
+            self.elastic.ca_certs = v
+        if v := env.get("RBA_LSTM_ES_CLIENT_CERT"):
+            self.elastic.client_cert = v
+        if v := env.get("RBA_LSTM_ES_CLIENT_KEY"):
+            self.elastic.client_key = v
+        if v := env.get("RBA_LSTM_ES_SSL_FINGERPRINT"):
+            self.elastic.ssl_assert_fingerprint = v
         if v := env.get("RBA_LSTM_SOURCE_INDEX"):
             self.elastic.source_index = v
         if v := env.get("RBA_LSTM_ALERT_INDEX"):
@@ -124,4 +180,12 @@ class WorkerConfig:
             self.api.port = int(v)
         if v := env.get("RBA_LSTM_API_TOKEN"):
             self.api.token = v
+        if v := env.get("RBA_LSTM_API_SSL_CERTFILE"):
+            self.api.ssl_certfile = v
+        if v := env.get("RBA_LSTM_API_SSL_KEYFILE"):
+            self.api.ssl_keyfile = v
+        if v := env.get("RBA_LSTM_API_SSL_CA_CERTS"):
+            self.api.ssl_ca_certs = v
+        if v := env.get("RBA_LSTM_API_REQUIRE_CLIENT_CERT"):
+            self.api.require_client_cert = v.lower() in ("1", "true", "yes")
         return self

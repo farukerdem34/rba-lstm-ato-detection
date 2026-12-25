@@ -159,6 +159,7 @@ def format_elasticsearch_error(exc: Exception) -> str:
 
 def build_elasticsearch_client(cfg: ElasticConfig) -> Any:
     """Create a lazy-imported Elasticsearch client from an ``ElasticConfig``."""
+    cfg.validate_tls()
     try:
         from elasticsearch import Elasticsearch
     except ImportError as exc:
@@ -168,6 +169,14 @@ def build_elasticsearch_client(cfg: ElasticConfig) -> Any:
         ) from exc
 
     kwargs: dict[str, Any] = {"verify_certs": bool(cfg.verify_certs)}
+    if cfg.ca_certs:
+        kwargs["ca_certs"] = cfg.ca_certs
+    if cfg.client_cert:
+        kwargs["client_cert"] = cfg.client_cert
+    if cfg.client_key:
+        kwargs["client_key"] = cfg.client_key
+    if cfg.ssl_assert_fingerprint:
+        kwargs["ssl_assert_fingerprint"] = cfg.ssl_assert_fingerprint
     norm_key = normalize_api_key(cfg.api_key)
     if norm_key:
         kwargs["api_key"] = norm_key

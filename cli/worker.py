@@ -5,9 +5,19 @@ from __future__ import annotations
 import argparse
 import signal
 import threading
+from typing import Any
 
-from core.siem.config import WorkerConfig
+from core.siem.config import ApiConfig, WorkerConfig
 from core.siem.worker import SIEMWorker
+
+
+def build_uvicorn_kwargs(api_cfg: ApiConfig, *, log_level: str = "info") -> dict[str, Any]:
+    return {
+        "host": api_cfg.host,
+        "port": api_cfg.port,
+        "log_level": log_level,
+        **api_cfg.uvicorn_ssl_kwargs(),
+    }
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -23,11 +33,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> None:
     cfg = WorkerConfig.from_file(args.config) if args.config else WorkerConfig.from_env()
+    uvicorn_kwargs: dict[str, Any] | None = None
     if cfg.api.enabled and not args.no_api:
         if cfg.api.host not in ("127.0.0.1", "localhost", "::1") and not cfg.api.token:
             raise SystemExit(
                 "Refusing to bind API to non-loopback host without RBA_LSTM_API_TOKEN / api.token."
             )
+        uvicorn_kwargs = build_uvicorn_kwargs(cfg.api)
 
     worker = SIEMWorker(cfg)
 
@@ -51,7 +63,7 @@ def run(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    if cfg.api.enabled and not args.no_api:
+    if uvicorn_kwargs is not None:
         import uvicorn
 
         from core.siem.api import create_app
@@ -60,7 +72,7 @@ def run(args: argparse.Namespace) -> None:
         t = threading.Thread(
             target=uvicorn.run,
             args=(app,),
-            kwargs={"host": cfg.api.host, "port": cfg.api.port, "log_level": "info"},
+            kwargs=uvicorn_kwargs,
             daemon=True,
         )
         t.start()

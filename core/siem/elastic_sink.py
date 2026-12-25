@@ -34,6 +34,10 @@ class ElasticsearchAlertSink:
         username: str | None = None,
         password: str | None = None,
         verify_certs: bool = True,
+        ca_certs: str | None = None,
+        client_cert: str | None = None,
+        client_key: str | None = None,
+        ssl_assert_fingerprint: str | None = None,
         profile: DatasetProfile | None = None,
         min_tier: str = "ALLOW",
         batch_size: int = 200,
@@ -77,6 +81,10 @@ class ElasticsearchAlertSink:
                     username=username,
                     password=password,
                     verify_certs=verify_certs,
+                    ca_certs=ca_certs,
+                    client_cert=client_cert,
+                    client_key=client_key,
+                    ssl_assert_fingerprint=ssl_assert_fingerprint,
                 )
             )
             self._owns_client = True
