@@ -4,6 +4,7 @@ Single-user Account Takeover (ATO) anomaly detection using a PyTorch LSTM/GRU Au
 
 ## Workflow & Skills
 - Use `codebase-memory-mcp` (project `rba_lstm`) for codebase discovery before grep/glob (setup: [CONTRIBUTION.md](CONTRIBUTION.md#ai-coding-agents--mcp-setup)).
+- Use the `rba-lstm-po` skill for GitHub Issue/Milestone planning, backlog triage, DoD verification, and contributor onboarding.
 - Use the `ponytail` skill in `full` mode for coding tasks (minimal, clean changes).
 - Use the `atomic-commits` skill when staging and committing changes.
 
