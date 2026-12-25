@@ -77,13 +77,14 @@ uv run rba-lstm benchmark soak \
 |---|---:|---:|---:|---:|---:|---:|---|
 | **A: LRU Working-Set (Zipf, before fix)** | 1,000 / 10,000 | 30,000 | 126.60 | 3.10 / 6.85 / 83.79 | 1,015.06 | 270.42 | **PASS** (100/100) |
 | **A: LRU Working-Set (Zipf, `save_many`)** | 1,000 / 10,000 | 30,000 | 126.27 | 3.17 / 6.73 / 82.88 | 1,112.92* | 353.92 | **PASS** (100/100) |
+| **A: LRU Working-Set (Zipf, compact codec)** | 1,000 / 10,000 | 30,000 | 179.30 | 3.48 / 7.21 / 28.69 | 788.17 | 73.60 | **PASS** (100/100) |
 | **B1: Full Residency (WARMUP)** | 10,000 / 10,000 | 20,000 | 930.41 | 0.25 / 0.30 / 0.53 | 788.94 | 163.88 | **PASS** (100/100) |
 | **B2: Full Residency (MONITORING)** | 1,000 / 1,000 | 18,000 | 283.76 | 0.06 / 2.86 / 66.82† | 875.61 | 228.45 | **PASS** (50/50) |
 
 _\*Unchunked `save_many()` buffered all 1,000 serialized payloads in RAM; `DetectorManager.flush_all(batch_size=128)` now chunks transactions to keep checkpoint memory flat._
 _\†In Regime B2, `steady_state_resident` (post-warmup) alone sustains **462.94 EPS** (`p50=2.05 ms`, `p95=2.74 ms`, `p99=3.42 ms`); the overall `p99=66.82 ms` reflects one-time warmup-to-monitoring transitions._
 
-### 4.2 SQLite `StateStore` I/O — Before vs. After `save_many()`
+### 4.2 SQLite `StateStore` I/O — Before vs. After `save_many()` & Compact Codec
 
 In Regime A (`9,924` unique users, `12,029` LRU evictions, `16,052` saves, `13,029` loads, `326/326` duplicates detected, `194/194` out-of-order events detected, `23/60` feedback calls succeeded):
 
@@ -95,13 +96,27 @@ In Regime A (`9,924` unique users, `12,029` LRU evictions, `16,052` saves, `13,0
 | Final `flush_all()` (10,000 WARMUP users) | — | **1,682.2 ms** | `p99 = 0.086 ms/row` |
 | Post-saturation slope (MiB / 1k events) | 3.6419 (`bounded=True`) | 3.6421 (`bounded=True`) | Flat |
 
+**Compact `save_state()` codec (Issue #1 — measured `2026-12-25` on the same Regime A workload):**
+
+| Metric | Before (`save_many`, legacy v1) | After (dedup + `RBZ1` zlib) | Change |
+|---|---:|---:|---:|
+| Payload **p50** | 14.8 KiB | **3.74 KiB** (3,825 B) | **4.0× smaller** |
+| Payload **p95** | 19.1 KiB | **4.47 KiB** (4,577 B) | **4.3× smaller** |
+| Payload **p99** | 361 KiB | **138.7 KiB** (142,045 B) | **2.60× smaller*** |
+| Payload **max** | 17.5 MiB | **399.3 KiB** (408,841 B) | **44.9× smaller** |
+| Final `flush_all()` (1,000 users) | 6,426.9 ms | **2,726.4 ms** | **2.4× faster** |
+| Save p99 / Load p99 (ms) | 0.462 / 0.349 | **0.196 / 0.036** | **2.4× / 9.7× faster** |
+| SQLite Disk Total | 353.92 MiB | **73.60 MiB** (77.17 MB) | **4.8× smaller (-79.2%)** |
+| Peak RSS | 1,112.92 MiB | **788.17 MiB** | **-29.2%** |
+| Overall EPS / p99 latency | 126.27 / 82.88 ms | **179.30 / 28.69 ms** | **+42.0% EPS / 2.9× faster p99** |
+
+_\*In Zipf Regime A, `p99` users are freshly transitioned `MONITORING` detectors whose irreducible lossless neural state (`model` ~30 KB + Adam `exp_avg`/`exp_avg_sq` ~60 KB + `slow_weights` ~30 KB) accounts for ~120 KiB even after `zlib(level=1)`._
+
 ### 4.3 Key Bottleneck Findings
 
 1. **One-Time PyTorch Lazy Import (`+66.5 MiB`):** On the first user transition from `WARMUP` to `MONITORING` (initializing `torch.optim.Adam`), PyTorch 2.15 lazily imports `torch._dynamo` / `torch.distributed.tensor` (~66.5 MiB one-time process overhead). Fixed baseline RSS before user scaling is **~400–440 MiB**.
-2. **Hot-User `save_state()` Payload Skew:** In Zipf Regime A, median serialized payload is **14.8 KiB** (`p95 = 19.1 KiB`), but `p99` jumps to **361 KiB** and **max hits 17.5 MiB** for the hottest user. Two causes:
-   - `_event_records` retains up to `max_event_history=2000` full `(seq_len, n_features)` window copies per user (~4.3 KiB/event in `torch.save`).
-   - During change-point probation (`in_probation=True`), `cp_snapshot_b64` embeds a base64-encoded full snapshot inside `state_json` (doubling payload size). `StreamingDetector` now clears `self._cp_snapshot_bytes = None` before capturing a new snapshot to prevent any recursive nesting.
-3. **Why `flush_all()` is CPU-bound on Hot Users:** With `10,000` lightweight warmup users, `save_many()` flushes in **1.68 s**. With `1,000` Zipf users containing multi-megabyte hot histories, `flush_all()` takes **6.43 s** because `torch.save` zipfile serialization dominates SQLite write time.
+2. **Hot-User `save_state()` Payload Skew *(Resolved in Issue #1)*:** In the baseline Zipf Regime A run, median serialized payload was **14.8 KiB** (`p95 = 19.1 KiB`, `p99 = 361 KiB`, **max = 17.5 MiB**). `core/siem/_state_codec.py` now keeps `STATE_SCHEMA_VERSION = 1` backward-compatible while eliminating duplicate `(seq_len, n_features)` window copies across `_event_records`, `_replay_windows`, and `_anchor_windows` via a unified per-event row table, omitting non-latest `event_fields`, storing change-point probation snapshots with `include_history=False` as raw `uint8` tensors (instead of base64-in-JSON), stacking tensor lists, and framing the `torch.save` zipfile with `RBZ1` + `zlib(level=1)`. Max payload dropped **44.9×** (17.5 MiB → **399.3 KiB**), `p99` dropped **2.60×** (361 KiB → **138.7 KiB**), and SQLite disk dropped **4.8×** (353.92 MiB → **73.60 MiB**).
+3. **Why `flush_all()` Dropped 2.4×:** Eliminating overlapping window serialization and base64-encoded snapshots reduced 1,000-user Zipf `flush_all()` from **6.43 s** to **2.73 s** while increasing sustained Zipf throughput from **126.3 EPS** to **179.3 EPS**.
 
 ### 4.4 v1.0 Single-Node Sizing Recommendations & P2.3 Triggers
 
@@ -114,6 +129,6 @@ In Regime A (`9,924` unique users, `12,029` LRU evictions, `16,052` saves, `13,0
 **Memory formula (approximate):** `RSS ≈ 440 MiB (base + torch._dynamo) + 35 KiB × warmup_users + 475 KiB × monitoring_users` (plus extra headroom if hot users accumulate `max_event_history=2000` events).
 
 **P2.3 Redis / Kafka Scaling Triggers:**
-- Migrate `StateStore` from SQLite to **Redis** when you need **multi-replica horizontal scaling** (shared state across worker pods), sustained fleet throughput exceeds **~125–150 EPS under heavy LRU churn**, or single-file WAL checkpoint contention pushes reload `p99` past your SLO.
-- Before scaling long-lived hot users past a few thousand events each, consider lowering `max_event_history` or dropping redundant `(seq_len, n_features)` window copies in `core/siem/_state_codec.py`.
+- Migrate `StateStore` from SQLite to **Redis** when you need **multi-replica horizontal scaling** (shared state across worker pods), sustained fleet throughput exceeds **~175–180 EPS under heavy LRU churn**, or single-file WAL checkpoint contention pushes reload `p99` past your SLO.
+- With the compact `RBZ1` codec in place (max hot-user payload **399.3 KiB** at `max_event_history=2000`), further `p99` reductions for newly transitioned `MONITORING` users would require shrinking or lazily storing `slow_weights` / Adam state rather than event history.
 
