@@ -8,6 +8,7 @@ import threading
 from typing import Any
 
 from core.siem.config import ApiConfig, WorkerConfig
+from core.siem.logging_utils import configure_logging
 from core.siem.worker import SIEMWorker
 
 
@@ -33,13 +34,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> None:
     cfg = WorkerConfig.from_file(args.config) if args.config else WorkerConfig.from_env()
+    configure_logging(cfg.logging)
     uvicorn_kwargs: dict[str, Any] | None = None
     if cfg.api.enabled and not args.no_api:
         if cfg.api.host not in ("127.0.0.1", "localhost", "::1") and not cfg.api.token:
             raise SystemExit(
                 "Refusing to bind API to non-loopback host without RBA_LSTM_API_TOKEN / api.token."
             )
-        uvicorn_kwargs = build_uvicorn_kwargs(cfg.api)
+        uvicorn_kwargs = build_uvicorn_kwargs(cfg.api, log_level=cfg.logging.level.lower())
 
     worker = SIEMWorker(cfg)
 

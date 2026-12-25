@@ -111,11 +111,18 @@ class ApiConfig:
 
 
 @dataclass
+class LoggingConfig:
+    format: str = "text"
+    level: str = "INFO"
+
+
+@dataclass
 class WorkerConfig:
     elastic: ElasticConfig = field(default_factory=ElasticConfig)
     state: StateConfig = field(default_factory=StateConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     api: ApiConfig = field(default_factory=ApiConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> WorkerConfig:
@@ -124,6 +131,7 @@ class WorkerConfig:
             state=StateConfig(**(raw.get("state") or {})),
             detector=DetectorConfig(**(raw.get("detector") or {})),
             api=ApiConfig(**(raw.get("api") or {})),
+            logging=LoggingConfig(**(raw.get("logging") or {})),
         )
 
     @classmethod
@@ -188,4 +196,8 @@ class WorkerConfig:
             self.api.ssl_ca_certs = v
         if v := env.get("RBA_LSTM_API_REQUIRE_CLIENT_CERT"):
             self.api.require_client_cert = v.lower() in ("1", "true", "yes")
+        if v := env.get("RBA_LSTM_LOG_FORMAT"):
+            self.logging.format = v
+        if v := env.get("RBA_LSTM_LOG_LEVEL"):
+            self.logging.level = v
         return self
