@@ -227,3 +227,152 @@ def test_persistence_leaks_no_heavy_modules(tmp_path) -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0, res.stderr
+
+
+def test_compact_window_reconstruction_and_boundary_parity() -> None:
+    det = StreamingDetector.from_cold_start(seq_len=5, warmup_events=15, hidden_dim=8, num_layers=1, max_event_history=64)
+    for i in range(90):
+        det.score_event(_ev("u", i))
+    assert len(det._event_records) == 64
+
+    reloaded = StreamingDetector.from_state(det.save_state())
+    assert list(reloaded._event_record_order) == list(det._event_record_order)
+    assert len(reloaded._replay_windows) == len(det._replay_windows)
+    for w1, w2 in zip(det._replay_windows, reloaded._replay_windows):
+        assert w1[0] == w2[0] and w1[3] == w2[3]
+        assert np.array_equal(w1[1], w2[1]) and np.array_equal(w1[2], w2[2])
+    for idx in det._event_record_order:
+        orig_rec = det._event_records[idx]
+        rel_rec = reloaded._event_records[idx]
+        assert np.array_equal(orig_rec["num_seq"], rel_rec["num_seq"])
+        assert np.array_equal(orig_rec["cat_seq"], rel_rec["cat_seq"])
+        assert np.array_equal(orig_rec["scaled_num"], rel_rec["scaled_num"])
+        assert np.array_equal(orig_rec["cat_vec"], rel_rec["cat_vec"])
+        assert orig_rec["window_ids"] == rel_rec["window_ids"]
+        assert orig_rec["tier"] == rel_rec["tier"]
+        assert orig_rec["trained_as_normal"] == rel_rec["trained_as_normal"]
+
+    # Boundary (earliest retained) and latest feedback parity
+    early_idx = det._event_record_order[0]
+    latest_idx = det._event_counter - 1
+    assert reloaded._event_records[latest_idx]["event_fields"] is not None
+    assert det.record_feedback(early_idx, "false_positive")["action"] == reloaded.record_feedback(
+        early_idx, "false_positive"
+    )["action"]
+    reloaded._last_baseline_fields = None
+    res_latest = reloaded.record_feedback(latest_idx, "false_positive")
+    assert res_latest["action"] == "trained_fp_as_normal"
+    assert reloaded._last_baseline_fields is not None
+
+
+def test_hot_user_payload_size_and_cp_probation_rollback() -> None:
+    from core.siem._state_codec import save_detector_state
+
+    det = StreamingDetector.from_cold_start(
+        seq_len=8, warmup_events=15, hidden_dim=16, num_layers=1, max_event_history=2000
+    )
+    for i in range(2000):
+        det.score_event(_ev("hot", i))
+
+    det._change_point.in_probation = True
+    det._change_point.probation_remaining = 5
+    det._cp_snapshot_bytes = save_detector_state(det, include_history=False)
+
+    payload = det.save_state()
+    assert len(payload) < 550_000, f"Expected compact hot-user payload < 550 KB, got {len(payload)} bytes"
+
+    reloaded = StreamingDetector.from_state(payload)
+    assert reloaded._change_point.in_probation is True
+    assert reloaded._cp_snapshot_bytes is not None
+    reloaded._restore_cp_snapshot()
+    assert reloaded._change_point.in_probation is False
+    assert reloaded._cp_snapshot_bytes is None
+
+
+def test_legacy_v1_state_payload_backward_compatibility() -> None:
+    import base64
+    import json
+    import zlib
+
+    from core.siem._state_codec import _ZLIB_MAGIC
+
+    det = StreamingDetector.from_cold_start(**KW)
+    for i in range(36):
+        det.score_event(_ev("legacy", i))
+
+    # Build a legacy v1 payload (uncompressed list-of-tensors + record_num/record_cat + cp_snapshot_b64)
+    raw_bytes = det.save_state()
+    if raw_bytes.startswith(_ZLIB_MAGIC):
+        raw_bytes = zlib.decompress(raw_bytes[len(_ZLIB_MAGIC) :])
+    raw_env = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
+    state = json.loads(raw_env["state_json"])
+    records = [det._event_records[i] for i in det._event_record_order if i in det._event_records]
+
+    def t(arr: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(np.ascontiguousarray(arr)).clone()
+
+    cp_bytes = b"legacy-cp-snapshot"
+    state["cp_snapshot_b64"] = base64.b64encode(cp_bytes).decode("ascii")
+    state["change_point"]["in_probation"] = True
+    state["change_point"]["probation_remaining"] = 3
+    state.pop("extra_wids", None)
+    state["records_meta"] = [
+        [
+            r["event_index"],
+            list(r["window_ids"]),
+            r["tier"],
+            bool(r["trained_as_normal"]),
+            bool(r.get("popped_from_window", False)),
+            None,
+        ]
+        for r in records
+    ]
+    legacy_tensors = {
+        "window_num": [t(x) for x in det._window_num],
+        "window_cat": [t(x) for x in det._window_cat],
+        "replay_num": [t(w[1]) for w in det._replay_windows],
+        "replay_cat": [t(w[2]) for w in det._replay_windows],
+        "attack_num": [t(w[1]) for w in det._attack_windows],
+        "attack_cat": [t(w[2]) for w in det._attack_windows],
+        "anchor_num": [t(w[1]) for w in det._anchor_windows],
+        "anchor_cat": [t(w[2]) for w in det._anchor_windows],
+        "slow_weights": (
+            None
+            if det._slow_weights is None
+            else {k: v.detach().cpu().clone() for k, v in det._slow_weights.items()}
+        ),
+        "res_buffer": [t(x) for x in det._res_buffer],
+        "calibrated_mse": t(det._calibrated_mse_errors),
+        "calibrated_maha": t(det._calibrated_maha_errors),
+        "maha_mu": None if det._maha_mu is None else t(det._maha_mu),
+        "maha_precision": None if det._maha_precision is None else t(det._maha_precision),
+        "cold_raw": [t(raw) for _, raw, _ in det._cold_buffer],
+        "record_num": [t(r["num_seq"]) for r in records],
+        "record_cat": [t(r["cat_seq"]) for r in records],
+        "record_scaled_num": [t(r["scaled_num"]) for r in records],
+        "record_cat_vec": [t(r["cat_vec"]) for r in records],
+        "model": det.model.state_dict(),
+        "optimizer": det.optimizer.state_dict(),
+    }
+    buf = io.BytesIO()
+    torch.save(
+        {"schema_version": 1, "state_json": json.dumps(state), "tensors": legacy_tensors},
+        buf,
+        _use_new_zipfile_serialization=True,
+    )
+    reloaded = StreamingDetector.from_state(buf.getvalue())
+    assert reloaded._event_counter == det._event_counter
+    assert reloaded._cp_snapshot_bytes == cp_bytes
+    assert reloaded._change_point.in_probation is True
+    assert list(reloaded._event_record_order) == list(det._event_record_order)
+    assert len(reloaded._replay_windows) == len(det._replay_windows)
+    for w1, w2 in zip(det._replay_windows, reloaded._replay_windows):
+        assert w1[0] == w2[0] and w1[3] == w2[3]
+        assert np.array_equal(w1[1], w2[1]) and np.array_equal(w1[2], w2[2])
+    assert len(reloaded._anchor_windows) == len(det._anchor_windows)
+    for w1, w2 in zip(det._anchor_windows, reloaded._anchor_windows):
+        assert w1[0] == w2[0] and w1[3] == w2[3]
+        assert np.array_equal(w1[1], w2[1]) and np.array_equal(w1[2], w2[2])
+    for idx in det._event_record_order:
+        assert np.array_equal(det._event_records[idx]["num_seq"], reloaded._event_records[idx]["num_seq"])
+        assert np.array_equal(det._event_records[idx]["cat_seq"], reloaded._event_records[idx]["cat_seq"])
