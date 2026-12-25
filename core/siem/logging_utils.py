@@ -20,7 +20,7 @@ _SENSITIVE_KEY_PARTS = (
     "authorization",
     "secret",
 )
-_CREDENTIAL_RE = re.compile(r"(?i)\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=-]+")
+_CREDENTIAL_RE = re.compile(r"(?i)\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=:-]+")
 _STANDARD_LOG_ATTRS = frozenset(
     {
         "args",
