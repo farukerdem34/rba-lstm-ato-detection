@@ -110,6 +110,15 @@ Draft a GitHub Issue if appropriate and ask for confirmation before running `gh 
 3. Ensure the PR/commit links `Closes #<N>`.
 4. In **Maintainer Mode**, draft the verification comment and ask confirmation before running `gh issue comment` / `gh issue close`. In **Contributor Mode**, provide a clean PR checklist and summary ready to paste.
 
+### E. Creating a GitHub Issue ("open an issue", "log this bug/work package")
+1. **Duplicate check:** Search existing open issues first (`gh issue list --state open --search "<keywords>"`) to avoid duplicates.
+2. **Choose template structure** (matching `.github/ISSUE_TEMPLATE/`):
+   - **Bug (`bug`):** Summary, Affected Component, Steps to Reproduce, Expected vs. Actual Behavior, Environment, and redacted Logs / Traceback.
+   - **Feature / Work Package (`enhancement`):** Run new ideas through Workflow C's Scope Creep Gate first, then draft Objective & Product Value, Area, In Scope, Out of Scope, Proposed Interface Contract (optional), measurable DoD checkboxes, and Guardrail checks.
+3. **Assign metadata:** In **Maintainer Mode** (`push: true`), pick the matching Milestone (`gh api repos/{owner}/{repo}/milestones --jq '.[].title'`) and labels (`gh label list`). In **Contributor Mode**, omit `--milestone` / `--label` if permissions restrict them.
+4. **Write Safety Gate:** Show a concise preview (title, milestone, labels, structured body) and wait for explicit confirmation before mutating GitHub (unless the user explicitly instructed to create it immediately).
+5. **Create & report:** Run `gh issue create --title "<title>" --body-file -` (plus `--milestone` / `--label` when permitted) and return the resulting issue number and URL.
+
 ---
 
 ## 5. Language & Tone
