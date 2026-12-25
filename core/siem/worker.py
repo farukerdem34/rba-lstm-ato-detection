@@ -11,11 +11,23 @@ from typing import Any
 from core.presets import ecs_auth_profile
 from core.schema import DatasetProfile
 from core.siem.config import WorkerConfig
+from core.siem.dlq import DeadLetterQueue, build_dlq
 from core.siem.manager import DetectorManager
 from core.siem.state_store import SQLiteStateStore
 import contextlib
 
 logger = logging.getLogger(__name__)
+
+
+class _CountingDLQProxy:
+    def __init__(self, worker: SIEMWorker) -> None:
+        self._worker = worker
+
+    def write(self, record: dict[str, Any]) -> None:
+        self._worker.record_dlq(record)
+
+    def close(self) -> None:
+        pass
 
 
 class SIEMWorker:
@@ -29,11 +41,20 @@ class SIEMWorker:
         sink: Any | None = None,
         state_store: SQLiteStateStore | None = None,
         profile: DatasetProfile | None = None,
+        dlq: DeadLetterQueue | None = None,
     ) -> None:
         self.config = config
         self.profile = profile or ecs_auth_profile()
         self._owns_store = state_store is None
         self.state_store = state_store or SQLiteStateStore(config.state.db_path)
+
+        if dlq is not None:
+            self.dlq: DeadLetterQueue | None = dlq
+            self._owns_dlq = False
+        else:
+            self.dlq = build_dlq(config.dlq, config.elastic)
+            self._owns_dlq = self.dlq is not None
+        dlq_proxy = _CountingDLQProxy(self) if self.dlq is not None else None
 
         det_cfg = config.detector
         self.manager = DetectorManager(
@@ -90,6 +111,7 @@ class SIEMWorker:
                 pit_keep_alive=config.elastic.pit_keep_alive,
                 cursor_store=cursor_store,
                 auto_commit=False,
+                dlq=dlq_proxy,
             )
             self._owns_source = True
 
@@ -113,6 +135,7 @@ class SIEMWorker:
                 profile=self.profile,
                 min_tier=config.elastic.min_alert_tier,
                 batch_size=config.elastic.batch_size,
+                on_permanent_failure=self._handle_permanent_sink_failure if self.dlq is not None else None,
             )
             self._owns_sink = True
 
@@ -124,6 +147,30 @@ class SIEMWorker:
         self.alerts_emitted: int = 0
         self.feedback_total: int = 0
         self.poll_errors: int = 0
+        self.dlq_written_total: int = 0
+
+    def record_dlq(self, record: dict[str, Any]) -> None:
+        if self.dlq is None:
+            return
+        try:
+            self.dlq.write(record)
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to write record to DLQ")
+            return
+        with self._metrics_lock:
+            self.dlq_written_total += 1
+
+    def _handle_permanent_sink_failure(self, doc: dict[str, Any], action_res: dict[str, Any]) -> None:
+        self.record_dlq(
+            {
+                "stage": "sink_bulk",
+                "source_index": action_res.get("_index") or self.config.elastic.alert_index,
+                "source_doc_id": action_res.get("_id") or (doc.get("event") or {}).get("id"),
+                "status": action_res.get("status"),
+                "error": action_res.get("error"),
+                "raw_payload": doc,
+            }
+        )
 
     def run_once(self) -> dict[str, int]:
         events = self.source.poll_batch() if hasattr(self.source, "poll_batch") else []
@@ -193,6 +240,7 @@ class SIEMWorker:
                 "alerts_emitted": self.alerts_emitted,
                 "feedback_total": self.feedback_total,
                 "poll_errors": self.poll_errors,
+                "dlq_written_total": self.dlq_written_total,
                 "last_poll_at": self.last_poll_at,
             }
 
@@ -217,6 +265,9 @@ class SIEMWorker:
             "# HELP rba_lstm_poll_errors_total Total poll loop errors",
             "# TYPE rba_lstm_poll_errors_total counter",
             f"rba_lstm_poll_errors_total {snap['poll_errors']}",
+            "# HELP rba_lstm_dlq_written_total Total records written to the Dead-Letter Queue",
+            "# TYPE rba_lstm_dlq_written_total counter",
+            f"rba_lstm_dlq_written_total {snap['dlq_written_total']}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -235,3 +286,6 @@ class SIEMWorker:
         if self._owns_store:
             with contextlib.suppress(Exception):
                 self.state_store.close()
+        if self._owns_dlq and self.dlq is not None:
+            with contextlib.suppress(Exception):
+                self.dlq.close()

@@ -124,8 +124,10 @@ class ElasticsearchEventSource:
         max_retries: int = 3,
         backoff_base_sec: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
+        dlq: Any | None = None,
     ) -> None:
         self.index = index
+        self.dlq = dlq
         self.batch_size = max(1, int(batch_size))
         self.pit_keep_alive = pit_keep_alive
         self.query_filter = (
@@ -236,21 +238,33 @@ class ElasticsearchEventSource:
             src = hit.get("_source")
             if not isinstance(src, dict):
                 self.malformed_hits += 1
+                self._write_dlq(hit, "Malformed hit: _source is not a JSON object")
                 if hit.get("sort") is not None:
                     next_cursor.last_sort = list(hit["sort"])
                 continue
             try:
-                if "event" not in src or not isinstance(src.get("event"), dict) or not src["event"].get("id"):
-                    src = dict(src)
-                    ev_obj = dict(src.get("event") or {})
+                src_copy = dict(src)
+                if "event" not in src_copy or not isinstance(src_copy.get("event"), dict) or not src_copy["event"].get("id"):
+                    ev_obj = dict(src_copy.get("event") or {})
                     if hit.get("_id"):
                         ev_obj.setdefault("id", str(hit["_id"]))
-                    src["event"] = ev_obj
-                ev = EventRecord.from_ecs_dict(src)
+                    src_copy["event"] = ev_obj
+                hit_index = hit.get("_index")
+                hit_id = hit.get("_id")
+                if hit_index is not None or hit_id is not None:
+                    labels_obj = dict(src_copy["labels"]) if isinstance(src_copy.get("labels"), dict) else {}
+                    if hit_index is not None and "source_index" not in labels_obj and "labels.source_index" not in src_copy:
+                        labels_obj["source_index"] = str(hit_index)
+                    if hit_id is not None and "source_doc_id" not in labels_obj and "labels.source_doc_id" not in src_copy:
+                        labels_obj["source_doc_id"] = str(hit_id)
+                    if labels_obj:
+                        src_copy["labels"] = labels_obj
+                ev = EventRecord.from_ecs_dict(src_copy)
                 events.append(ev)
             except Exception as exc:  # noqa: BLE001
                 self.malformed_hits += 1
                 logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
+                self._write_dlq(hit, str(exc))
                 if hit.get("sort") is not None:
                     next_cursor.last_sort = list(hit["sort"])
                 if isinstance(src, dict) and src.get("@timestamp") is not None:
@@ -266,6 +280,22 @@ class ElasticsearchEventSource:
         if hits and self.auto_commit:
             self.commit_cursor()
         return events
+
+    def _write_dlq(self, hit: dict[str, Any], error: str) -> None:
+        if self.dlq is None:
+            return
+        try:
+            self.dlq.write(
+                {
+                    "stage": "source_parse",
+                    "source_index": hit.get("_index"),
+                    "source_doc_id": hit.get("_id"),
+                    "error": error,
+                    "raw_payload": hit,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to write malformed hit %s to DLQ", hit.get("_id"))
 
     def commit_cursor(self) -> None:
         """Persist the latest read cursor after downstream scoring and alert flush succeed."""

@@ -117,12 +117,23 @@ class LoggingConfig:
 
 
 @dataclass
+class DlqConfig:
+    enabled: bool = False
+    backend: str = "jsonl"
+    path: str = "artifacts/rba_lstm_dlq.jsonl"
+    index: str = "rba-lstm-dlq"
+    max_bytes: int = 10_485_760
+    backup_count: int = 5
+
+
+@dataclass
 class WorkerConfig:
     elastic: ElasticConfig = field(default_factory=ElasticConfig)
     state: StateConfig = field(default_factory=StateConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     api: ApiConfig = field(default_factory=ApiConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    dlq: DlqConfig = field(default_factory=DlqConfig)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> WorkerConfig:
@@ -132,6 +143,7 @@ class WorkerConfig:
             detector=DetectorConfig(**(raw.get("detector") or {})),
             api=ApiConfig(**(raw.get("api") or {})),
             logging=LoggingConfig(**(raw.get("logging") or {})),
+            dlq=DlqConfig(**(raw.get("dlq") or {})),
         )
 
     @classmethod
@@ -200,4 +212,12 @@ class WorkerConfig:
             self.logging.format = v
         if v := env.get("RBA_LSTM_LOG_LEVEL"):
             self.logging.level = v
+        if v := env.get("RBA_LSTM_DLQ_ENABLED"):
+            self.dlq.enabled = v.lower() in ("1", "true", "yes")
+        if v := env.get("RBA_LSTM_DLQ_BACKEND"):
+            self.dlq.backend = v
+        if v := env.get("RBA_LSTM_DLQ_PATH"):
+            self.dlq.path = v
+        if v := env.get("RBA_LSTM_DLQ_INDEX"):
+            self.dlq.index = v
         return self
