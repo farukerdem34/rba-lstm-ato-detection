@@ -407,3 +407,9 @@ Run the Elasticsearch sidecar polling loop and optional FastAPI `/health`, `/met
 ```bash
 rba-lstm worker --config deploy/worker.yaml --ensure-template
 ```
+
+Key environment variable overrides:
+- **Elasticsearch TLS/mTLS:** `RBA_LSTM_ES_CA_CERTS`, `RBA_LSTM_ES_CLIENT_CERT`, `RBA_LSTM_ES_CLIENT_KEY`, `RBA_LSTM_ES_SSL_FINGERPRINT`
+- **Worker API Auth & TLS/mTLS:** `RBA_LSTM_API_TOKEN`, `RBA_LSTM_API_SSL_CERTFILE`, `RBA_LSTM_API_SSL_KEYFILE`, `RBA_LSTM_API_SSL_CA_CERTS`, `RBA_LSTM_API_REQUIRE_CLIENT_CERT`
+- **Logging:** `RBA_LSTM_LOG_FORMAT` (`text` | `json`), `RBA_LSTM_LOG_LEVEL` (default `INFO`)
+- **Dead-Letter Queue:** `RBA_LSTM_DLQ_ENABLED` (`true`/`false`), `RBA_LSTM_DLQ_BACKEND` (`jsonl` | `elasticsearch`), `RBA_LSTM_DLQ_PATH`, `RBA_LSTM_DLQ_INDEX`

@@ -1,5 +1,10 @@
 elastic:
   url: "http://localhost:9200"
+  verify_certs: true
+  # ca_certs: "/etc/rba-lstm/certs/ca.crt"
+  # client_cert: "/etc/rba-lstm/certs/client.crt"
+  # client_key: "/etc/rba-lstm/certs/client.key"
+  # ssl_assert_fingerprint: ""
   source_index: "logs-auth-*"
   alert_index: "rba-lstm-alerts"
   batch_size: 200
@@ -27,3 +32,20 @@ api:
   enabled: true
   host: "127.0.0.1"
   port: 8080
+  # token: ""
+  # ssl_certfile: "/etc/rba-lstm/certs/server.crt"
+  # ssl_keyfile: "/etc/rba-lstm/certs/server.key"
+  # ssl_ca_certs: "/etc/rba-lstm/certs/ca.crt"
+  require_client_cert: false
+
+logging:
+  format: "text" # "text" or "json"
+  level: "INFO"
+
+dlq:
+  enabled: false
+  backend: "jsonl" # "jsonl" or "elasticsearch"
+  path: "/var/lib/rba-lstm/dlq.jsonl"
+  index: "rba-lstm-dlq"
+  max_bytes: 10485760
+  backup_count: 5
