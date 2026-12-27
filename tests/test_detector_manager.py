@@ -179,3 +179,47 @@ def test_record_feedback_evicted_user_loads_state_once(tmp_path: Path) -> None:
     assert out["tag"] == "false_positive"
     assert load_calls == 1
     store.close()
+
+
+def test_acquire_entry_waits_and_discards_when_evicting_set_during_load(tmp_path: Path) -> None:
+    import threading
+
+    from core.siem.state_store import SQLiteStateStore
+
+    store = SQLiteStateStore(tmp_path / "race.db")
+    load_started = threading.Event()
+    allow_load_finish = threading.Event()
+    load_count = 0
+
+    orig_load = store.load
+
+    def _delayed_load(uid: str) -> bytes | None:
+        nonlocal load_count
+        load_count += 1
+        if load_count == 1:
+            load_started.set()
+            allow_load_finish.wait(timeout=5.0)
+        return orig_load(uid)
+
+    store.load = _delayed_load  # type: ignore[method-assign]
+    mgr = DetectorManager(detector_kwargs=KW, state_store=store)
+    result: list = []
+    t = threading.Thread(target=lambda: result.append(mgr._acquire_entry("alice")))
+    t.start()
+    assert load_started.wait(timeout=5.0)
+
+    evict_barrier = threading.Event()
+    with mgr._registry_lock:
+        mgr._evicting["alice"] = evict_barrier
+    allow_load_finish.set()
+    # Thread should block on evict_barrier rather than inserting stale candidate.
+    t.join(timeout=0.1)
+    assert t.is_alive()
+    with mgr._registry_lock:
+        mgr._evicting.pop("alice", None)
+    evict_barrier.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert load_count == 2
+    assert len(result) == 1
+    store.close()

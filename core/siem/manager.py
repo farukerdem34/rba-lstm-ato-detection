@@ -101,11 +101,15 @@ class DetectorManager:
             # Load / factory may be slow (disk I/O) -> build outside the global lock.
             candidate = _Entry(detector=self._create_detector(user_id, preloaded_payload=preloaded_payload))
             victims: list[tuple[str, _Entry]] = []
+            pending_after: threading.Event | None = None
             with self._registry_lock:
                 entry = self._entries.get(user_id)
                 if entry is not None:
                     self._entries.move_to_end(user_id)
+                elif user_id in self._evicting:
+                    pending_after = self._evicting[user_id]
                 elif self._evict_gen.get(user_id, 0) != gen:
+                    preloaded_payload = None
                     continue  # user was evicted (and re-saved) while we loaded -> our copy is stale
                 else:
                     entry = candidate
@@ -113,6 +117,10 @@ class DetectorManager:
                     while len(self._entries) > self.max_active_users:
                         victims.append(self._pop_for_eviction_locked())
                         self._evictions_lru += 1
+            if pending_after is not None:
+                pending_after.wait()
+                preloaded_payload = None
+                continue
             self._finalize_evictions(victims)
             return entry
 
