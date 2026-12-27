@@ -11,7 +11,7 @@ flowchart LR
 ```
 
 - **`core/`** has zero dependencies on `cli/`, `app/`, `argparse`, or `streamlit`.
-- **`cli/`** depends only on `core/` and provides thin `argparse` command wrappers (all 10 subcommands).
+- **`cli/`** depends only on `core/` and provides thin `argparse` command wrappers (all 11 subcommands).
 - **`app/`** depends only on `core/` (and its own `app/components/` and `app/utils/` helpers) and never imports from `cli/`.
 
 ## Repository Layout
@@ -30,7 +30,7 @@ rba_lstm/
 │   ├── synthetic.py              # Profile-driven heuristic & SDV synthetic entity generator
 │   ├── sdv_engine.py             # SDV 2.2 synthesizers (GaussianCopula, CTGAN, TVAE, PAR) + CAG
 │   ├── features/
-│   │   ├── engine.py             # Modular causal FeaturePlan & batch feature computation
+│   │   ├── engine.py             # Modular causal FeaturePlan, batch computation & O(1) CausalStreamState
 │   │   └── parsing.py            # Timestamps, binary normalization, UA/IP parsing helpers
 │   ├── preprocess.py             # Adaptive chronological splitting, Train-only scaling, 3D windowing
 │   ├── model.py                  # RBADataset & LSTMAutoencoder (LSTM/GRU + Entity Embeddings)
@@ -42,12 +42,25 @@ rba_lstm/
 │   ├── autotune.py               # Bounded preprocess suggestion, HP search & sigma calibration
 │   ├── benchmark.py              # Latency/EPS, per-scenario evaluation & behavioral drift study
 │   └── siem/
-│       ├── schema.py             # EventRecord, SIEMAlert, Elasticsearch ECS & Splunk HEC mappers
-│       ├── features.py           # O(1) incremental StreamFeatureState with batch parity
+│       ├── schema.py             # EventRecord, SIEMAlert, Elasticsearch ECS, Splunk HEC & BucketRollupAggregator
+│       ├── config.py             # Typed WorkerConfig, ElasticConfig, ApiConfig, DlqConfig, LoggingConfig
+│       ├── detector.py           # StreamingDetector (prequential online learning & cold-start warmup)
+│       ├── drift.py              # TimeDecayedStats, UndoableChangePointDetector, Persistence & Sketches
+│       ├── manager.py            # Multi-user DetectorManager (two-level locking, LRU + idle-TTL eviction)
+│       ├── state_store.py        # StateStore protocol & WAL-mode SQLiteStateStore
+│       ├── _state_codec.py       # Compact RBZ1 zlib + deduplicated window state serialization
+│       ├── elastic_source.py     # Elasticsearch PIT + search_after EventSource & SQLiteCursorStore
+│       ├── elastic_sink.py       # Idempotent Elasticsearch Bulk AlertSink, template & ILM provisioning
+│       ├── dlq.py                # Dead-letter queue protocol, JSONL & Elasticsearch DLQ backends
+│       ├── logging_utils.py      # Structured JSON logging & secret redaction formatters
+│       ├── worker.py             # Long-running SIEMWorker (EventSource -> DetectorManager -> AlertSink)
+│       ├── api.py                # Thin FastAPI service (/health, /metrics, Bearer-auth /feedback)
+│       ├── live_session.py       # LiveElasticSession & CompositeAlertSink for Streamlit live mode
+│       ├── soak.py               # Multi-user 10K soak, memory & SQLite I/O benchmark harness
 │       ├── adapters.py           # ParquetReplaySource, InMemorySink, JsonlFileSink, AnomalyInjectorFactory
-│       └── engine.py             # StreamingDetector, SIEMSimulationEngine & prequential runner
-├── cli/                          # Unified CLI (`uv run python -m cli <subcommand>`)
-│   ├── __main__.py / main.py     # Subcommand dispatcher
+│       └── engine.py             # SIEMSimulationEngine & prequential simulation runner
+├── cli/                          # Unified CLI (`uv run python -m cli <subcommand>` / `rba-lstm <subcommand>`)
+│   ├── __main__.py / main.py     # Subcommand dispatcher (11 subcommands, lazy imports)
 │   ├── _profile.py               # Profile resolution helper (JSON path, preset, or dataset ID)
 │   ├── profile.py                # `profile` (presets, inspect)
 │   ├── pipeline.py               # `pipeline` (register, datasets, entities, status, run)
@@ -57,8 +70,9 @@ rba_lstm/
 │   ├── train.py                  # `train`
 │   ├── evaluate.py               # `evaluate`
 │   ├── model.py                  # `model` (list, rollback, prune)
-│   ├── benchmark.py              # `benchmark` (latency, scenarios, drift, all)
-│   └── simulate.py               # `simulate`
+│   ├── benchmark.py              # `benchmark` (latency, scenarios, drift, all, soak)
+│   ├── simulate.py               # `simulate`
+│   └── worker.py                 # `worker` (Elasticsearch sidecar worker & FastAPI server)
 ├── app/                          # Multipage Streamlit web application
 │   ├── main.py                   # Entrypoint (`uv run streamlit run app/main.py`)
 │   ├── app_pages/
@@ -108,7 +122,7 @@ rba_lstm/
 | `core/autotune.py` | `suggest_preprocess_params`, `tune_model_hyperparams`, `find_optimal_sigma` | Provides leakage-free preprocessing recommendations, validation-MSE HP search, and conformal/FAR-constrained sigma calibration. |
 | `core/sdv_engine.py` | `SYNTHESIZER_CHOICES`, `generate_sdv_data` | Runs SDV 2.2 synthesizers with `FixedCombinations` (CAG) constraints and official SDV quality/diagnostic reports. |
 | `core/synthetic.py` | `SCENARIO_CHOICES`, `available_synthetic_scenarios`, `generate_synthetic_entity` | Synthesizes profile-compatible single-entity Parquet datasets with domain or generic anomaly injection. |
-| `core/siem/` | `StreamingDetector`, `SIEMSimulationEngine`, `StreamFeatureState`, `AnomalyInjectorFactory` | Real-time prequential online learning, incremental O(1) causal features, adaptive thresholds, SOC analyst feedback, and ECS/Splunk JSONL output. |
+| `core/siem/` | `StreamingDetector`, `DetectorManager`, `SQLiteStateStore`, `ElasticsearchEventSource`, `ElasticsearchAlertSink`, `SIEMWorker`, `create_app` | Real-time prequential online learning, multi-user LRU/TTL routing, WAL SQLite persistence, compact `RBZ1` codec, Elasticsearch PIT/bulk sidecar worker, FastAPI `/health`/`/metrics`/`/feedback`, and ECS/Splunk output. |
 | `core/benchmark.py` | `run_latency_benchmark`, `run_scenario_eval`, `run_drift_study` | Measures CPU/GPU latency & EPS throughput, per-scenario batch/SIEM detection, and behavioral drift resilience. |
 
 ## Managed Workspace & Artifact Layout

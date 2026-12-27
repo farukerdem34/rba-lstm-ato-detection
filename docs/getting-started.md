@@ -18,13 +18,13 @@ A step-by-step tutorial for running your first anomaly detection pipeline with R
 git clone https://github.com/farukerdem34/rba-lstm-ato-detection.git
 cd rba-lstm-ato-detection
 
-# Install all dependencies (creates a virtual environment automatically)
-uv sync
+# Install dependencies including Streamlit app and FastAPI extras (creates a virtual environment automatically)
+uv sync --extra app --extra api
 ```
 
 **What just happened?**
 
-`uv sync` reads `pyproject.toml`, resolves all dependencies (PyTorch, Polars, scikit-learn, etc.), creates an isolated virtual environment, and installs everything. This takes 2–5 minutes depending on your internet speed.
+`uv sync --extra app --extra api` reads `pyproject.toml`, resolves dependencies (PyTorch, Polars, scikit-learn, Streamlit, FastAPI, etc.), creates an isolated virtual environment, and installs everything. (Use `uv sync --extra all` to also include `elasticsearch` and `matplotlib`.) This takes 2–5 minutes depending on your internet speed.
 
 **Expected output:**
 
@@ -233,19 +233,19 @@ Evaluating model from artifacts/model
 
 Test Results:
   ATO Rank: 2 / 52 (2nd highest anomaly score)
-  PR-AUC: 0.847
-  ROC-AUC: 0.963
-  False Alarm Rate: 5.8% (3 false alarms out of 52 normal test windows)
+  PR-AUC: 0.500
+  ROC-AUC: 0.980
+  False Alarm Rate: 5.9% (3 false alarms out of 51 normal test windows)
 
 Saved: artifacts/anomaly_scores.png
 ```
 
 **What does this mean?**
 
-- **ATO Rank 2:** The actual attack was the 2nd most anomalous event out of 52 test windows. Rank 1 is ideal; rank 2 is excellent.
-- **PR-AUC 0.847:** Strong precision-recall performance (1.0 = perfect, 0.5 = random).
-- **ROC-AUC 0.963:** Excellent overall discrimination between normal and anomalous.
-- **FAR 5.8%:** 3 out of 52 normal events were flagged (acceptable for demo; production tuning needed).
+- **ATO Rank 2:** The actual attack was the 2nd most anomalous event out of 52 test windows (1 positive, 51 normal). Rank 1 is ideal; rank 2 is excellent.
+- **PR-AUC 0.500:** Average Precision for 1 positive ranked 2nd (`1/2 = 0.500`). Note that the random baseline for PR-AUC is the **positive class prevalence `P/N`** (here `1/52 ≈ 0.019`), **not** `0.5`.
+- **ROC-AUC 0.980:** For 1 positive ranked 2nd out of 51 negatives, `ROC-AUC = (51 - 1) / 51 ≈ 0.980` (`1.0` = perfect, `0.5` = random).
+- **FAR 5.9%:** 3 out of 51 normal windows were flagged (acceptable for demo; production tuning needed).
 
 **View the plot:**
 
@@ -406,11 +406,11 @@ uv run python -c "import torch; print(torch.backends.mps.is_available())"
 
 ### Common Issues
 
-**`uv sync` fails with dependency conflicts**
+**`uv sync --extra app --extra api` fails with dependency conflicts**
 ```bash
 # Clear uv cache and retry
 uv cache clean
-uv sync
+uv sync --extra app --extra api
 ```
 
 **`ModuleNotFoundError` after install**

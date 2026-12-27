@@ -2,7 +2,13 @@
 
 _Generated: `2026-12-13T22:48:23+00:00` · Python `3.12.13` · PyTorch `2.15.0` · `macOS-15.7.9-arm64-arm-64bit` (10 CPUs)_
 
-Reproduce with: `uv run python -m cli benchmark all --markdown-out docs/benchmarks.md`
+Reproduce Sections 1–3 with (writes a standalone report so Section 4 below is **not** overwritten):
+
+```bash
+uv run python -m cli benchmark all --markdown-out benchmarks_latest.md
+```
+
+> **Note:** Running `cli benchmark all --markdown-out docs/benchmarks.md` overwrites the entire file and **replaces Section 4** (the 10K-user soak benchmark). Run `benchmark soak` separately (see Section 4) when updating soak results.
 
 ## 1. SIEM Streaming Latency & Throughput
 

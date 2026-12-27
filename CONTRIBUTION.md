@@ -27,11 +27,11 @@ Before diving in, it helps to skim the core project docs:
 git clone https://github.com/farukerdem34/rba-lstm-ato-detection.git
 cd rba-lstm-ato-detection
 
-# Install runtime and test (pytest) dependencies
-uv sync --group dev
+# Install runtime, dev (pytest), Streamlit app, and FastAPI dependencies
+uv sync --group dev --extra app --extra api
 
-# Optional: include Matplotlib (required for static plots in `cli evaluate`)
-uv sync --group dev --extra plot
+# Optional: include Matplotlib (static plots) and Elasticsearch client
+uv sync --group dev --extra app --extra api --extra plot --extra elastic
 ```
 
 > **Hardware Acceleration:** PyTorch automatically selects `cuda`, Apple Silicon `mps`, or `cpu` via `core.train.resolve_device()` (`--device auto|cpu|cuda|mps`). No extra setup is required to develop on CPU.
@@ -140,14 +140,24 @@ rba_lstm/
 │   ├── registry.py       # Immutable model versioning, schema compatibility, rollback & prune
 │   ├── artifacts.py      # Workspace discovery & per-Parquet artifact path isolation
 │   ├── benchmark.py      # SIEM latency, per-scenario eval, and behavioral drift benchmarks
-│   └── siem/             # Real-time prequential online-learning streaming package
-│       ├── schema.py     # LoginEvent, SIEMAlert, Elasticsearch ECS & Splunk HEC mappers
-│       ├── features.py   # Stateful O(1) incremental causal StreamFeatureState
-│       ├── engine.py     # StreamingDetector, SIEMSimulationEngine, SOC analyst feedback
+│   ├── features/
+│   │   ├── engine.py     # Modular causal FeaturePlan, batch features & O(1) CausalStreamState
+│   │   └── parsing.py    # Timestamps, binary normalization, UA/IP parsing helpers
+│   └── siem/             # Real-time prequential online-learning & Elasticsearch sidecar package
+│       ├── schema.py     # EventRecord, SIEMAlert, Elasticsearch ECS, Splunk HEC & rollups
+│       ├── detector.py   # StreamingDetector (online learning, cold-start warmup)
+│       ├── manager.py    # Multi-user DetectorManager (two-level locking, LRU + idle-TTL)
+│       ├── state_store.py # StateStore protocol & WAL-mode SQLiteStateStore
+│       ├── elastic_source.py # Elasticsearch PIT + search_after EventSource & cursor store
+│       ├── elastic_sink.py   # Elasticsearch Bulk AlertSink, template & ILM provisioning
+│       ├── worker.py     # Long-running SIEMWorker orchestrator
+│       ├── api.py        # Thin FastAPI service (/health, /metrics, /feedback)
+│       ├── engine.py     # SIEMSimulationEngine & prequential runner
 │       └── adapters.py   # EventSource / AlertSink protocols, ParquetReplaySource, sinks
 ├── cli/                  # Thin argparse wrappers calling core/ (`python -m cli <cmd>`)
-│   ├── main.py           # Unified dispatcher (extract, synthetic, preprocess, train,
-│   └── ...               # evaluate, model, benchmark, simulate)
+│   ├── main.py           # Unified dispatcher (11 subcommands, lazy imports)
+│   └── ...               # profile, pipeline, extract, synthetic, preprocess, train,
+│                         # evaluate, model, benchmark, simulate, worker
 ├── app/                  # Multipage Streamlit dashboard calling core/
 │   ├── main.py           # Entrypoint (`uv run streamlit run app/main.py`)
 │   ├── app_pages/        # model_studio.py, data_explorer.py, siem_simulation.py
@@ -175,7 +185,7 @@ Pull requests that violate any of the following invariants will not be accepted:
    - `StandardScaler` and categorical vocabularies must be `fit` **exclusively on the Train split** (or SIEM warmup baseline) and only `transform`ed on Validation/Test splits. Unseen categories map to index `0` (`<UNK>`).
    - All rolling, cumulative, and temporal features must be **strictly causal** (past-looking only; zero future lookahead).
 2. **Batch / Stream Feature Parity**
-   - Any feature added or modified in `core/preprocess.py` (`build_features`) must remain numerically consistent with `core/siem/features.py` (`StreamFeatureState`). Parity is verified by `tests/test_siem_stream.py::test_stream_features_match_batch_preprocess`.
+   - Any feature added or modified in `core/features/engine.py` (batch path) must remain numerically consistent with `CausalStreamState` in `core/features/engine.py`. Parity is verified by `tests/test_siem_stream.py::test_stream_features_match_batch_preprocess`.
 3. **Chronological Splitting & Pre-ATO Buffer**
    - Never use random `train_test_split`. All timelines are strictly ordered by `Login Timestamp`.
    - Train and Validation splits must contain only normal (`ATO == 0`) sessions.
@@ -230,8 +240,8 @@ If your change impacts SIEM streaming performance, detection rates, or behaviora
 uv run python -m cli benchmark latency
 uv run python -m cli benchmark scenarios
 uv run python -m cli benchmark drift
-# Or regenerate the full report:
-uv run python -m cli benchmark all --markdown-out docs/benchmarks.md
+# Or regenerate Sections 1–3 into a separate file (without overwriting the 10K soak section in docs/benchmarks.md):
+uv run python -m cli benchmark all --markdown-out benchmarks_latest.md
 ```
 
 ---

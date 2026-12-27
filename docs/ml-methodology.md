@@ -15,7 +15,7 @@ The pipeline enforces four strict ML integrity constraints across batch training
 1. **Label isolation:** Ground-truth label columns (e.g., `Is Account Takeover`) are strictly reserved for evaluation and are **never** fed into model inputs.
 2. **Purely behavioral features:** Secondary threat indicators marked with role `attack_ip` (e.g., `Is Attack IP`) are excluded from training features and kept only for post-hoc analysis.
 3. **Train-only fitting:** `StandardScaler` and categorical vocabularies are `fit` exclusively on the `Train` split (or warmup prefix in SIEM mode) and applied via `transform` to `Val` and `Test`. Unseen categories map deterministically to index `0` (`<UNK>`).
-4. **Strict causality:** Every temporal, cumulative, Welford z-score, novelty, and rolling window feature is computed strictly from past observations with zero future lookahead, guaranteeing **batch-stream numerical parity** between `core/features/engine.py` and `core/siem/features.py`.
+4. **Strict causality:** Every temporal, cumulative, Welford z-score, novelty, and rolling window feature is computed strictly from past observations with zero future lookahead, guaranteeing **batch-stream numerical parity** between batch and `CausalStreamState` inside `core/features/engine.py`.
 
 ## Profile-Driven Causal Feature Engineering (`core/features/engine.py`)
 
