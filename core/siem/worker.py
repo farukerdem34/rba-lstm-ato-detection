@@ -198,7 +198,8 @@ class SIEMWorker:
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()
-        self.running = True
+        with self._metrics_lock:
+            self.running = True
         last_flush = time.monotonic()
         try:
             while not stop.is_set():
@@ -218,7 +219,8 @@ class SIEMWorker:
                         logger.exception("SIEMWorker state flush error")
                 stop.wait(self.config.elastic.poll_interval_sec)
         finally:
-            self.running = False
+            with self._metrics_lock:
+                self.running = False
             self.shutdown()
 
     def submit_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
