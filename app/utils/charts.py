@@ -47,20 +47,22 @@ def render_anomaly_timeline(
         },
     }
 
-    if anomaly_idx is not None and 0 <= anomaly_idx < len(chart_df):
-        anom_val = float(chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col].iloc[0])
-        series_item["markPoint"] = {
-            "symbol": "pin",
-            "symbolSize": 46,
-            "itemStyle": {"color": "#DC2626"},
-            "data": [
-                {
-                    "name": "Anomaly",
-                    "coord": [str(anomaly_idx), anom_val],
-                    "value": "ANOM",
-                }
-            ],
-        }
+    if anomaly_idx is not None:
+        anom_rows = chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col]
+        if not anom_rows.empty:
+            anom_val = float(anom_rows.iloc[0])
+            series_item["markPoint"] = {
+                "symbol": "pin",
+                "symbolSize": 46,
+                "itemStyle": {"color": "#DC2626"},
+                "data": [
+                    {
+                        "name": "Anomaly",
+                        "coord": [str(anomaly_idx), anom_val],
+                        "value": "ANOM",
+                    }
+                ],
+            }
 
     option = {
         "tooltip": {"trigger": "axis"},
