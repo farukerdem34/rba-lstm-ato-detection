@@ -558,7 +558,7 @@ def _live_siem_stream_fragment() -> None:
         return
 
     display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
-    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
+    visible_alerts = alerts[-display_limit:] if display_limit > 0 else alerts
     rows = []
     ctx_cols = profile.effective_context_cols()
     for a in visible_alerts:
@@ -695,32 +695,33 @@ def _live_siem_stream_fragment() -> None:
         )
 
         fb_result: dict | None = None
-        fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
-        with fb_c1:
-            fb_idx = st.selectbox(
-                t("siem.feedback_event_label"),
-                options=[a.event_index for a in reversed(alerts[-100:])],
-                help=TERMS["siem_feedback_event"],
-                key="siem_fb_idx",
-            )
-        with fb_c2:
-            fb_tag = st.segmented_control(
-                t("siem.feedback_tag_label"),
-                options=list(ANALYST_TAGS),
-                default="false_positive",
-                required=True,
-                help=TERMS["siem_feedback_tag"],
-                key="siem_fb_tag",
-            )
-        with fb_c3:
-            if st.button(
-                t("siem.feedback_apply_btn"),
-                type="primary",
-                help=TERMS["siem_feedback_apply"],
-                width="stretch",
-                key="siem_fb_apply",
-            ):
-                fb_result = eng.tag_event(int(fb_idx), str(fb_tag))
+        if alerts:
+            fb_c1, fb_c2, fb_c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+            with fb_c1:
+                fb_idx = st.selectbox(
+                    t("siem.feedback_event_label"),
+                    options=[a.event_index for a in reversed(alerts[-100:])],
+                    help=TERMS["siem_feedback_event"],
+                    key="siem_fb_idx",
+                )
+            with fb_c2:
+                fb_tag = st.segmented_control(
+                    t("siem.feedback_tag_label"),
+                    options=list(ANALYST_TAGS),
+                    default="false_positive",
+                    required=True,
+                    help=TERMS["siem_feedback_tag"],
+                    key="siem_fb_tag",
+                )
+            with fb_c3:
+                if st.button(
+                    t("siem.feedback_apply_btn"),
+                    type="primary",
+                    help=TERMS["siem_feedback_apply"],
+                    width="stretch",
+                    key="siem_fb_apply",
+                ):
+                    fb_result = eng.tag_event(int(fb_idx), str(fb_tag))
 
         if fb_result is not None:
             tag_applied = fb_result["tag"]

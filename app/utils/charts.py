@@ -47,20 +47,22 @@ def render_anomaly_timeline(
         },
     }
 
-    if anomaly_idx is not None and 0 <= anomaly_idx < len(chart_df):
-        anom_val = float(chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col].iloc[0])
-        series_item["markPoint"] = {
-            "symbol": "pin",
-            "symbolSize": 46,
-            "itemStyle": {"color": "#DC2626"},
-            "data": [
-                {
-                    "name": "Anomaly",
-                    "coord": [str(anomaly_idx), anom_val],
-                    "value": "ANOM",
-                }
-            ],
-        }
+    if anomaly_idx is not None:
+        anom_rows = chart_df.loc[chart_df["window_idx"] == anomaly_idx, score_col]
+        if not anom_rows.empty:
+            anom_val = float(anom_rows.iloc[0])
+            series_item["markPoint"] = {
+                "symbol": "pin",
+                "symbolSize": 46,
+                "itemStyle": {"color": "#DC2626"},
+                "data": [
+                    {
+                        "name": "Anomaly",
+                        "coord": [str(anomaly_idx), anom_val],
+                        "value": "ANOM",
+                    }
+                ],
+            }
 
     option = {
         "tooltip": {"trigger": "axis"},
@@ -88,6 +90,8 @@ def render_loss_curve(
     key: str = "loss_curve",
 ) -> None:
     """Render Train vs Validation MSE across training epochs."""
+    if not history:
+        return
     hist_df = pd.DataFrame(history)
     hist_df["epoch_label"] = hist_df["epoch"].astype(str)
 
@@ -143,6 +147,8 @@ def render_error_distribution(
     test_series_name = t("charts.test_series")
 
     combined = np.concatenate([val_errors, test_errors])
+    if combined.size == 0:
+        return
     lo = float(np.min(combined))
     hi = float(np.percentile(combined, 99.5))
     if hi <= lo:

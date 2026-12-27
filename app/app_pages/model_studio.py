@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from app.components.studio_eval import render_evaluation_section
-from app.components.studio_preprocess import render_preprocess_card
+from app.components.studio_preprocess import _PREP_DEFAULTS, render_preprocess_card
 from app.components.studio_train import render_training_card
 from app.utils.glossary import TERMS
 from app.utils.i18n import t
@@ -19,11 +19,7 @@ from app.utils.ui import (
 )
 
 _FORM_DEFAULTS = {
-    "prep_seq_len": 10,
-    "prep_train_ratio": 0.80,
-    "prep_fail_window": 5,
-    "prep_test_buffer": 30,
-    "prep_fast_switch_sec": 7200,
+    **_PREP_DEFAULTS,
     "train_hidden_dim": 32,
     "train_num_layers": 2,
     "train_dropout": 0.20,
