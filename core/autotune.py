@@ -43,7 +43,7 @@ def _estimate_acf_lag(df: pl.DataFrame, min_lag: int, max_lag: int) -> int | Non
     threshold = 1.96 / math.sqrt(n)
     sig_lag: int | None = None
     for lag in range(min_lag, upper + 1):
-        acfs = [abs(float(np.dot(s[:-lag], s[lag:]) / n)) for s in series_list]
+        acfs = [abs(float(np.dot(s[:-lag], s[lag:]) / (n - lag))) for s in series_list]
         if float(np.mean(acfs)) >= threshold:
             sig_lag = lag
     return sig_lag

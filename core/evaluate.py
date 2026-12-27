@@ -146,6 +146,11 @@ def compute_test_errors(
                 val_feat_log_mean = stats["val_feat_log_mean"].astype(np.float64)
                 val_feat_log_std = stats["val_feat_log_std"].astype(np.float64)
             if mode == "mahalanobis":
+                if "val_mahalanobis" not in stats or "mu" not in stats or "precision" not in stats:
+                    raise ModelCompatibilityError(
+                        f"Mahalanobis stats file '{stats_path}' is missing required keys; "
+                        "retrain the model or use scoring_mode='mse'."
+                    )
                 mu = stats["mu"].astype(np.float64)
                 precision = stats["precision"].astype(np.float64)
                 val_errors = stats["val_mahalanobis"].astype(np.float64)
