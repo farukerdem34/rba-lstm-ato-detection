@@ -239,3 +239,164 @@ def test_simulate_main_accepts_argv(monkeypatch) -> None:
     simulate.main(["--parquet", "events.parquet", "--speed", "2"])
     assert received[0].parquet == "events.parquet"
     assert received[0].speed == 2.0
+
+
+def test_cli_root_help_and_no_command_without_polars() -> None:
+    import subprocess
+    import sys
+
+    help_code = (
+        "import sys; "
+        "sys.modules['polars'] = None; "
+        "from cli.main import main; "
+        "main(['--help'])"
+    )
+    res_help = subprocess.run([sys.executable, "-c", help_code], capture_output=True, text=True)
+    assert res_help.returncode == 0
+    assert "worker" in res_help.stdout.lower()
+    assert "benchmark" in res_help.stdout.lower()
+
+    no_cmd_code = (
+        "import sys; "
+        "sys.modules['polars'] = None; "
+        "from cli.main import main; "
+        "main([])"
+    )
+    res_empty = subprocess.run([sys.executable, "-c", no_cmd_code], capture_output=True, text=True)
+    assert res_empty.returncode == 2
+    assert "polars" not in res_empty.stderr.lower()
+
+
+def test_cli_benchmark_all_forwards_flags(monkeypatch, capsys) -> None:
+    import argparse
+
+    import cli.benchmark as bench_mod
+
+    captured: dict[str, dict] = {}
+
+    monkeypatch.setattr(bench_mod, "resolve_cli_profile", lambda *a, **kw: type("P", (), {"profile_id": "p"})())
+    monkeypatch.setattr(bench_mod, "format_markdown_report", lambda r: "ok")
+    monkeypatch.setattr(
+        bench_mod,
+        "run_latency_benchmark",
+        lambda profile, **kw: captured.setdefault("latency", kw) or {},
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "run_scenario_eval",
+        lambda profile, **kw: captured.setdefault("scenarios", kw) or {},
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "run_drift_study",
+        lambda profile, **kw: captured.setdefault("drift", kw) or {},
+    )
+
+    parser = argparse.ArgumentParser()
+    bench_mod.add_arguments(parser)
+    args = parser.parse_args(
+        [
+            "all",
+            "--num-events",
+            "120",
+            "--warmup-events",
+            "15",
+            "--seq-len",
+            "6",
+            "--hidden-dim",
+            "16",
+            "--num-layers",
+            "1",
+            "--rnn-type",
+            "gru",
+            "--parquet",
+            "sample.parquet",
+            "--scenarios",
+            "numeric_spike",
+            "--phase-a",
+            "40",
+            "--phase-b",
+            "45",
+            "--epochs",
+            "5",
+            "--sigma",
+            "2.5",
+            "--seed",
+            "7",
+        ]
+    )
+    bench_mod.run(args)
+    capsys.readouterr()
+
+    assert captured["latency"] == {
+        "num_events": 120,
+        "warmup_events": 15,
+        "seq_len": 6,
+        "hidden_dim": 16,
+        "num_layers": 1,
+        "rnn_type": "gru",
+        "parquet_path": "sample.parquet",
+        "seed": 7,
+    }
+    assert captured["scenarios"] == {
+        "scenarios": ["numeric_spike"],
+        "num_events": 120,
+        "seq_len": 6,
+        "epochs": 5,
+        "hidden_dim": 16,
+        "sigma": 2.5,
+        "seed": 7,
+    }
+    assert captured["drift"] == {
+        "phase_a_events": 40,
+        "phase_b_events": 45,
+        "warmup_events": 15,
+        "seq_len": 6,
+        "seed": 7,
+    }
+
+
+def test_cli_worker_propagates_uvicorn_failure(monkeypatch) -> None:
+    import argparse
+
+    import pytest
+
+    import cli.worker as worker_cli
+    import core.siem.api as siem_api
+    import uvicorn
+
+    class _FakeWorker:
+        def __init__(self, cfg) -> None:
+            self.cfg = cfg
+
+        def run_forever(self, stop_event=None) -> None:
+            assert stop_event is not None
+            stop_event.wait(timeout=2.0)
+
+    class _FakeCfg:
+        class api:
+            enabled = True
+            host = "127.0.0.1"
+            port = 8080
+            token = ""
+
+            @staticmethod
+            def uvicorn_ssl_kwargs() -> dict:
+                return {}
+
+        class logging:
+            level = "INFO"
+
+    monkeypatch.setattr(worker_cli.WorkerConfig, "from_env", classmethod(lambda cls: _FakeCfg()))
+    monkeypatch.setattr(worker_cli, "configure_logging", lambda _cfg: None)
+    monkeypatch.setattr(worker_cli, "SIEMWorker", _FakeWorker)
+    monkeypatch.setattr(siem_api, "create_app", lambda _w: object())
+
+    def _boom(*_args, **_kwargs) -> None:
+        raise SystemExit(1)
+
+    monkeypatch.setattr(uvicorn, "run", _boom)
+
+    args = argparse.Namespace(config=None, once=False, no_api=False, ensure_template=False)
+    with pytest.raises(RuntimeError, match="API server failed"):
+        worker_cli.run(args)

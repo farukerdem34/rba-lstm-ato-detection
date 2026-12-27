@@ -27,7 +27,7 @@ _COMMANDS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, load_commands: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rba-lstm",
         description="Adaptive sequential anomaly detection pipeline manager & LSTM/GRU Autoencoder CLI",
@@ -36,9 +36,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name, help_text, mod_path in _COMMANDS:
         sub = subparsers.add_parser(name, help=help_text, description=help_text)
-        module = importlib.import_module(mod_path)
-        module.add_arguments(sub)
-        sub.set_defaults(handler=module.run)
+        if load_commands:
+            module = importlib.import_module(mod_path)
+            module.add_arguments(sub)
+            sub.set_defaults(handler=module.run)
 
     return parser
 
@@ -53,9 +54,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     cmd_names = {name for name, _, _ in _COMMANDS}
     target = next((tok for tok in raw_argv if tok in cmd_names), None)
     if target is None:
-        parser = build_parser()
-        args = parser.parse_args(raw_argv)
-        args.handler(args)
+        parser = build_parser(load_commands=False)
+        parser.parse_args(raw_argv)
         return
 
     # Lazy-import only the requested subcommand so `rba-lstm worker` avoids research extras (polars/pandas).
