@@ -54,7 +54,11 @@ def _as_int(value: Any) -> int | None:
     try:
         return int(s)
     except ValueError:
-        return None
+        try:
+            v = float(s)
+            return int(v) if math.isfinite(v) else None
+        except ValueError:
+            return None
 
 
 def _as_float(value: Any) -> float | None:

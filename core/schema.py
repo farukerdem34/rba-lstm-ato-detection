@@ -214,10 +214,13 @@ class RuleCondition:
     def to_dict(self) -> dict[str, Any]:
         if isinstance(self.value, (list, tuple, set, frozenset)):
             val: Any = list(self.value)
-        elif isinstance(self.value, str):
+        elif self.value is None or isinstance(self.value, str):
             val = self.value
         else:
-            val = float(self.value)
+            try:
+                val = float(self.value)
+            except (TypeError, ValueError):
+                val = self.value
         return {"feature": self.feature, "op": self.op, "value": val}
 
     @classmethod
@@ -225,10 +228,13 @@ class RuleCondition:
         raw_val = data["value"]
         if isinstance(raw_val, (list, tuple)):
             val: Any = list(raw_val)
-        elif isinstance(raw_val, str):
+        elif raw_val is None or isinstance(raw_val, str):
             val = raw_val
         else:
-            val = float(raw_val)
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                val = raw_val
         return cls(
             feature=str(data["feature"]),
             op=str(data["op"]),

@@ -6,8 +6,10 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import polars as pl
+import pytest
 
 from core.features import FeatureEngine
+from core.features.engine import CausalStreamState
 from core.presets import (
     ecs_auth_profile,
     rba_dataset_profile,
@@ -288,3 +290,55 @@ def test_stream_mutate_false_matches_pending_and_distinct_counts() -> None:
     f_live, _ = st.update_and_extract(row2, timestamp=t2, mutate=True)
     for k in ("event_count_1h", "event_count_24h", "failed_count_1h", "failed_count_24h", "distinct_ip_24h", "distinct_country_24h"):
         assert f_shadow[k] == f_live[k] == 1.0
+
+
+def test_stream_state_migrates_legacy_3_element_welford_with_zero_eff_count() -> None:
+    base = datetime(2025, 10, 1, 10, 0, 0)
+    profile = DatasetProfile(
+        profile_id="welford_mig",
+        name="Welford Migration",
+        timestamp_col="ts",
+        feature_packs=("temporal", "numeric"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("amount", dtype="numeric", role="amount"),
+        ),
+    )
+    st = FeatureEngine(profile).create_stream_state()
+    st.update_and_extract({"ts": base, "amount": 100.0}, timestamp=base)
+    snap = st.to_state_dict()
+    snap["welford"]["amount"] = [5.0, 100.0, 20.0]
+
+    restored = CausalStreamState.from_state_dict(snap, profile=profile)
+    assert restored._welford["amount"] == [5.0, 100.0, 20.0, 0.0]
+
+
+def test_stream_state_converts_tz_aware_timestamps_to_utc() -> None:
+    from datetime import UTC, timezone
+
+    tz_plus_2 = timezone(timedelta(hours=2))
+    profile = DatasetProfile(
+        profile_id="tz_aware",
+        name="TZ Aware",
+        timestamp_col="ts",
+        feature_packs=("temporal", "categorical_novelty"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("country", dtype="categorical", role="country", track_novelty=True),
+        ),
+    )
+    t1_utc = datetime(2025, 10, 1, 10, 0, 0, tzinfo=UTC)
+    t2_utc = datetime(2025, 10, 1, 12, 0, 0, tzinfo=UTC)
+    t2_plus2 = t2_utc.astimezone(tz_plus_2)
+
+    st_utc = FeatureEngine(profile).create_stream_state()
+    st_aware = FeatureEngine(profile).create_stream_state()
+
+    st_utc.update_and_extract({"ts": t1_utc, "country": "US"}, timestamp=t1_utc)
+    st_aware.update_and_extract({"ts": t1_utc, "country": "US"}, timestamp=t1_utc)
+
+    f_utc, _ = st_utc.update_and_extract({"ts": t2_utc, "country": "US"}, timestamp=t2_utc)
+    f_aware, _ = st_aware.update_and_extract({"ts": t2_plus2, "country": "US"}, timestamp=t2_plus2)
+
+    assert f_aware["causal_tod_surprisal"] == pytest.approx(f_utc["causal_tod_surprisal"])
+    assert f_aware["cat_surprisal_country"] == pytest.approx(f_utc["cat_surprisal_country"])
