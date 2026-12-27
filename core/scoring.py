@@ -79,6 +79,7 @@ class OneOfNScoreModel:
         self.n_val = n
 
         y = np.log(x + self.eps)
+        jacobian = -float(np.sum(y))
         bics: dict[str, float] = {}
 
         # (a) Conjugate Log-Normal -> Student-t predictive on log(e + eps)
@@ -88,7 +89,7 @@ class OneOfNScoreModel:
         scale_t = float(np.sqrt(var * (1.0 + 1.0 / max(n, 1))))
         df_t = float(max(n - 1, 1))
         self.lognorm_params = {"mu": mu, "scale": scale_t, "df": df_t}
-        ll_ln = float(np.sum(stats.t.logpdf(y, df=df_t, loc=mu, scale=scale_t)))
+        ll_ln = float(np.sum(stats.t.logpdf(y, df=df_t, loc=mu, scale=scale_t))) + jacobian
         bics["lognorm"] = -2.0 * ll_ln + 2.0 * np.log(max(n, 2))
 
         # (b) Shifted Gamma on x
@@ -107,7 +108,7 @@ class OneOfNScoreModel:
         if n >= self.gmm_min_samples:
             gmm = self._fit_2comp_gmm(y)
             self.gmm_params = gmm
-            ll_gmm = float(np.sum(self._gmm_logpdf(y, gmm)))
+            ll_gmm = float(np.sum(self._gmm_logpdf(y, gmm))) + jacobian
             bics["gmm"] = -2.0 * ll_gmm + 5.0 * np.log(max(n, 2))
         else:
             self.gmm_params = {}

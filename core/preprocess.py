@@ -235,7 +235,12 @@ def run_preprocessing(
         if train_df.is_empty():
             train_df = fallback_normal
         if val_df.is_empty():
-            val_df = train_df
+            if train_df.height >= 2:
+                split_pt = max(1, min(train_df.height - 1, int(train_df.height * 0.8)))
+                val_df = train_df.slice(split_pt, train_df.height - split_pt)
+                train_df = train_df.slice(0, split_pt)
+            else:
+                val_df = train_df
         if test_df.is_empty():
             test_df = df.slice(df.height - 1, 1)
 

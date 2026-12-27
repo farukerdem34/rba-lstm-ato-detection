@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 import torch
+from sklearn.ensemble import IsolationForest
 
 from core.evaluate import compute_test_errors, evaluate_predictions
 from core.preprocess import run_preprocessing
@@ -206,6 +207,32 @@ def run_scenario_eval(
             metrics = evaluate_predictions(
                 bundle["test_errors"], bundle["val_errors"], bundle["y_test"], sigma=sigma
             )
+
+            # Fit tabular IsolationForest baseline strictly on causal train features only
+            if_summary: dict[str, Any] | None = None
+            train_data = torch.load(os.path.join(proc_dir, "train.pt"), weights_only=True)
+            val_data = torch.load(os.path.join(proc_dir, "val.pt"), weights_only=True)
+            test_data = torch.load(os.path.join(proc_dir, "test.pt"), weights_only=True)
+            x_train_tab = train_data["X_num"][:, -1, :].numpy()
+            x_val_tab = val_data["X_num"][:, -1, :].numpy()
+            x_test_tab = test_data["X_num"][:, -1, :].numpy()
+            if len(x_train_tab) > 0 and len(x_val_tab) > 0 and len(x_test_tab) > 0:
+                iso = IsolationForest(random_state=seed + idx, contamination="auto")
+                iso.fit(x_train_tab)
+                val_if_scores = -iso.decision_function(x_val_tab)
+                test_if_scores = -iso.decision_function(x_test_tab)
+                if_metrics = evaluate_predictions(
+                    test_if_scores, val_if_scores, bundle["y_test"], sigma=sigma
+                )
+                if_summary = {
+                    "detected": bool(if_metrics["detected"]),
+                    "rank": if_metrics["rank"],
+                    "roc_auc": round(if_metrics["roc_auc"], 4) if if_metrics["roc_auc"] is not None else None,
+                    "pr_auc": round(if_metrics["pr_auc"], 4) if if_metrics["pr_auc"] is not None else None,
+                    "far_pct": round(if_metrics["far"] * 100.0, 2) if if_metrics["far"] is not None else None,
+                    "flagged_count": int(if_metrics["flagged_count"]),
+                }
+
             rows.append(
                 {
                     "scenario": scen,
@@ -216,6 +243,7 @@ def run_scenario_eval(
                     "pr_auc": round(metrics["pr_auc"], 4) if metrics["pr_auc"] is not None else None,
                     "far_pct": round(metrics["far"] * 100.0, 2) if metrics["far"] is not None else None,
                     "flagged_count": int(metrics["flagged_count"]),
+                    "isolation_forest": if_summary,
                 }
             )
 
@@ -354,11 +382,12 @@ def format_markdown_report(results: dict[str, Any]) -> str:
         lines.append("")
     if "scenarios" in results:
         lines.append("## Per-Scenario Evaluation")
-        lines.append("| Scenario | Detected | Rank | ROC-AUC | PR-AUC | FAR (%) |")
-        lines.append("|---|---|---:|---:|---:|---:|")
+        lines.append("| Scenario | Detected | Rank | ROC-AUC | PR-AUC | FAR (%) | IF Rank | IF ROC-AUC |")
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
         for row in results["scenarios"]["scenarios"]:
+            if_res = row.get("isolation_forest") or {}
             lines.append(
-                f"| `{row['scenario']}` | {row['detected']} | {row['rank']} | {row['roc_auc']} | {row['pr_auc']} | {row['far_pct']} |"
+                f"| `{row['scenario']}` | {row['detected']} | {row['rank']} | {row['roc_auc']} | {row['pr_auc']} | {row['far_pct']} | {if_res.get('rank')} | {if_res.get('roc_auc')} |"
             )
         lines.append("")
     if "drift" in results:

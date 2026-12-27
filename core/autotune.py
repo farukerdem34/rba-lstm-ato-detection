@@ -537,6 +537,13 @@ def find_optimal_sigma(
         return best_sigma, summary
 
     if method == "test_far_constrained":
+        warnings.warn(
+            "method='test_far_constrained' uses labeled test data for post-hoc oracle "
+            "threshold selection and introduces test-set leakage; use "
+            "method='validation_quantile' for leakage-free calibration.",
+            UserWarning,
+            stacklevel=2,
+        )
         grid = np.round(np.arange(sigma_min, sigma_max + 1e-9, sigma_step), 2)
         thresholds = val_mean + grid * val_std
 

@@ -76,6 +76,7 @@ def compute_test_errors(
     model_dir: str,
     batch_size: int = 32,
     scoring_mode: str = "mse",
+    last_step_only: bool = True,
 ) -> dict[str, Any]:
     mode = scoring_mode.lower()
     if mode not in ("mse", "mahalanobis"):
@@ -124,9 +125,12 @@ def compute_test_errors(
     with torch.no_grad():
         for batch_num, batch_cat in test_loader:
             recon = model(batch_num, batch_cat)
-            err = torch.mean((recon - batch_num) ** 2, dim=[1, 2])
-            test_mse_list.extend(err.numpy())
             last_res = recon[:, -1, :] - batch_num[:, -1, :]
+            if last_step_only:
+                err = torch.mean(last_res ** 2, dim=1)
+            else:
+                err = torch.mean((recon - batch_num) ** 2, dim=[1, 2])
+            test_mse_list.extend(err.numpy())
             last_residuals_list.append(last_res.numpy())
             last_sq_errors_list.append((last_res ** 2).numpy())
             last_inputs_list.append(batch_num[:, -1, :].numpy())
@@ -137,6 +141,24 @@ def compute_test_errors(
     test_last_residuals = np.concatenate(last_residuals_list, axis=0).astype(np.float64)
     test_last_sq_errors = np.concatenate(last_sq_errors_list, axis=0).astype(np.float64)
     test_last_inputs = np.concatenate(last_inputs_list, axis=0).astype(np.float64)
+
+    # Align validation MSE distribution with last_step_only when val.pt is available
+    val_pt_path = os.path.join(data_dir, "val.pt")
+    if last_step_only and mode == "mse" and os.path.exists(val_pt_path):
+        val_data = torch.load(val_pt_path, weights_only=True)
+        val_loader = DataLoader(
+            RBADataset(val_data["X_num"], val_data["X_cat"]),
+            batch_size=batch_size,
+            shuffle=False,
+        )
+        val_last_mse_list: list[float] = []
+        with torch.no_grad():
+            for batch_num, batch_cat in val_loader:
+                recon = model(batch_num, batch_cat)
+                last_res = recon[:, -1, :] - batch_num[:, -1, :]
+                val_last_mse_list.extend(torch.mean(last_res ** 2, dim=1).numpy())
+        if val_last_mse_list:
+            val_mse_errors = np.array(val_last_mse_list, dtype=np.float64)
 
     val_feat_log_mean: np.ndarray | None = None
     val_feat_log_std: np.ndarray | None = None
@@ -175,6 +197,7 @@ def compute_test_errors(
         "test_last_sq_errors": test_last_sq_errors,
         "test_last_inputs": test_last_inputs,
         "scoring_mode": mode,
+        "last_step_only": bool(last_step_only),
         "has_mahalanobis_stats": has_maha_stats,
         "val_feat_log_mean": val_feat_log_mean,
         "val_feat_log_std": val_feat_log_std,
