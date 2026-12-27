@@ -64,7 +64,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     _add_common_args(p_drift)
 
     p_all = sub.add_parser("all", help="Run latency, per-scenario eval, and drift study together")
-    p_all.add_argument("--num-events", type=int, default=300)
+    p_all.add_argument("--num-events", type=int, default=None)
+    p_all.add_argument("--warmup-events", type=int, default=None)
+    p_all.add_argument("--seq-len", type=int, default=None)
+    p_all.add_argument("--hidden-dim", type=int, default=None)
+    p_all.add_argument("--num-layers", type=int, default=None)
+    p_all.add_argument("--rnn-type", choices=["lstm", "gru"], default=None)
+    p_all.add_argument("--parquet", type=str, default=None)
+    p_all.add_argument("--scenarios", nargs="+", default=None)
+    p_all.add_argument("--phase-a", type=int, default=None)
+    p_all.add_argument("--phase-b", type=int, default=None)
     p_all.add_argument("--epochs", type=int, default=12)
     p_all.add_argument("--sigma", type=float, default=3.0)
     p_all.add_argument("--seed", type=int, default=42)
@@ -147,9 +156,47 @@ def run(args: argparse.Namespace) -> None:
             seed=args.seed,
         )
     elif action == "all":
-        results["latency"] = run_latency_benchmark(profile, num_events=args.num_events, seed=args.seed)
-        results["scenarios"] = run_scenario_eval(profile, epochs=args.epochs, sigma=args.sigma, seed=args.seed)
-        results["drift"] = run_drift_study(profile, seed=args.seed)
+        lat_kw = {
+            k: v
+            for k, v in {
+                "num_events": args.num_events,
+                "warmup_events": args.warmup_events,
+                "seq_len": args.seq_len,
+                "hidden_dim": args.hidden_dim,
+                "num_layers": args.num_layers,
+                "rnn_type": args.rnn_type,
+                "parquet_path": args.parquet,
+                "seed": args.seed,
+            }.items()
+            if v is not None
+        }
+        scen_kw = {
+            k: v
+            for k, v in {
+                "scenarios": args.scenarios,
+                "num_events": args.num_events,
+                "seq_len": args.seq_len,
+                "epochs": args.epochs,
+                "hidden_dim": args.hidden_dim,
+                "sigma": args.sigma,
+                "seed": args.seed,
+            }.items()
+            if v is not None
+        }
+        drift_kw = {
+            k: v
+            for k, v in {
+                "phase_a_events": args.phase_a,
+                "phase_b_events": args.phase_b,
+                "warmup_events": args.warmup_events,
+                "seq_len": args.seq_len,
+                "seed": args.seed,
+            }.items()
+            if v is not None
+        }
+        results["latency"] = run_latency_benchmark(profile, **lat_kw)
+        results["scenarios"] = run_scenario_eval(profile, **scen_kw)
+        results["drift"] = run_drift_study(profile, **drift_kw)
     elif action == "soak":
         results["soak"] = run_soak_benchmark(
             profile,

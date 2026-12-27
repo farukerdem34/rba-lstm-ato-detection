@@ -255,3 +255,92 @@ def test_cli_root_help_and_no_command_without_polars() -> None:
     res_empty = subprocess.run([sys.executable, "-c", no_cmd_code], capture_output=True, text=True)
     assert res_empty.returncode == 2
     assert "polars" not in res_empty.stderr.lower()
+
+
+def test_cli_benchmark_all_forwards_flags(monkeypatch, capsys) -> None:
+    import argparse
+
+    import cli.benchmark as bench_mod
+
+    captured: dict[str, dict] = {}
+
+    monkeypatch.setattr(bench_mod, "resolve_cli_profile", lambda *a, **kw: type("P", (), {"profile_id": "p"})())
+    monkeypatch.setattr(bench_mod, "format_markdown_report", lambda r: "ok")
+    monkeypatch.setattr(
+        bench_mod,
+        "run_latency_benchmark",
+        lambda profile, **kw: captured.setdefault("latency", kw) or {},
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "run_scenario_eval",
+        lambda profile, **kw: captured.setdefault("scenarios", kw) or {},
+    )
+    monkeypatch.setattr(
+        bench_mod,
+        "run_drift_study",
+        lambda profile, **kw: captured.setdefault("drift", kw) or {},
+    )
+
+    parser = argparse.ArgumentParser()
+    bench_mod.add_arguments(parser)
+    args = parser.parse_args(
+        [
+            "all",
+            "--num-events",
+            "120",
+            "--warmup-events",
+            "15",
+            "--seq-len",
+            "6",
+            "--hidden-dim",
+            "16",
+            "--num-layers",
+            "1",
+            "--rnn-type",
+            "gru",
+            "--parquet",
+            "sample.parquet",
+            "--scenarios",
+            "numeric_spike",
+            "--phase-a",
+            "40",
+            "--phase-b",
+            "45",
+            "--epochs",
+            "5",
+            "--sigma",
+            "2.5",
+            "--seed",
+            "7",
+        ]
+    )
+    bench_mod.run(args)
+    capsys.readouterr()
+
+    assert captured["latency"] == {
+        "num_events": 120,
+        "warmup_events": 15,
+        "seq_len": 6,
+        "hidden_dim": 16,
+        "num_layers": 1,
+        "rnn_type": "gru",
+        "parquet_path": "sample.parquet",
+        "seed": 7,
+    }
+    assert captured["scenarios"] == {
+        "scenarios": ["numeric_spike"],
+        "num_events": 120,
+        "seq_len": 6,
+        "epochs": 5,
+        "hidden_dim": 16,
+        "sigma": 2.5,
+        "seed": 7,
+    }
+    assert captured["drift"] == {
+        "phase_a_events": 40,
+        "phase_b_events": 45,
+        "warmup_events": 15,
+        "seq_len": 6,
+        "seed": 7,
+    }
