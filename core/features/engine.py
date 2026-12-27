@@ -509,7 +509,7 @@ class CausalStreamState:
         for k, v in data["welford"].items():
             vals = [float(x) for x in v]
             if len(vals) == 3:
-                vals.append(vals[0])
+                vals.append(0.0)
             st._welford[k] = vals
         for k, c in data["counts"].items():
             st._counts[k] = Counter({str(val): int(cnt) for val, cnt in c.items()})
@@ -582,6 +582,8 @@ class CausalStreamState:
             if timestamp is not None
             else parse_timestamp_value(row[self.profile.timestamp_col], self.profile.timestamp_format)
         )
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(UTC).replace(tzinfo=None)
         hour = ts.hour
         weekday = ts.isoweekday()
 
