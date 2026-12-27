@@ -558,7 +558,7 @@ def _live_siem_stream_fragment() -> None:
         return
 
     display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
-    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
+    visible_alerts = alerts[-display_limit:] if display_limit > 0 else alerts
     rows = []
     ctx_cols = profile.effective_context_cols()
     for a in visible_alerts:
