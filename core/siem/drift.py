@@ -401,21 +401,32 @@ class MultiEventPersistenceTracker:
 
 
 class _CountMinSketch:
-    """Fixed-memory 4 x 2048 Count-Min Sketch."""
+    """Fixed-memory 4 x 2048 Count-Min Sketch with periodic halving decay."""
 
-    def __init__(self, depth: int = 4, width: int = 2048) -> None:
+    def __init__(self, depth: int = 4, width: int = 2048, decay_interval: int = 50_000) -> None:
         self.depth = int(depth)
         self.width = int(width)
+        self.decay_interval = max(0, int(decay_interval))
+        self._updates: int = 0
         self.tables: list[list[int]] = [[0] * self.width for _ in range(self.depth)]
 
     def _hash(self, key: str, row: int) -> int:
         digest = hashlib.blake2b(f"{row}:{key}".encode("utf-8"), digest_size=8).digest()
         return int.from_bytes(digest, "little") % self.width
 
+    def decay(self) -> None:
+        for row in self.tables:
+            for i in range(self.width):
+                row[i] >>= 1
+
     def add(self, key: str, count: int = 1) -> None:
         for r in range(self.depth):
             idx = self._hash(key, r)
             self.tables[r][idx] += count
+        self._updates += 1
+        if self.decay_interval > 0 and self._updates >= self.decay_interval:
+            self.decay()
+            self._updates = 0
 
     def query(self, key: str) -> int:
         return min(self.tables[r][self._hash(key, r)] for r in range(self.depth))
@@ -432,19 +443,21 @@ class PopulationSketchTracker:
         *,
         cms_depth: int = 4,
         cms_width: int = 2048,
+        decay_interval: int = 50_000,
         max_tracked_keys: int = 4096,
         max_users_per_key: int = 256,
         window_sec: float = 3600.0,
     ) -> None:
         self.cms_depth = int(cms_depth)
         self.cms_width = int(cms_width)
+        self.decay_interval = max(0, int(decay_interval))
         self.max_tracked_keys = int(max_tracked_keys)
         self.max_users_per_key = int(max_users_per_key)
         self.window_sec = max(1.0, float(window_sec))
         self._lock = threading.Lock()
 
-        self._ip_cms = _CountMinSketch(self.cms_depth, self.cms_width)
-        self._asn_cms = _CountMinSketch(self.cms_depth, self.cms_width)
+        self._ip_cms = _CountMinSketch(self.cms_depth, self.cms_width, self.decay_interval)
+        self._asn_cms = _CountMinSketch(self.cms_depth, self.cms_width, self.decay_interval)
         self._ip_users: OrderedDict[str, dict[str, float]] = OrderedDict()
         self._ip_failed_users: OrderedDict[str, dict[str, float]] = OrderedDict()
         self._asn_users: OrderedDict[str, dict[str, float]] = OrderedDict()

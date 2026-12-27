@@ -11,6 +11,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,28 @@ def _is_pit_expired_error(exc: Exception) -> bool:
     return "search_context_missing" in msg or ("point in time" in msg and "not found" in msg)
 
 
+def _extract_field(src: dict[str, Any], field_path: str) -> Any:
+    if field_path in src:
+        return src[field_path]
+    cur: Any = src
+    for part in field_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _subtract_seconds_iso(ts_str: str, seconds: int) -> str:
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+    except ValueError:
+        return ts_str
+    shifted = dt - timedelta(seconds=seconds)
+    if shifted.tzinfo is not None:
+        return shifted.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return shifted.isoformat()
+
+
 class ElasticsearchEventSource:
     """Chronological EventSource backed by Elasticsearch PIT + search_after (bool.filter, track_total_hits=False)."""
 
@@ -125,9 +148,13 @@ class ElasticsearchEventSource:
         backoff_base_sec: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
         dlq: Any | None = None,
+        timestamp_field: str = "@timestamp",
+        lookback_seconds: int = 0,
     ) -> None:
         self.index = index
         self.dlq = dlq
+        self.timestamp_field = str(timestamp_field)
+        self.lookback_seconds = max(0, int(lookback_seconds))
         self.batch_size = max(1, int(batch_size))
         self.pit_keep_alive = pit_keep_alive
         self.query_filter = (
@@ -199,13 +226,16 @@ class ElasticsearchEventSource:
     def _build_search_body(self, pit_id: str) -> dict[str, Any]:
         filters = list(self.query_filter)
         if self._cursor.last_sort is None and self._cursor.last_timestamp:
-            filters.append({"range": {"@timestamp": {"gte": self._cursor.last_timestamp}}})
+            gte_ts = self._cursor.last_timestamp
+            if self.lookback_seconds > 0:
+                gte_ts = _subtract_seconds_iso(gte_ts, self.lookback_seconds)
+            filters.append({"range": {self.timestamp_field: {"gte": gte_ts}}})
         body: dict[str, Any] = {
             "size": self.batch_size,
             "track_total_hits": False,
             "pit": {"id": pit_id, "keep_alive": self.pit_keep_alive},
             "query": {"bool": {"filter": filters}},
-            "sort": [{"@timestamp": "asc"}, {"_shard_doc": "asc"}],
+            "sort": [{self.timestamp_field: "asc"}, {"_shard_doc": "asc"}],
         }
         if self._cursor.last_sort is not None:
             body["search_after"] = list(self._cursor.last_sort)
@@ -267,13 +297,20 @@ class ElasticsearchEventSource:
                 self._write_dlq(hit, str(exc))
                 if hit.get("sort") is not None:
                     next_cursor.last_sort = list(hit["sort"])
-                if isinstance(src, dict) and src.get("@timestamp") is not None:
-                    next_cursor.last_timestamp = str(src["@timestamp"])
+                if isinstance(src, dict):
+                    ts_val = _extract_field(src, self.timestamp_field)
+                    if ts_val is None:
+                        ts_val = src.get("@timestamp")
+                    if ts_val is not None:
+                        next_cursor.last_timestamp = str(ts_val)
                 continue
             if hit.get("sort") is not None:
                 next_cursor.last_sort = list(hit["sort"])
-            if src.get("@timestamp") is not None:
-                next_cursor.last_timestamp = str(src["@timestamp"])
+            ts_val = _extract_field(src, self.timestamp_field)
+            if ts_val is None:
+                ts_val = src.get("@timestamp")
+            if ts_val is not None:
+                next_cursor.last_timestamp = str(ts_val)
 
         self._cursor.pit_id = next_cursor.pit_id
         self._pending_cursor = next_cursor

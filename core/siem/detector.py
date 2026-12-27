@@ -7,7 +7,7 @@ import math
 import os
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ from core.explain import explain_window, scaler_from_meta
 from core.features import FeatureEngine
 from core.model import LSTMAutoencoder
 from core.presets import rba_dataset_profile
-from core.schema import DatasetProfile
+from core.schema import AnnotationSpec, DatasetProfile
 from core.siem._state_codec import (
     STATE_SCHEMA_VERSION,
     load_detector_state,
@@ -170,6 +170,7 @@ class StreamingDetector:
         enable_persistence_tracker: bool = True,
         enable_outlier_derating: bool = True,
         enable_progressive_cold_start: bool = True,
+        annotations: Sequence[AnnotationSpec] | None = None,
     ) -> None:
         # Cold start (siem_meta=None): scaler/vocab/model are deferred-fit on the first clean warmup events.
         self._cold_start: bool = siem_meta is None
@@ -246,6 +247,13 @@ class StreamingDetector:
         self.enable_persistence_tracker: bool = bool(enable_persistence_tracker)
         self.enable_outlier_derating: bool = bool(enable_outlier_derating)
         self.enable_progressive_cold_start: bool = bool(enable_progressive_cold_start)
+        raw_anns = annotations if annotations is not None else (
+            self.profile.metadata.get("annotations") if isinstance(self.profile.metadata, dict) else None
+        )
+        self.annotations: tuple[AnnotationSpec, ...] = tuple(
+            item if isinstance(item, AnnotationSpec) else AnnotationSpec.from_dict(item)
+            for item in (raw_anns or ())
+        )
 
         self._criterion = nn.MSELoss()
         self.feature_state = FeatureEngine(
@@ -309,21 +317,20 @@ class StreamingDetector:
         return load_detector_state(cls, payload)
 
     def _build_model(self) -> None:
-        torch.manual_seed(self.seed)
-        self.model = LSTMAutoencoder(
-            num_dim=len(self.num_cols),
-            cat_dims=self.cat_dims,
-            hidden_dim=self.hidden_dim,
-            num_layers=self.num_layers,
-            dropout=self.dropout,
-            rnn_type=self.rnn_type,
-        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(self.seed)
+            self.model = LSTMAutoencoder(
+                num_dim=len(self.num_cols),
+                cat_dims=self.cat_dims,
+                hidden_dim=self.hidden_dim,
+                num_layers=self.num_layers,
+                dropout=self.dropout,
+                rnn_type=self.rnn_type,
+            )
         self.model.eval()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
 
     def _init_fresh_state(self) -> None:
-        torch.manual_seed(self.seed)
-        np.random.seed(self.seed)
         self._rng = np.random.default_rng(self.seed)
         if self._cold_start:
             self.meta = {k: v for k, v in self.meta.items() if k not in _FITTED_META_KEYS}
@@ -629,7 +636,9 @@ class StreamingDetector:
     def _score_cold_event(self, event: EventRecord) -> SIEMAlert:
         """Pre-fit warmup step: rule-only decision; buffer raw features of non-ALERT/BLOCK events."""
         t0 = time.perf_counter()
-        raw_feats, cat_vals = self.feature_state.update_and_extract(event.fields, timestamp=event.timestamp)
+        raw_feats, cat_vals = self.feature_state.update_and_extract(
+            event.fields, timestamp=event.timestamp, mutate=False
+        )
         raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
         decision = decide_window(
             0.0,
@@ -639,9 +648,16 @@ class StreamingDetector:
             features=raw_feats,
             config=self.decision_config,
             custom_rules=self.profile.rules,
+            raw_fields=event.fields,
+            annotations=self.annotations or None,
+            timestamp=event.timestamp,
+            entity_id=event.entity_id,
         )
         clean = decision["tier"] not in ("ALERT", "BLOCK")  # poisoning guard
         if clean:
+            self.feature_state.update_and_extract(
+                event.fields, timestamp=event.timestamp, mutate=True
+            )
             if self._last_timestamp is None or event.timestamp > self._last_timestamp:
                 self._last_timestamp = event.timestamp
             self._last_baseline_fields = dict(event.fields)
@@ -681,8 +697,15 @@ class StreamingDetector:
         self._event_counter += 1
         return alert
 
-    def _encode_event(self, event: EventRecord) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
-        raw_feats, cat_vals = self.feature_state.update_and_extract(event.fields, timestamp=event.timestamp)
+    def _encode_event(
+        self,
+        event: EventRecord,
+        *,
+        mutate: bool = True,
+    ) -> tuple[dict[str, float], np.ndarray, np.ndarray, np.ndarray]:
+        raw_feats, cat_vals = self.feature_state.update_and_extract(
+            event.fields, timestamp=event.timestamp, mutate=mutate
+        )
         raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
         scaled_num = self.scaler.transform(raw_num.reshape(1, -1))[0].astype(np.float32)
         if self.cat_cols:
@@ -692,7 +715,8 @@ class StreamingDetector:
             )
         else:
             cat_vec = np.zeros(0, dtype=np.int64)
-        self._last_timestamp = event.timestamp
+        if mutate:
+            self._last_timestamp = event.timestamp
         return raw_feats, raw_num, scaled_num, cat_vec
 
     def _update_mahalanobis_stats(self) -> None:
@@ -1307,6 +1331,10 @@ class StreamingDetector:
                 config=self.decision_config,
                 thresholds=self.tier_thresholds,
                 custom_rules=self.profile.rules,
+                raw_fields=event.fields,
+                annotations=self.annotations or None,
+                timestamp=event.timestamp,
+                entity_id=event.entity_id,
             )
             threshold = self.tier_thresholds["ALERT"]
         else:
@@ -1320,6 +1348,10 @@ class StreamingDetector:
                 features=raw_feats,
                 config=self.decision_config,
                 custom_rules=self.profile.rules,
+                raw_fields=event.fields,
+                annotations=self.annotations or None,
+                timestamp=event.timestamp,
+                entity_id=event.entity_id,
             )
 
         reasons = explain_window(
@@ -1397,7 +1429,7 @@ class StreamingDetector:
         if not self.is_initialized:
             return self._score_cold_event(event)
         t0 = time.perf_counter()
-        raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event)
+        raw_feats, raw_num, scaled_num, cat_vec = self._encode_event(event, mutate=False)
         self._window_num.append(scaled_num)
         self._window_cat.append(cat_vec)
         self._window_ids.append(self._event_counter)
@@ -1460,6 +1492,10 @@ class StreamingDetector:
                 config=self.decision_config,
                 thresholds=active_thresholds,
                 custom_rules=self.profile.rules,
+                raw_fields=event.fields,
+                annotations=self.annotations or None,
+                timestamp=event.timestamp,
+                entity_id=event.entity_id,
             )
         else:
             percentile = (
@@ -1475,6 +1511,10 @@ class StreamingDetector:
                 features=raw_feats,
                 config=self.decision_config,
                 custom_rules=self.profile.rules,
+                raw_fields=event.fields,
+                annotations=self.annotations or None,
+                timestamp=event.timestamp,
+                entity_id=event.entity_id,
             )
 
         reasons = explain_window(
@@ -1526,13 +1566,20 @@ class StreamingDetector:
             if p_res.suppress_train:
                 persist_suppress = True
 
-        # 2. TRAIN SECOND (attacks never poison weights or sliding window)
+        # 2. TRAIN SECOND (attacks never poison weights, feature state, or sliding window)
         popped_from_window = False
-        if decision["tier"] in ("ALERT", "BLOCK") and len(self._window_num) > 0:
-            self._window_num.pop()
-            self._window_cat.pop()
-            self._window_ids.pop()
-            popped_from_window = True
+        if decision["tier"] in ("ALERT", "BLOCK"):
+            if len(self._window_num) > 0:
+                self._window_num.pop()
+                self._window_cat.pop()
+                self._window_ids.pop()
+                popped_from_window = True
+        else:
+            self.feature_state.update_and_extract(
+                event.fields, timestamp=event.timestamp, mutate=True
+            )
+            if self._last_timestamp is None or event.timestamp > self._last_timestamp:
+                self._last_timestamp = event.timestamp
 
         model_updated = False
         train_loss: float | None = None
