@@ -43,4 +43,7 @@ jobs:
         run: uv sync --frozen --group dev --extra app --extra api --extra elastic
 
       - name: Run tests
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: uv run pytest -n auto -q --cov=core --cov=cli --cov-report=term-missing
