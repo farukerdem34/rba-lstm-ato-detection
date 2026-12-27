@@ -10,7 +10,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from _elk_common import add_kibana_auth_args, resolve_connection  # noqa: E402
+from _elk_common import REPO_ROOT, add_kibana_auth_args, resolve_connection  # noqa: E402
 from analyze_results import analyze_results  # noqa: E402
 from run_demo_detection import run_demo_detection  # noqa: E402
 from seed_sample_events import seed_sample_events  # noqa: E402
@@ -45,6 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    default_env = REPO_ROOT / "elastic" / "elastic-start-local" / ".env"
+    if not getattr(args, "env_file", None) and default_env.exists():
+        args.env_file = str(default_env)
     conn = resolve_connection(args)
 
     print("=== [1/4] Prepare Elasticsearch ===")
