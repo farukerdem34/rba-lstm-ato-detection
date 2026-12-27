@@ -229,3 +229,29 @@ def test_cli_worker_help_without_polars() -> None:
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0
     assert "worker" in res.stdout.lower()
+
+
+def test_cli_root_help_and_no_command_without_polars() -> None:
+    import subprocess
+    import sys
+
+    help_code = (
+        "import sys; "
+        "sys.modules['polars'] = None; "
+        "from cli.main import main; "
+        "main(['--help'])"
+    )
+    res_help = subprocess.run([sys.executable, "-c", help_code], capture_output=True, text=True)
+    assert res_help.returncode == 0
+    assert "worker" in res_help.stdout.lower()
+    assert "benchmark" in res_help.stdout.lower()
+
+    no_cmd_code = (
+        "import sys; "
+        "sys.modules['polars'] = None; "
+        "from cli.main import main; "
+        "main([])"
+    )
+    res_empty = subprocess.run([sys.executable, "-c", no_cmd_code], capture_output=True, text=True)
+    assert res_empty.returncode == 2
+    assert "polars" not in res_empty.stderr.lower()
