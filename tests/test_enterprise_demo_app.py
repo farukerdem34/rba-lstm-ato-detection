@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import py_compile
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,6 +17,19 @@ from core.siem.state_store import SQLiteStateStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEMO_APP = _REPO_ROOT / "examples" / "enterprise_365d_demo_app.py"
+
+
+@contextmanager
+def _temp_sys_path(path: Path) -> Iterator[None]:
+    """Temporarily prepend ``path`` to ``sys.path`` and restore it on exit."""
+    orig = list(sys.path)
+    entry = str(path)
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+    try:
+        yield
+    finally:
+        sys.path[:] = orig
 
 
 def test_enterprise_demo_app_compiles() -> None:
@@ -35,10 +50,8 @@ def test_enterprise_demo_app_renders_all_five_steps() -> None:
 
 
 def test_apply_persisted_feedback_updates_sqlite_detector(tmp_path: Path) -> None:
-    examples_dir = str(_REPO_ROOT / "examples")
-    if examples_dir not in sys.path:
-        sys.path.insert(0, examples_dir)
-    from enterprise_365d_demo_app import apply_persisted_feedback
+    with _temp_sys_path(_REPO_ROOT / "examples"):
+        from enterprise_365d_demo_app import apply_persisted_feedback
 
     db_path = tmp_path / "demo_state.db"
     det = StreamingDetector.from_cold_start(seq_len=4, warmup_events=10)
