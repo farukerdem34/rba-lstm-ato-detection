@@ -307,6 +307,26 @@ def test_normal_stream_has_low_far_without_persistence_lockout() -> None:
     assert alerts / total < 0.05, f"Expected <5% FAR on normal stream, got {alerts}/{total}"
 
 
+def test_score_out_of_order_empty_window_returns_allow() -> None:
+    t0 = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    det = StreamingDetector.from_cold_start(
+        seq_len=4,
+        warmup_events=8,
+        hidden_dim=8,
+        num_layers=1,
+        out_of_order_policy="score_only",
+    )
+    for i in range(8):
+        det.score_event(_make_event("u_ooo", t0 + timedelta(hours=i), event_id=f"w-{i}"))
+    assert det.is_initialized
+    det._window_num.clear()
+    det._window_cat.clear()
+    alert = det.score_event(_make_event("u_ooo", t0 - timedelta(hours=1), event_id="late-0"))
+    assert alert.is_out_of_order is True
+    assert alert.tier == "ALLOW"
+    assert alert.model_updated is False
+
+
 def test_cold_start_alert_does_not_advance_last_timestamp() -> None:
     from core.presets import ecs_auth_profile
     from core.schema import CustomRuleSpec, RuleCondition

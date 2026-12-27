@@ -1220,7 +1220,7 @@ class StreamingDetector:
 
     def _score_out_of_order(self, event: EventRecord) -> SIEMAlert:
         t0 = time.perf_counter()
-        if self.out_of_order_policy == "drop" or not self.is_initialized:
+        if self.out_of_order_policy == "drop" or not self.is_initialized or not self._window_num:
             return SIEMAlert(
                 event=event,
                 event_index=-1,
