@@ -147,6 +147,8 @@ def render_error_distribution(
     test_series_name = t("charts.test_series")
 
     combined = np.concatenate([val_errors, test_errors])
+    if combined.size == 0:
+        return
     lo = float(np.min(combined))
     hi = float(np.percentile(combined, 99.5))
     if hi <= lo:
