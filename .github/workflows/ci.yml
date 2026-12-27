@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,8 +18,29 @@ jobs:
       - name: Install Python
         run: uv python install 3.12
 
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run ruff
+        run: uv run ruff check core cli app tests
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
       - name: Install dependencies
-        run: uv sync --frozen --group dev --extra app --extra api
+        run: uv sync --frozen --group dev --extra app --extra api --extra elastic
 
       - name: Run tests
-        run: uv run pytest -n auto -q
+        run: uv run pytest -n auto -q --cov=core --cov=cli --cov-report=term-missing
