@@ -221,3 +221,11 @@ def test_local_file_connector_mixed_format_directory(tmp_path: Path) -> None:
     combined = LocalFileConnector(str(mixed_dir)).resolve().collect()
     assert combined.columns == ["a"]
     assert sorted(combined["a"].to_list()) == [1, 2, 3, 4]
+
+
+def test_rule_condition_roundtrips_null_and_non_numeric_values() -> None:
+    for val, expected in [(None, None), ("1.5", "1.5"), ("US", "US"), (3, 3.0), ({"k": "v"}, {"k": "v"})]:
+        cond = RuleCondition(feature="country", op="==", value=val)
+        payload = json.loads(json.dumps(cond.to_dict()))
+        restored = RuleCondition.from_dict(payload)
+        assert restored.value == expected
