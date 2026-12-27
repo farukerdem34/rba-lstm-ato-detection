@@ -161,16 +161,27 @@ def build_es_client(conn: ELKConnection) -> Any:
     )
 
 
+_EXTRA_MIME_TYPES = {
+    ".ndjson": "application/x-ndjson",
+}
+
+
 def _encode_multipart_file(field_name: str, file_path: Path) -> tuple[bytes, str]:
+    import mimetypes
     import uuid
 
     boundary = f"----RbaLstm{uuid.uuid4().hex}"
     content = file_path.read_bytes()
+    file_content_type = (
+        _EXTRA_MIME_TYPES.get(file_path.suffix.lower())
+        or mimetypes.guess_type(file_path.name)[0]
+        or "application/octet-stream"
+    )
     parts = [
         f"--{boundary}\r\n".encode("utf-8"),
         (
             f'Content-Disposition: form-data; name="{field_name}"; filename="{file_path.name}"\r\n'
-            f"Content-Type: application/x-ndjson\r\n\r\n"
+            f"Content-Type: {file_content_type}\r\n\r\n"
         ).encode("utf-8"),
         content,
         f"\r\n--{boundary}--\r\n".encode("utf-8"),
