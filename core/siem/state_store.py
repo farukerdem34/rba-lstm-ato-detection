@@ -40,25 +40,34 @@ class SQLiteStateStore:
         )
         with self._lock:
             c = self._conn
-            c.execute("PRAGMA journal_mode=WAL")
-            c.execute("PRAGMA busy_timeout=5000")
-            c.execute("PRAGMA synchronous=NORMAL")
-            c.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
-            row = c.execute("SELECT version FROM schema_version").fetchone()
-            if row is None:
-                c.execute("INSERT INTO schema_version (version) VALUES (?)", (STORE_SCHEMA_VERSION,))
-            elif int(row[0]) != STORE_SCHEMA_VERSION:
+            try:
+                has_ver = c.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+                ).fetchone()
+                if has_ver is not None:
+                    row = c.execute("SELECT version FROM schema_version").fetchone()
+                    if row is not None and int(row[0]) != STORE_SCHEMA_VERSION:
+                        raise ValueError(
+                            f"Unsupported state store schema_version {row[0]}; "
+                            f"expected {STORE_SCHEMA_VERSION}. Delete or migrate the database file."
+                        )
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA busy_timeout=5000")
+                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+                row = c.execute("SELECT version FROM schema_version").fetchone()
+                if row is None:
+                    c.execute("INSERT INTO schema_version (version) VALUES (?)", (STORE_SCHEMA_VERSION,))
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS detector_state ("
+                    " user_id TEXT PRIMARY KEY,"
+                    " payload BLOB NOT NULL,"
+                    " updated_at REAL NOT NULL)"
+                )
+            except Exception:
                 c.close()
                 self._conn = None
-                raise ValueError(
-                    f"Unsupported state store schema_version {row[0]}; expected {STORE_SCHEMA_VERSION}."
-                )
-            c.execute(
-                "CREATE TABLE IF NOT EXISTS detector_state ("
-                " user_id TEXT PRIMARY KEY,"
-                " payload BLOB NOT NULL,"
-                " updated_at REAL NOT NULL)"
-            )
+                raise
 
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:

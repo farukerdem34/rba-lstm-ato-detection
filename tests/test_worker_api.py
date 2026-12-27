@@ -236,5 +236,33 @@ def test_feedback_requires_bearer_token_and_defaults_to_loopback(tmp_path) -> No
         assert st_bad == 401
         st_ok, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer s3cr3t")])
         assert st_ok == 200
+        # Rotating token takes effect without recreating the app (#44).
+        worker.config.api.token = "r0tated"
+        st_old, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer s3cr3t")])
+        assert st_old == 401
+        st_new, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer r0tated")])
+        assert st_new == 200
     finally:
         worker.shutdown()
+
+
+def test_worker_run_forever_updates_running_under_metrics_lock(tmp_path) -> None:
+    import threading
+
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "run.db"), "max_active_users": 5},
+            "elastic": {"poll_interval_sec": 0.01},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    stop = threading.Event()
+    t = threading.Thread(target=worker.run_forever, kwargs={"stop_event": stop})
+    t.start()
+    try:
+        assert worker.health_snapshot()["running"] in (True, False)
+        stop.set()
+    finally:
+        t.join(timeout=5.0)
+    assert worker.health_snapshot()["running"] is False

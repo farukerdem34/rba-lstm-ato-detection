@@ -159,6 +159,23 @@ def test_sqlite_store_basics(tmp_path) -> None:
     reopened.close()
 
 
+def test_sqlite_store_schema_mismatch_does_not_mutate_journal_mode(tmp_path) -> None:
+    db_path = tmp_path / "bad_ver.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    conn.execute("INSERT INTO schema_version (version) VALUES (999)")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(ValueError, match="schema_version 999"):
+        SQLiteStateStore(db_path)
+
+    check = sqlite3.connect(db_path)
+    mode = check.execute("PRAGMA journal_mode").fetchone()[0]
+    check.close()
+    assert mode.lower() == "delete"
+
+
 def test_lru_evict_then_reload_from_store(tmp_path) -> None:
     store = SQLiteStateStore(tmp_path / "s.db")
     mgr = DetectorManager(max_active_users=2, detector_kwargs=KW, state_store=store)

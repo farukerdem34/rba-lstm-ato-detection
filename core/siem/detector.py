@@ -631,7 +631,6 @@ class StreamingDetector:
         t0 = time.perf_counter()
         raw_feats, cat_vals = self.feature_state.update_and_extract(event.fields, timestamp=event.timestamp)
         raw_num = np.array([raw_feats[col] for col in self.num_cols], dtype=np.float64)
-        self._last_timestamp = event.timestamp
         decision = decide_window(
             0.0,
             0.0,
@@ -643,6 +642,8 @@ class StreamingDetector:
         )
         clean = decision["tier"] not in ("ALERT", "BLOCK")  # poisoning guard
         if clean:
+            if self._last_timestamp is None or event.timestamp > self._last_timestamp:
+                self._last_timestamp = event.timestamp
             self._last_baseline_fields = dict(event.fields)
             self._cold_buffer.append((self._event_counter, raw_num, {c: str(cat_vals[c]) for c in self.cat_cols}))
         event_index = self._event_counter
@@ -1219,7 +1220,7 @@ class StreamingDetector:
 
     def _score_out_of_order(self, event: EventRecord) -> SIEMAlert:
         t0 = time.perf_counter()
-        if self.out_of_order_policy == "drop" or not self.is_initialized:
+        if self.out_of_order_policy == "drop" or not self.is_initialized or not self._window_num:
             return SIEMAlert(
                 event=event,
                 event_index=-1,

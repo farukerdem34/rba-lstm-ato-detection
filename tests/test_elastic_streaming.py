@@ -305,3 +305,62 @@ def test_normal_stream_has_low_far_without_persistence_lockout() -> None:
         if a.tier in ("ALERT", "BLOCK"):
             alerts += 1
     assert alerts / total < 0.05, f"Expected <5% FAR on normal stream, got {alerts}/{total}"
+
+
+def test_score_out_of_order_empty_window_returns_allow() -> None:
+    t0 = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    det = StreamingDetector.from_cold_start(
+        seq_len=4,
+        warmup_events=8,
+        hidden_dim=8,
+        num_layers=1,
+        out_of_order_policy="score_only",
+    )
+    for i in range(8):
+        det.score_event(_make_event("u_ooo", t0 + timedelta(hours=i), event_id=f"w-{i}"))
+    assert det.is_initialized
+    det._window_num.clear()
+    det._window_cat.clear()
+    alert = det.score_event(_make_event("u_ooo", t0 - timedelta(hours=1), event_id="late-0"))
+    assert alert.is_out_of_order is True
+    assert alert.tier == "ALLOW"
+    assert alert.model_updated is False
+
+
+def test_cold_start_alert_does_not_advance_last_timestamp() -> None:
+    from core.presets import ecs_auth_profile
+    from core.schema import CustomRuleSpec, RuleCondition
+
+    t0 = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    profile = ecs_auth_profile()
+    profile_with_rule = type(profile)(
+        **{
+            **profile.__dict__,
+            "rules": (
+                CustomRuleSpec(
+                    rule_id="force_alert",
+                    label="Force alert on new country",
+                    tier="ALERT",
+                    conditions=(RuleCondition(feature="is_new_country", op="==", value=1.0),),
+                ),
+            ),
+        }
+    )
+    det = StreamingDetector.from_cold_start(
+        profile=profile_with_rule,
+        seq_len=4,
+        warmup_events=10,
+        hidden_dim=8,
+        num_layers=1,
+        out_of_order_policy="score_only",
+    )
+    a0 = det.score_event(_make_event("u_cold", t0, country="US", event_id="c-0"))
+    assert a0.tier == "ALERT"
+    assert det._last_timestamp is None
+    t1 = t0 + timedelta(hours=1)
+    a1 = det.score_event(_make_event("u_cold", t1, country="US", event_id="c-1"))
+    assert a1.tier == "ALLOW"
+    assert det._last_timestamp == t1
+    a_prev = det.score_event(_make_event("u_cold", t0, country="US", event_id="c-prev"))
+    assert a_prev.tier == "ALLOW"
+    assert det._last_timestamp == t1
