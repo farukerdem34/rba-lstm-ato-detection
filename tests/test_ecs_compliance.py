@@ -409,3 +409,14 @@ def test_ecs_edge_cases_minimal_timestamps_dirty_ints_and_bucket_category() -> N
     buckets = agg.flush()
     assert len(buckets) == 1
     assert buckets[0]["event"]["category"] == ["database"]
+
+
+def test_as_int_parses_decimal_integer_strings() -> None:
+    from core.ecs import _as_int
+
+    assert _as_int("1.0") == 1
+    assert _as_int("  42.0 ") == 42
+    assert _as_int("7") == 7
+    assert _as_int("nan") is None
+    assert _as_int("inf") is None
+    assert _as_int("not-a-number") is None
