@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -99,8 +101,24 @@ def run_demo_detection(
             worker.sink.ensure_index_template()
 
         if continuous:
-            print(f"Starting continuous SIEMWorker: {source_index} -> {alert_index} (Ctrl+C to stop)")
-            worker.run_forever()
+            stop_event = threading.Event()
+            prev_handlers: dict[int, Any] = {}
+            is_main = threading.current_thread() is threading.main_thread()
+
+            def _handle_sig(_signum: int, _frame: object) -> None:
+                stop_event.set()
+
+            if is_main:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_sig)
+
+            try:
+                print(f"Starting continuous SIEMWorker: {source_index} -> {alert_index} (Ctrl+C to stop)")
+                worker.run_forever(stop_event=stop_event)
+            finally:
+                for sig, prev in prev_handlers.items():
+                    signal.signal(sig, prev)
             return {"mode": "continuous"}
 
         res = worker.run_once()
@@ -111,8 +129,7 @@ def run_demo_detection(
         )
         return res
     finally:
-        if not continuous:
-            worker.shutdown()
+        worker.shutdown()
 
 
 def build_parser() -> argparse.ArgumentParser:
