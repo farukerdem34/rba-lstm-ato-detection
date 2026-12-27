@@ -158,13 +158,21 @@ def test_phase0_dod_1000_users_restart_parity(tmp_path) -> None:
     profile = ecs_auth_profile()
     db_path = tmp_path / "phase0_1k.db"
     store = SQLiteStateStore(db_path)
-    kw = {"profile": profile, "seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1}
+    kw = {
+        "profile": profile,
+        "seq_len": 4,
+        "warmup_events": 6,
+        "hidden_dim": 8,
+        "num_layers": 1,
+        "warmup_grad_steps": 1,
+        "online_grad_steps": 0,
+    }
     mgr = DetectorManager(max_active_users=100, detector_kwargs=kw, state_store=store)
 
     n_users = 1000
     events_per_user = 8
-    for step in range(events_per_user):
-        for u_idx in range(n_users):
+    for u_idx in range(n_users):
+        for step in range(events_per_user):
             mgr.score_event(_ecs_ev(f"user_{u_idx:04d}", step))
 
     assert mgr.stats()["total_events"] == n_users * events_per_user
