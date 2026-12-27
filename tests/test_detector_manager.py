@@ -223,3 +223,30 @@ def test_acquire_entry_waits_and_discards_when_evicting_set_during_load(tmp_path
     assert load_count == 2
     assert len(result) == 1
     store.close()
+
+
+def test_population_ip_asn_uses_none_check_not_truthiness() -> None:
+    mgr = DetectorManager(detector_kwargs=KW, population_spray_threshold=2)
+    for i in range(3):
+        ev = EventRecord.from_row(
+            {
+                "Login Timestamp": T0 + timedelta(minutes=i),
+                "User ID": f"u{i}",
+                "IP Address": "",
+                "ip": "198.51.100.99",
+                "Country": "US",
+                "Region": "CA",
+                "City": "San Francisco",
+                "ASN": 0,
+                "asn": "7922",
+                "User Agent String": "Mozilla/5.0 Chrome/120.0",
+                "Browser Name and Version": "Chrome 120",
+                "OS Name and Version": "Windows 10",
+                "Device Type": "desktop",
+                "Login Successful": False,
+            },
+            PROFILE,
+            entity_id=f"u{i}",
+        )
+        alert = mgr.score_event(ev)
+        assert "population_password_spray" not in alert.triggered_rules

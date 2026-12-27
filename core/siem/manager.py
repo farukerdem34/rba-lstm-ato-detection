@@ -152,8 +152,14 @@ class DetectorManager:
     # ------------------------------------------------------------------ public API
     def score_event(self, event: EventRecord) -> SIEMAlert:
         user_id = str(event.entity_id)
-        ip = event.fields.get("IP Address") or event.fields.get("ip") or event.fields.get("source.ip")
-        asn = event.fields.get("ASN") or event.fields.get("asn") or event.fields.get("source.as.number")
+        ip = next(
+            (event.fields[k] for k in ("IP Address", "ip", "source.ip") if event.fields.get(k) is not None),
+            None,
+        )
+        asn = next(
+            (event.fields[k] for k in ("ASN", "asn", "source.as.number") if event.fields.get(k) is not None),
+            None,
+        )
         ip_str = None if ip is None else str(ip)
         asn_str = None if asn is None else str(asn)
         ts_sec = (
