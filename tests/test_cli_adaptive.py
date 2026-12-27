@@ -369,9 +369,12 @@ def test_cli_worker_propagates_uvicorn_failure(monkeypatch) -> None:
         def __init__(self, cfg) -> None:
             self.cfg = cfg
 
-        def run_forever(self, stop_event=None) -> None:
+        def run_forever(self, stop_event=None, shutdown_on_exit: bool = True) -> None:
             assert stop_event is not None
             stop_event.wait(timeout=2.0)
+
+        def shutdown(self) -> None:
+            pass
 
     class _FakeCfg:
         class api:
@@ -395,7 +398,7 @@ def test_cli_worker_propagates_uvicorn_failure(monkeypatch) -> None:
     def _boom(*_args, **_kwargs) -> None:
         raise SystemExit(1)
 
-    monkeypatch.setattr(uvicorn, "run", _boom)
+    monkeypatch.setattr(uvicorn.Server, "run", _boom)
 
     args = argparse.Namespace(config=None, once=False, no_api=False, ensure_template=False)
     with pytest.raises(RuntimeError, match="API server failed"):

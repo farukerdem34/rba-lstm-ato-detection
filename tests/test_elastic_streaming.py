@@ -254,17 +254,18 @@ def test_normalized_score_and_ecs_risk_score_monotonic_by_tier() -> None:
     assert a_warmup_esc.to_ecs_document().event.risk_score >= 70.0
 
     # MONITORING monotonic calibration across ALLOW / MFA / ALERT / BLOCK
+    det_mon = StreamingDetector.from_cold_start(seq_len=4, warmup_events=10)
     for i in range(12):
-        det.score_event(_make_event("u_mon", t0 + timedelta(hours=1, minutes=i), event_id=f"m-{i}"))
-    assert det.current_phase == "MONITORING"
-    val_errs = det.active_val_errors
-    thrs = det.tier_thresholds
+        det_mon.score_event(_make_event("u_mon", t0 + timedelta(hours=1, minutes=i), event_id=f"m-{i}"))
+    assert det_mon.current_phase == "MONITORING"
+    val_errs = det_mon.active_val_errors
+    thrs = det_mon.tier_thresholds
     v_mean = float(np.mean(val_errs))
 
-    s_allow = det._compute_normalized_score(v_mean * 0.9, val_errs, "ALLOW")
-    s_mfa = det._compute_normalized_score(float(thrs["MFA"]) * 1.01, val_errs, "MFA")
-    s_alert = det._compute_normalized_score(float(thrs["ALERT"]) * 1.01, val_errs, "ALERT")
-    s_block = det._compute_normalized_score(float(thrs["BLOCK"]) * 2.0, val_errs, "BLOCK")
+    s_allow = det_mon._compute_normalized_score(v_mean * 0.9, val_errs, "ALLOW")
+    s_mfa = det_mon._compute_normalized_score(float(thrs["MFA"]) * 1.01, val_errs, "MFA")
+    s_alert = det_mon._compute_normalized_score(float(thrs["ALERT"]) * 1.01, val_errs, "ALERT")
+    s_block = det_mon._compute_normalized_score(float(thrs["BLOCK"]) * 2.0, val_errs, "BLOCK")
     assert s_allow < 35.0
     assert 40.0 <= s_mfa < 70.0
     assert 70.0 <= s_alert < 90.0
@@ -272,7 +273,7 @@ def test_normalized_score_and_ecs_risk_score_monotonic_by_tier() -> None:
     assert s_allow < s_mfa < s_alert < s_block
 
     # Rule-escalated ALERT with low raw ML score still hits ECS risk_score floor
-    low_score_alert = det.score_event(
+    low_score_alert = det_mon.score_event(
         _make_event("u_mon", t0 + timedelta(hours=1, minutes=20), event_id="m-last")
     )
     from dataclasses import replace as _replace
@@ -357,10 +358,8 @@ def test_cold_start_alert_does_not_advance_last_timestamp() -> None:
     a0 = det.score_event(_make_event("u_cold", t0, country="US", event_id="c-0"))
     assert a0.tier == "ALERT"
     assert det._last_timestamp is None
+    # Anti-poisoning: a blocked cold-start event must not teach US into feature_state
     t1 = t0 + timedelta(hours=1)
     a1 = det.score_event(_make_event("u_cold", t1, country="US", event_id="c-1"))
-    assert a1.tier == "ALLOW"
-    assert det._last_timestamp == t1
-    a_prev = det.score_event(_make_event("u_cold", t0, country="US", event_id="c-prev"))
-    assert a_prev.tier == "ALLOW"
-    assert det._last_timestamp == t1
+    assert a1.tier == "ALERT"
+    assert det._last_timestamp is None

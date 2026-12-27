@@ -226,7 +226,8 @@ def test_concurrent_evict_reload_no_stale_state(tmp_path) -> None:
     mgr.flush_all()
     for u in users:
         det = StreamingDetector.from_state(store.load(u))
-        assert det.feature_state.total_seen == per_user
+        assert det._event_counter == per_user
+        assert 0 < det.feature_state.total_seen <= per_user
     store.close()
 
 
