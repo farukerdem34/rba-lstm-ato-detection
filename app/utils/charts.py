@@ -90,6 +90,8 @@ def render_loss_curve(
     key: str = "loss_curve",
 ) -> None:
     """Render Train vs Validation MSE across training epochs."""
+    if not history:
+        return
     hist_df = pd.DataFrame(history)
     hist_df["epoch_label"] = hist_df["epoch"].astype(str)
 
