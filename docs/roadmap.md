@@ -4,7 +4,7 @@ Productization roadmap for **RBA-LSTM**, aligned with the project's locked archi
 
 - **Product Model:** Open-Core / Self-Hosted On-Prem SIEM plugin for SecOps & SIEM engineers (data stays on-prem).
 - **License:** **GNU GPLv3** (`LICENSE`).
-- **Active Backlog:** Tracked in [GitHub Issues & Milestones](https://github.com/farukerdem34/rba-lstm-ato-detection/issues).
+- **Active Backlog:** Tracked in [GitHub Issues & Milestones](https://github.com/farukerdem34/rba-lstm-ato-detection/issues). Current release status: Phase 1 (`v0.2`) **done**, Phase 2 (`v1.1`) **in progress**.
 - **Release Cadence:** Milestone-based phases with measurable Definition of Done (DoD) gates (**70% productization / 30% R&D**).
 
 ---
@@ -46,7 +46,7 @@ Productization roadmap for **RBA-LSTM**, aligned with the project's locked archi
 - [x] **P2.1 · Load & Memory Soak Test:** 10K-user soak benchmark (`rba-lstm benchmark soak`), `SQLiteStateStore.save_many()`, chunked `DetectorManager.flush_all(batch_size=128)`, sizing guide, and P2.3 triggers documented in [`docs/benchmarks.md`](benchmarks.md) Section 4 (100% restart parity).
 - [x] **P2.2 · Security & Enterprise Hygiene (`#5`):** mTLS/custom CA for ES client & FastAPI server, loopback-by-default + Bearer token `/feedback`, structured JSON logging with secret redaction, JSONL/ES Dead-Letter Queue (`rba_lstm_dlq_written_total`), and SOC source drill-down labels (`labels.source_index`, `labels.source_doc_id`).
 - [ ] **P2.3 · Optional Horizontal Scaling Adapters (`#3`):** Redis `StateStore` and Kafka `EventSource` plugins built on top of the existing v1.0 protocols.
-- [ ] **Tech Debt · Hot-User `save_state()` Payload Optimization (`#1`):** Reduce Zipf hot-user serialized state skew (17.5 MiB max vs. 14.8 KiB median) in `core/siem/_state_codec.py`.
+- [x] **Tech Debt · Hot-User `save_state()` Payload Optimization (`#1`):** Reduced Zipf hot-user serialized state skew (**44.9×** smaller max payload: `17.5 MiB` → `399.3 KiB`, `p50` `14.8 KiB` → `3.74 KiB`, SQLite disk **4.8×** smaller) in `core/siem/_state_codec.py` using unified window deduplication and `RBZ1` zlib framing (see [`docs/benchmarks.md`](benchmarks.md) Section 4.2).
 
 ---
 
