@@ -54,7 +54,8 @@ def create_windows(
             X_cat = np.concatenate([np.repeat(X_cat[:1], pad, axis=0), X_cat], axis=0)
         else:
             X_cat = np.zeros((len(X_num), 0), dtype=np.int64)
-        y = np.concatenate([np.repeat(y[:1], pad, axis=0), y], axis=0)
+        pad_label = -1 if int(y[0]) < 0 else 0
+        y = np.concatenate([np.full(pad, pad_label, dtype=y.dtype), y], axis=0)
 
     X_num_win = (
         np.lib.stride_tricks.sliding_window_view(X_num, seq_len, axis=0)
@@ -239,11 +240,8 @@ def run_preprocessing(
             test_df = df.slice(df.height - 1, 1)
 
     # Fit StandardScaler and categorical vocab exclusively on normal Train rows (zero leakage!)
-    fit_df = (
-        train_df.filter(pl.col(label_col) == 0)
-        if (label_col and filter_tv and train_df.filter(pl.col(label_col) == 0).height > 0)
-        else train_df
-    )
+    normal_train_df = train_df.filter(pl.col(label_col) == 0) if label_col else None
+    fit_df = normal_train_df if (normal_train_df is not None and normal_train_df.height > 0) else train_df
     scaler = StandardScaler()
     scaler.fit(fit_df.select(num_cols).to_numpy().astype(np.float64))
     scaler.scale_ = np.maximum(scaler.scale_, np.maximum(1e-3, 1e-4 * np.abs(scaler.mean_)))
