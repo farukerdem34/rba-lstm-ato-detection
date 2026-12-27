@@ -58,31 +58,47 @@ def run(args: argparse.Namespace) -> None:
         return
 
     stop_event = threading.Event()
-
-    def _handle_sig(_signum: int, _frame: object) -> None:
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
+    api_server: Any | None = None
+    api_thread: threading.Thread | None = None
     api_error: list[BaseException] = []
+
     if uvicorn_kwargs is not None:
         import uvicorn
 
         from core.siem.api import create_app
 
         app = create_app(worker)
+        uv_config = uvicorn.Config(app, **uvicorn_kwargs)
+        api_server = uvicorn.Server(uv_config)
+        # Disable uvicorn's own signal handlers so our handler coordinates shutdown.
+        api_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
         def _serve_api() -> None:
             try:
-                uvicorn.run(app, **uvicorn_kwargs)
+                api_server.run()
             except BaseException as exc:
                 api_error.append(exc)
                 stop_event.set()
 
-        t = threading.Thread(target=_serve_api, daemon=True)
-        t.start()
+        api_thread = threading.Thread(target=_serve_api, daemon=False)
+        api_thread.start()
 
-    worker.run_forever(stop_event=stop_event)
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        stop_event.set()
+        if api_server is not None:
+            api_server.should_exit = True
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        worker.run_forever(stop_event=stop_event, shutdown_on_exit=False)
+    finally:
+        if api_server is not None:
+            api_server.should_exit = True
+        if api_thread is not None:
+            api_thread.join(timeout=10.0)
+        worker.shutdown()
+
     if api_error:
         raise RuntimeError(f"API server failed: {api_error[0]}") from api_error[0]

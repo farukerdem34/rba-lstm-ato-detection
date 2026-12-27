@@ -147,7 +147,11 @@ class SIEMWorker:
         self.alerts_emitted: int = 0
         self.feedback_total: int = 0
         self.poll_errors: int = 0
+        self.consecutive_poll_errors: int = 0
         self.dlq_written_total: int = 0
+        self.last_poll_duration_seconds: float = 0.0
+        self.last_flush_duration_seconds: float = 0.0
+        self._dirty_users: set[str] = set()
 
     def record_dlq(self, record: dict[str, Any]) -> None:
         if self.dlq is None:
@@ -173,30 +177,60 @@ class SIEMWorker:
         )
 
     def run_once(self) -> dict[str, int]:
-        events = self.source.poll_batch() if hasattr(self.source, "poll_batch") else []
-        processed = 0
-        dups = 0
-        emitted = 0
-        for ev in events:
-            alert = self.manager.score_event(ev)
-            processed += 1
-            if alert.is_duplicate:
-                dups += 1
-                continue
-            self.sink.emit(alert)
-            emitted += 1
-        if emitted > 0:
-            self.sink.flush()
-        if hasattr(self.source, "commit_cursor"):
-            self.source.commit_cursor()
+        poll_start = time.perf_counter()
+        try:
+            events = self.source.poll_batch() if hasattr(self.source, "poll_batch") else []
+            processed = 0
+            dups = 0
+            emitted = 0
+            dirty_users: set[str] = set()
+            for ev in events:
+                alert = self.manager.score_event(ev)
+                processed += 1
+                if alert.is_duplicate:
+                    dups += 1
+                    continue
+                dirty_users.add(str(ev.entity_id))
+                self.sink.emit(alert)
+                emitted += 1
+            if emitted > 0:
+                self.sink.flush()
+            with self._metrics_lock:
+                self._dirty_users.update(dirty_users)
+                pending_dirty = set(self._dirty_users)
+            if pending_dirty and self.manager.state_store is not None:
+                flush_start = time.perf_counter()
+                for uid in pending_dirty:
+                    self.manager.flush_user(uid)
+                flush_dur = time.perf_counter() - flush_start
+                with self._metrics_lock:
+                    self._dirty_users.difference_update(pending_dirty)
+                    self.last_flush_duration_seconds = flush_dur
+            if hasattr(self.source, "commit_cursor"):
+                self.source.commit_cursor()
+        except Exception:
+            poll_dur = time.perf_counter() - poll_start
+            with self._metrics_lock:
+                self.poll_errors += 1
+                self.consecutive_poll_errors += 1
+                self.last_poll_duration_seconds = poll_dur
+            raise
+        poll_dur = time.perf_counter() - poll_start
         with self._metrics_lock:
             self.last_poll_at = datetime.now(UTC).isoformat()
             self.events_processed += processed
             self.duplicates_skipped += dups
             self.alerts_emitted += emitted
+            self.consecutive_poll_errors = 0
+            self.last_poll_duration_seconds = poll_dur
         return {"processed": processed, "duplicates_skipped": dups, "emitted": emitted}
 
-    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+    def run_forever(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        shutdown_on_exit: bool = True,
+    ) -> None:
         stop = stop_event or threading.Event()
         with self._metrics_lock:
             self.running = True
@@ -206,14 +240,17 @@ class SIEMWorker:
                 try:
                     self.run_once()
                 except Exception:
-                    with self._metrics_lock:
-                        self.poll_errors += 1
                     logger.exception("SIEMWorker poll error")
                 now = time.monotonic()
                 if now - last_flush >= self.config.state.flush_interval_sec:
                     try:
+                        flush_start = time.perf_counter()
                         self.manager.prune_idle()
                         self.manager.flush_all()
+                        flush_dur = time.perf_counter() - flush_start
+                        with self._metrics_lock:
+                            self._dirty_users.clear()
+                            self.last_flush_duration_seconds = flush_dur
                         last_flush = now
                     except Exception:
                         logger.exception("SIEMWorker state flush error")
@@ -221,7 +258,8 @@ class SIEMWorker:
         finally:
             with self._metrics_lock:
                 self.running = False
-            self.shutdown()
+            if shutdown_on_exit:
+                self.shutdown()
 
     def submit_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
         res = self.manager.record_feedback(user_id, event_index, tag)
@@ -232,8 +270,9 @@ class SIEMWorker:
     def health_snapshot(self) -> dict[str, Any]:
         st = self.manager.stats()
         with self._metrics_lock:
+            status = "degraded" if self.consecutive_poll_errors > 0 else "ok"
             return {
-                "status": "ok",
+                "status": status,
                 "running": self.running,
                 "active_users": st["active_users"],
                 "total_events": st["total_events"],
@@ -242,8 +281,11 @@ class SIEMWorker:
                 "alerts_emitted": self.alerts_emitted,
                 "feedback_total": self.feedback_total,
                 "poll_errors": self.poll_errors,
+                "consecutive_poll_errors": self.consecutive_poll_errors,
                 "dlq_written_total": self.dlq_written_total,
                 "last_poll_at": self.last_poll_at,
+                "last_poll_duration_seconds": self.last_poll_duration_seconds,
+                "last_flush_duration_seconds": self.last_flush_duration_seconds,
             }
 
     def render_prometheus_metrics(self) -> str:
@@ -270,6 +312,12 @@ class SIEMWorker:
             "# HELP rba_lstm_dlq_written_total Total records written to the Dead-Letter Queue",
             "# TYPE rba_lstm_dlq_written_total counter",
             f"rba_lstm_dlq_written_total {snap['dlq_written_total']}",
+            "# HELP rba_lstm_last_poll_duration_seconds Duration of the most recent poll cycle in seconds",
+            "# TYPE rba_lstm_last_poll_duration_seconds gauge",
+            f"rba_lstm_last_poll_duration_seconds {snap['last_poll_duration_seconds']:.6f}",
+            "# HELP rba_lstm_last_flush_duration_seconds Duration of the most recent state flush in seconds",
+            "# TYPE rba_lstm_last_flush_duration_seconds gauge",
+            f"rba_lstm_last_flush_duration_seconds {snap['last_flush_duration_seconds']:.6f}",
         ]
         return "\n".join(lines) + "\n"
 
