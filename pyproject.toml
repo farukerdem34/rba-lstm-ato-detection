@@ -53,8 +53,11 @@ default-groups = ["dev"]
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
+    "pytest-timeout>=2.3.0",
+    "pytest-xdist>=3.6.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "--timeout=120"
