@@ -1,4 +1,5 @@
 {
+  "rule_id": "rba-lstm-ato-alert-block",
   "name": "rba_lstm Account Takeover (ALERT / BLOCK)",
   "description": "Triggers when the rba_lstm adaptive LSTM/GRU sidecar classifies an authentication event as ALERT or BLOCK.",
   "enabled": true,
@@ -8,6 +9,7 @@
   "language": "kuery",
   "interval": "1m",
   "from": "now-5m",
+  "throttle": "rule",
   "risk_score": 73,
   "risk_score_mapping": [
     {
@@ -31,6 +33,11 @@
       "severity": "critical"
     }
   ],
+  "false_positives": [
+    "Legitimate user travel, new corporate VPN/ASN rollout, or device replacement during the user's behavioral adaptation window.",
+    "Authorized security testing, penetration tests, or SSO migration events."
+  ],
+  "note": "SOC Triage Steps: 1) Pivot to the source authentication event using labels.source_index and labels.source_doc_id (or event.id). 2) Review anomaly_engine.top_reasons, source.ip, source.geo.country_iso_code, and source.as.number against the user's baseline. 3) Confirm whether the user is traveling or using a new device/VPN. 4) Submit analyst feedback (true_positive / false_positive / benign_change) via POST /feedback with analyst_id and reason.",
   "tags": ["rba_lstm", "ATO", "UEBA", "Authentication"],
   "threat": [
     {

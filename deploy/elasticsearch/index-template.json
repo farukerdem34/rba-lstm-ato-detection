@@ -5,7 +5,8 @@
     "settings": {
       "number_of_shards": 1,
       "number_of_replicas": 0,
-      "index.lifecycle.name": "rba-lstm-alerts-policy"
+      "index.lifecycle.name": "rba-lstm-alerts-policy",
+      "index.lifecycle.rollover_alias": "rba-lstm-alerts"
     },
     "mappings": {
       "dynamic": "strict",

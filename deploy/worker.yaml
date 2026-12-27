@@ -39,7 +39,7 @@ api:
   require_client_cert: false
 
 logging:
-  format: "text" # "text" or "json"
+  format: "json" # "text" or "json"
   level: "INFO"
 
 dlq:
