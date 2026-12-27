@@ -29,6 +29,7 @@ class _Entry:
     last_seen: datetime | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     evicted: bool = False
+    dirty: bool = False
 
 
 class DetectorManager:
@@ -184,6 +185,7 @@ class DetectorManager:
                 if entry.evicted:  # lost a race with eviction; route to a fresh entry
                     continue
                 alert = entry.detector.score_event(event)
+                entry.dirty = True
                 if entry.last_seen is None or event.timestamp > entry.last_seen:
                     entry.last_seen = event.timestamp
             if ip_stats is not None and ip_stats["distinct_failed_users"] >= self.population_spray_threshold:
@@ -241,6 +243,9 @@ class DetectorManager:
             result = entry.detector.record_feedback(event_index, tag)
             if self.state_store is not None:
                 self.state_store.save(uid, entry.detector.save_state())
+                entry.dirty = False
+            else:
+                entry.dirty = True
             return result
 
     def get_detector(self, user_id: str) -> StreamingDetector | None:
@@ -269,10 +274,11 @@ class DetectorManager:
             if entry.evicted:
                 return False  # eviction already persisted it
             self.state_store.save(str(user_id), entry.detector.save_state())
+            entry.dirty = False
         return True
 
     def flush_all(self, *, batch_size: int = 128) -> int:
-        """Checkpoint every active user (graceful shutdown / periodic checkpoint). Returns users written."""
+        """Checkpoint every dirty active user (graceful shutdown / periodic checkpoint). Returns users written."""
         if self.state_store is None:
             raise RuntimeError("flush_all requires a state_store.")
         with self._registry_lock:
@@ -282,18 +288,41 @@ class DetectorManager:
             total_written = 0
             chunk_cap = max(1, int(batch_size))
             batch: list[tuple[str, bytes]] = []
+            batch_entries: list[_Entry] = []
             for uid, entry in snapshot:
                 with entry.lock:
-                    if entry.evicted:
+                    if entry.evicted or not entry.dirty:
                         continue
                     batch.append((uid, entry.detector.save_state()))
+                    batch_entries.append(entry)
+                    entry.dirty = False
                 if len(batch) >= chunk_cap:
-                    total_written += int(save_many(batch))
+                    try:
+                        total_written += int(save_many(batch))
+                    except Exception:
+                        for e in batch_entries:
+                            with e.lock:
+                                e.dirty = True
+                        raise
                     batch.clear()
+                    batch_entries.clear()
             if batch:
-                total_written += int(save_many(batch))
+                try:
+                    total_written += int(save_many(batch))
+                except Exception:
+                    for e in batch_entries:
+                        with e.lock:
+                            e.dirty = True
+                    raise
             return total_written
-        return sum(1 for uid, _ in snapshot if self.flush_user(uid))
+        written = 0
+        for uid, entry in snapshot:
+            with entry.lock:
+                if entry.evicted or not entry.dirty:
+                    continue
+            if self.flush_user(uid):
+                written += 1
+        return written
 
     def prune_idle(self, now: datetime | None = None) -> list[str]:
         """Evict users idle longer than ``idle_ttl_sec``.
