@@ -1181,6 +1181,14 @@ class StreamingDetector:
                 rec["popped_from_window"] = False
             if event_index == self._event_counter - 1 and rec.get("event_fields"):
                 self._last_baseline_fields = dict(rec["event_fields"])
+            if not rec.get("feature_state_committed", True) and rec.get("event_fields"):
+                ev_ts = rec.get("event_timestamp")
+                self.feature_state.update_and_extract(
+                    rec["event_fields"], timestamp=ev_ts, mutate=True
+                )
+                rec["feature_state_committed"] = True
+                if ev_ts is not None and (self._last_timestamp is None or ev_ts > self._last_timestamp):
+                    self._last_timestamp = ev_ts
             train_loss = self._train_fp_window(event_index, num_seq, cat_seq)
             self._recalibrate_baseline()
             self._feedback_tags[event_index] = norm_tag
@@ -1667,6 +1675,8 @@ class StreamingDetector:
             "scaled_num": scaled_num.copy(),
             "cat_vec": cat_vec.copy(),
             "event_fields": dict(event.fields),
+            "event_timestamp": event.timestamp,
+            "feature_state_committed": decision["tier"] not in ("ALERT", "BLOCK"),
             "popped_from_window": popped_from_window,
             "window_ids": window_ids,
             "tier": decision["tier"],
