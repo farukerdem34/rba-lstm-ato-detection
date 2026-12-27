@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 
 if __name__ == "__main__" and __package__ is None:
     from pathlib import Path
@@ -86,10 +87,10 @@ def run(args: argparse.Namespace) -> dict:
     return summary
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Profile-driven online-learning SIEM stream replay")
     add_arguments(parser)
-    run(parser.parse_args())
+    run(parser.parse_args(argv))
 
 
 if __name__ == "__main__":

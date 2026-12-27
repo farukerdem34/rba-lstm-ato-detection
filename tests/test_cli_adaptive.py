@@ -229,3 +229,13 @@ def test_cli_worker_help_without_polars() -> None:
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert res.returncode == 0
     assert "worker" in res.stdout.lower()
+
+
+def test_simulate_main_accepts_argv(monkeypatch) -> None:
+    from cli import simulate
+
+    received = []
+    monkeypatch.setattr(simulate, "run", received.append)
+    simulate.main(["--parquet", "events.parquet", "--speed", "2"])
+    assert received[0].parquet == "events.parquet"
+    assert received[0].speed == 2.0
