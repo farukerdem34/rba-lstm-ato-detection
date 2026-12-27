@@ -393,14 +393,18 @@ def test_source_hit_attaches_both_drilldown_labels_without_mutating_input() -> N
 
 
 def test_core_siem_import_hygiene_subprocess() -> None:
-    script = (
-        "import sys;"
-        "import core.siem.config, core.siem.logging_utils, core.siem.dlq, "
-        "core.siem.worker, core.siem.elastic_source, core.siem.elastic_sink;"
-        "forbidden = {'polars', 'streamlit', 'kagglehub', 'matplotlib', 'elasticsearch'};"
-        "leaked = sorted(forbidden & set(sys.modules));"
-        "assert not leaked, f'Forbidden imports leaked: {leaked}';"
-        "print('OK')"
+    script = "\n".join(
+        [
+            "import importlib, pkgutil, sys",
+            "import core.siem, core.features",
+            "for pkg in (core.siem, core.features):",
+            "    for info in pkgutil.walk_packages(pkg.__path__, prefix=f'{pkg.__name__}.'):",
+            "        importlib.import_module(info.name)",
+            "forbidden = {'polars', 'streamlit', 'kagglehub', 'matplotlib', 'elasticsearch'}",
+            "leaked = sorted(forbidden & set(sys.modules))",
+            "assert not leaked, f'Forbidden imports leaked: {leaked}'",
+            "print('OK')",
+        ]
     )
     res = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True, cwd=ROOT)
     assert res.returncode == 0, res.stderr + res.stdout
