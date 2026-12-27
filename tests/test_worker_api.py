@@ -236,6 +236,12 @@ def test_feedback_requires_bearer_token_and_defaults_to_loopback(tmp_path) -> No
         assert st_bad == 401
         st_ok, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer s3cr3t")])
         assert st_ok == 200
+        # Rotating token takes effect without recreating the app (#44).
+        worker.config.api.token = "r0tated"
+        st_old, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer s3cr3t")])
+        assert st_old == 401
+        st_new, _ = _asgi_call(app, "POST", "/feedback", body, [(b"authorization", b"Bearer r0tated")])
+        assert st_new == 200
     finally:
         worker.shutdown()
 

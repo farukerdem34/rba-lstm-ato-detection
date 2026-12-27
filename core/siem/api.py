@@ -13,8 +13,6 @@ def create_app(worker: SIEMWorker) -> Any:
     from fastapi.responses import PlainTextResponse
     from pydantic import BaseModel
 
-    expected_token = worker.config.api.token
-
     class FeedbackRequest(BaseModel):
         user_id: str
         event_index: int
@@ -38,6 +36,7 @@ def create_app(worker: SIEMWorker) -> Any:
         body: FeedbackRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        expected_token = worker.config.api.token
         if expected_token:
             provided = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
             if not hmac.compare_digest(provided, expected_token):
