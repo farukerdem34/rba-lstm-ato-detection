@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pandas as pd
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 from app.utils.artifacts import get_pipeline_manager, has_processed_artifacts, load_processed_meta
 from app.utils.charts import render_siem_live_timeline
@@ -74,8 +77,8 @@ if st.session_state.get("_siem_sig") != session_sig:
             if _pmeta.get("profile_hash") == profile.schema_hash():
                 _seq_seed = max(2, min(30, int(_pmeta.get("seq_len", 8))))
                 st.session_state["siem_seq_len"] = _seq_seed
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to seed siem_seq_len from processed metadata: %s", exc)
 
 with st.container(border=True):
     ctrl = card_header(

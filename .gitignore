@@ -231,3 +231,10 @@ artifacts/
 
 # Local AI agent overrides
 .claude/settings.local.json
+
+# Local notes, raw datasets, and design scratchpads
+SUGGESTIONS.md
+HOW_ELASTIC_DETECTS_ANOMALIES.md
+rba-data/
+docs/superpowers/
+.superpowers/
