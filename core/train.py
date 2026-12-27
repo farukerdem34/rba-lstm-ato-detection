@@ -49,11 +49,12 @@ def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> 
 
 
 def available_devices() -> list[str]:
-    devices = ["cpu"]
+    devices: list[str] = []
     if torch.cuda.is_available():
-        devices.insert(0, "cuda")
+        devices.append("cuda")
     if torch.backends.mps.is_available():
-        devices.insert(0, "mps")
+        devices.append("mps")
+    devices.append("cpu")
     return devices
 
 
