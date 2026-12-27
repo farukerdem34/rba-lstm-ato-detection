@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -51,8 +52,17 @@ def _detector(**kw) -> StreamingDetector:
     return StreamingDetector.from_cold_start(**base)
 
 
+def _require_polars():
+    """Require polars in CI so parity tests fail loudly instead of silently skipping."""
+    if os.environ.get("CI"):
+        import polars as pl
+
+        return pl
+    return pytest.importorskip("polars")
+
+
 def test_cold_start_feature_columns_match_batch_build_features(tmp_path) -> None:
-    pl = pytest.importorskip("polars")
+    pl = _require_polars()
     from core.preprocess import build_features
     from core.synthetic import generate_synthetic_entity
 
@@ -120,7 +130,7 @@ def test_poisoning_guard_excludes_rule_escalated_warmup_attack() -> None:
 
 
 def test_cold_scaler_matches_preprocess_siem_stream(tmp_path) -> None:
-    pl = pytest.importorskip("polars")
+    pl = _require_polars()
     from core.siem import ParquetReplaySource, preprocess_siem_stream
     from core.synthetic import generate_synthetic_entity
 

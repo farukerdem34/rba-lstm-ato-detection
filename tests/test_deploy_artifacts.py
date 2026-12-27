@@ -6,6 +6,8 @@ import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +18,19 @@ from core.siem.schema import EventRecord
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "deploy" / "scripts"
+
+
+@contextmanager
+def _temp_sys_path(path: Path) -> Iterator[None]:
+    """Temporarily prepend ``path`` to ``sys.path`` and restore it on exit."""
+    orig = list(sys.path)
+    entry = str(path)
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+    try:
+        yield
+    finally:
+        sys.path[:] = orig
 
 
 def test_worker_yaml_and_docker_compose_parse() -> None:
@@ -134,8 +149,8 @@ def test_seed_sample_events_dry_run_produces_valid_ecs() -> None:
 
 
 def test_elk_common_env_file_interpolation_and_precedence(tmp_path: Path, monkeypatch) -> None:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-    import _elk_common
+    with _temp_sys_path(SCRIPTS_DIR):
+        import _elk_common
 
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -183,8 +198,8 @@ def test_elk_common_env_file_interpolation_and_precedence(tmp_path: Path, monkey
 
 
 def test_seed_sample_events_recent_and_deterministic_timestamps() -> None:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-    import seed_sample_events
+    with _temp_sys_path(SCRIPTS_DIR):
+        import seed_sample_events
 
     now = datetime.now(UTC)
     recent_docs = seed_sample_events.generate_ecs_events(num_users=1, events_per_user=5, step_hours=1.0)
@@ -201,8 +216,8 @@ def test_seed_sample_events_recent_and_deterministic_timestamps() -> None:
 
 
 def test_seed_sample_events_supports_core_scenarios_and_valid_ecs() -> None:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-    import seed_sample_events
+    with _temp_sys_path(SCRIPTS_DIR):
+        import seed_sample_events
     from core.ecs import validate_required_siem_fields
 
     for scenario in ("impossible_travel", "brute_force_burst", "bot_legacy_ua"):
