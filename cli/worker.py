@@ -65,18 +65,24 @@ def run(args: argparse.Namespace) -> None:
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
+    api_error: list[BaseException] = []
     if uvicorn_kwargs is not None:
         import uvicorn
 
         from core.siem.api import create_app
 
         app = create_app(worker)
-        t = threading.Thread(
-            target=uvicorn.run,
-            args=(app,),
-            kwargs=uvicorn_kwargs,
-            daemon=True,
-        )
+
+        def _serve_api() -> None:
+            try:
+                uvicorn.run(app, **uvicorn_kwargs)
+            except BaseException as exc:
+                api_error.append(exc)
+                stop_event.set()
+
+        t = threading.Thread(target=_serve_api, daemon=True)
         t.start()
 
     worker.run_forever(stop_event=stop_event)
+    if api_error:
+        raise RuntimeError(f"API server failed: {api_error[0]}") from api_error[0]

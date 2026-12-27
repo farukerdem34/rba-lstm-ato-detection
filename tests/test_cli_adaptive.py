@@ -344,3 +344,49 @@ def test_cli_benchmark_all_forwards_flags(monkeypatch, capsys) -> None:
         "seq_len": 6,
         "seed": 7,
     }
+
+
+def test_cli_worker_propagates_uvicorn_failure(monkeypatch) -> None:
+    import argparse
+
+    import pytest
+
+    import cli.worker as worker_cli
+    import core.siem.api as siem_api
+    import uvicorn
+
+    class _FakeWorker:
+        def __init__(self, cfg) -> None:
+            self.cfg = cfg
+
+        def run_forever(self, stop_event=None) -> None:
+            assert stop_event is not None
+            stop_event.wait(timeout=2.0)
+
+    class _FakeCfg:
+        class api:
+            enabled = True
+            host = "127.0.0.1"
+            port = 8080
+            token = ""
+
+            @staticmethod
+            def uvicorn_ssl_kwargs() -> dict:
+                return {}
+
+        class logging:
+            level = "INFO"
+
+    monkeypatch.setattr(worker_cli.WorkerConfig, "from_env", classmethod(lambda cls: _FakeCfg()))
+    monkeypatch.setattr(worker_cli, "configure_logging", lambda _cfg: None)
+    monkeypatch.setattr(worker_cli, "SIEMWorker", _FakeWorker)
+    monkeypatch.setattr(siem_api, "create_app", lambda _w: object())
+
+    def _boom(*_args, **_kwargs) -> None:
+        raise SystemExit(1)
+
+    monkeypatch.setattr(uvicorn, "run", _boom)
+
+    args = argparse.Namespace(config=None, once=False, no_api=False, ensure_template=False)
+    with pytest.raises(RuntimeError, match="API server failed"):
+        worker_cli.run(args)
