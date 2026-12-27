@@ -52,13 +52,13 @@ DEFAULT_ENV_FILE = _REPO_ROOT / "elastic" / "elastic-start-local" / ".env"
 DEFAULT_STATE_DB = _REPO_ROOT / "artifacts" / "enterprise_365d_demo_state.db"
 
 
-def _load_default_env() -> dict[str, str]:
+def _load_default_env() -> tuple[dict[str, str], str | None]:
     if DEFAULT_ENV_FILE.exists():
         try:
-            return load_env_file(DEFAULT_ENV_FILE)
-        except Exception:
-            return {}
-    return {}
+            return load_env_file(DEFAULT_ENV_FILE), None
+        except (OSError, ValueError) as exc:
+            return {}, f"Failed to read `{DEFAULT_ENV_FILE}`: {exc}"
+    return {}, None
 
 
 def apply_persisted_feedback(
@@ -99,7 +99,7 @@ def _make_connection(
 
 
 def _init_session_state() -> None:
-    env = _load_default_env()
+    env, env_error = _load_default_env()
     es_port = env.get("ES_LOCAL_PORT", "9200")
     kbn_port = env.get("KIBANA_LOCAL_PORT", "5601")
     defaults: dict[str, Any] = {
@@ -109,7 +109,8 @@ def _init_session_state() -> None:
         "demo_password": env.get("RBA_LSTM_ES_PASSWORD") or env.get("ES_LOCAL_PASSWORD") or "",
         "demo_api_key": env.get("RBA_LSTM_ES_API_KEY") or env.get("ES_LOCAL_API_KEY") or "",
         "demo_verify_certs": True,
-        "demo_env_detected": DEFAULT_ENV_FILE.exists(),
+        "demo_env_detected": DEFAULT_ENV_FILE.exists() and env_error is None,
+        "demo_env_error": env_error,
         "demo_conn": None,
         "demo_provision_status": None,
         "demo_auth_fallback": False,
@@ -148,7 +149,9 @@ st.caption(
 # ---------------------------------------------------------------------------
 with st.container(border=True):
     st.subheader(":material/dns: Step 1 · ELK connection & provisioning")
-    if st.session_state["demo_env_detected"]:
+    if st.session_state["demo_env_error"]:
+        st.warning(st.session_state["demo_env_error"])
+    elif st.session_state["demo_env_detected"]:
         st.caption(f"Auto-detected local credentials from `{DEFAULT_ENV_FILE.relative_to(_REPO_ROOT)}`.")
 
     c1, c2, c3 = st.columns(3)

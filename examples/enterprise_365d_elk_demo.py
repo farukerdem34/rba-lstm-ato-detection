@@ -110,6 +110,18 @@ _INCIDENT_PLAN: tuple[tuple[int, str, float], ...] = (
 )
 
 
+def _is_auth_failure(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        meta = getattr(exc, "meta", None)
+        status_code = getattr(meta, "status", None)
+    if status_code == 401:
+        return True
+    es_mod = sys.modules.get("elasticsearch")
+    auth_exc = getattr(es_mod, "AuthenticationException", None) if es_mod is not None else None
+    return bool(auth_exc is not None and isinstance(exc, auth_exc))
+
+
 def probe_and_fallback_auth(conn: Any) -> tuple[Any, bool]:
     """Return ``(effective_conn, fell_back_to_basic)``, falling back on ApiKey 401 when password exists."""
     if conn.api_key and conn.password:
@@ -117,7 +129,7 @@ def probe_and_fallback_auth(conn: Any) -> tuple[Any, bool]:
         try:
             probe.info()
         except Exception as exc:
-            if "401" in str(exc) or "AuthenticationException" in type(exc).__name__:
+            if _is_auth_failure(exc):
                 return replace(conn, api_key=None), True
             raise
         finally:

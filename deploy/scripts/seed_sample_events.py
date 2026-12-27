@@ -172,8 +172,9 @@ def seed_sample_events(
             ops.append(d)
         resp = client.bulk(operations=ops, refresh="wait_for")
         errors = bool(resp.get("errors"))
-        first_ts = docs[0]["@timestamp"] if docs else None
-        last_ts = docs[-1]["@timestamp"] if docs else None
+        timestamps = [d["@timestamp"] for d in docs]
+        first_ts = min(timestamps, key=_parse_iso) if timestamps else None
+        last_ts = max(timestamps, key=_parse_iso) if timestamps else None
         print(
             f"Indexed {len(docs)} docs into {index} (op={op}, scenario={scenario}, errors={errors}, "
             f"range={first_ts} .. {last_ts})"

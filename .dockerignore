@@ -7,6 +7,8 @@ __pycache__
 artifacts
 rba-data
 .streamlit
+# Headless sidecar worker image scope (copies only core/, cli/, deploy/).
+# Run the Streamlit UI separately via `uv run streamlit run app/main.py`.
 tests
 app
 docs
