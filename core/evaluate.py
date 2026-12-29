@@ -214,6 +214,10 @@ def evaluate_predictions(
     sigma: float = 3.0,
     f_beta: float = 2.0,
     alpha: float | None = None,
+    *,
+    prob_model: OneOfNScoreModel | dict[str, Any] | None = None,
+    normalizer: ScoreNormalizer | dict[str, Any] | None = None,
+    n_train: int = 0,
 ) -> dict[str, Any]:
     """Evaluate predictions in supervised (labeled) or unsupervised (unlabeled) mode."""
     test_arr = np.asarray(test_errors, dtype=np.float64)
@@ -225,19 +229,29 @@ def evaluate_predictions(
 
     val_mean = float(np.mean(val_arr))
     val_std = float(np.std(val_arr))
-    if len(val_arr) > 0:
-        prob_model = OneOfNScoreModel().fit(val_arr)
-        normalizer = ScoreNormalizer().fit(val_arr)
-        log_p_values = np.asarray(prob_model.log_pvalues(test_arr), dtype=np.float64)
-        p_values = np.exp(log_p_values)
-        normalized_scores = np.asarray(normalizer.normalize(test_arr, log_p=log_p_values), dtype=np.float64)
+    if isinstance(prob_model, dict) and prob_model.get("fitted"):
+        resolved_prob_model: OneOfNScoreModel | None = OneOfNScoreModel.from_dict(prob_model)
+    elif isinstance(prob_model, OneOfNScoreModel) and prob_model.fitted:
+        resolved_prob_model = prob_model
     else:
-        prob_model = None
-        p_values = np.ones_like(test_arr, dtype=np.float64)
-        normalized_scores = np.zeros_like(test_arr, dtype=np.float64)
+        resolved_prob_model = OneOfNScoreModel().fit(val_arr)
 
-    if alpha is not None and prob_model is not None:
-        threshold = float(prob_model.threshold_for_alpha(alpha))
+    if isinstance(normalizer, dict) and normalizer.get("fitted"):
+        resolved_normalizer: ScoreNormalizer | None = ScoreNormalizer.from_dict(normalizer)
+    elif isinstance(normalizer, ScoreNormalizer) and normalizer.fitted:
+        resolved_normalizer = normalizer
+    else:
+        resolved_normalizer = ScoreNormalizer().fit(val_arr, n_train=n_train)
+
+    log_p_values = np.asarray(resolved_prob_model.log_pvalues(test_arr), dtype=np.float64)
+    p_values = np.exp(log_p_values)
+    normalized_scores = np.asarray(
+        resolved_normalizer.normalize(test_arr, log_p=log_p_values),
+        dtype=np.float64,
+    )
+
+    if alpha is not None and resolved_prob_model is not None:
+        threshold = float(resolved_prob_model.threshold_for_alpha(alpha))
     else:
         threshold = float(val_mean + sigma * val_std)
     preds = (test_arr > threshold).astype(int)
@@ -516,7 +530,26 @@ def run_full_evaluation(
     if resolved_profile is None and isinstance(meta.get("profile"), dict):
         resolved_profile = DatasetProfile.from_dict(meta["profile"])
 
-    metrics = evaluate_predictions(test_errors, val_errors, y_test, sigma=sigma, f_beta=f_beta, alpha=alpha)
+    mcfg = eval_bundle.get("model_config") or {}
+    can_reuse_calibrator = (
+        eval_bundle.get("scoring_mode", "mse") == "mse"
+        and not eval_bundle.get("last_step_only", True)
+    )
+    saved_prob_model = mcfg.get("one_of_n_model") if can_reuse_calibrator else None
+    saved_normalizer = mcfg.get("score_normalizer") if can_reuse_calibrator else None
+    n_train = int((meta.get("window_counts") or {}).get("train", 0))
+
+    metrics = evaluate_predictions(
+        test_errors,
+        val_errors,
+        y_test,
+        sigma=sigma,
+        f_beta=f_beta,
+        alpha=alpha,
+        prob_model=saved_prob_model,
+        normalizer=saved_normalizer,
+        n_train=n_train,
+    )
     scaler = load_scaler(processed_dir) if processed_dir else None
     feature_rows = build_feature_rows_from_scaled(
         eval_bundle["test_last_inputs"],
@@ -528,11 +561,24 @@ def run_full_evaluation(
         mode=decision_mode,
         enable_rule_escalation=enable_rule_escalation,
     )
+    decision_thresholds: dict[str, float] | None = None
+    if alpha is not None:
+        pm = (
+            OneOfNScoreModel.from_dict(saved_prob_model)
+            if isinstance(saved_prob_model, dict) and saved_prob_model.get("fitted")
+            else OneOfNScoreModel().fit(val_errors)
+        )
+        thr_alert = float(metrics["threshold"])
+        thr_mfa = min(thr_alert, float(pm.threshold_for_alpha(min(0.5, alpha * 2.0))))
+        thr_block = max(thr_alert, float(pm.threshold_for_alpha(max(1e-12, alpha * 0.2))))
+        decision_thresholds = {"MFA": thr_mfa, "ALERT": thr_alert, "BLOCK": thr_block}
+
     decisions = decide_batch(
         test_errors,
         val_errors,
         feature_rows=feature_rows,
         config=decision_cfg,
+        thresholds=decision_thresholds,
         custom_rules=resolved_profile.rules if resolved_profile is not None else None,
     )
     explanations = explain_all_windows(
@@ -584,8 +630,13 @@ def align_test_window_context(
 
     val_end_idx = int(splits["val_end_idx"])
     sorted_raw = parse_timestamp_column(raw_df, resolved_profile)
-    test_slice_start = val_end_idx + seq_len - 1
-    if test_slice_start + n_windows <= sorted_raw.height:
+    test_left_ctx = int(splits.get("test_left_context", 0))
+    test_left_pad = int(splits.get("test_left_pad", 0))
+    if test_left_ctx > 0 or test_left_pad > 0:
+        test_slice_start = val_end_idx
+    else:
+        test_slice_start = val_end_idx + seq_len - 1
+    if 0 <= test_slice_start and test_slice_start + n_windows <= sorted_raw.height:
         test_raw = sorted_raw.slice(test_slice_start, n_windows)
     else:
         test_raw = sorted_raw.slice(max(0, sorted_raw.height - n_windows), n_windows)

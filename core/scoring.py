@@ -263,11 +263,11 @@ class ScoreNormalizer:
         self.knots_x: list[float] = []
         self.knots_y: list[float] = [0.0, 10.0, 25.0, 50.0, 75.0, 90.0]
 
-    def fit(self, val_errors: np.ndarray) -> "ScoreNormalizer":
+    def fit(self, val_errors: np.ndarray, *, n_train: int = 0) -> "ScoreNormalizer":
         x = np.maximum(_as_1d_float(val_errors), 0.0)
         if len(x) == 0:
             raise ValueError("val_errors must be non-empty.")
-        self.n_seen = int(len(x))
+        self.n_seen = int(len(x)) + max(0, int(n_train))
         self.hist_max = max(float(np.max(x)), 1e-9)
         qs = np.percentile(x, [0.0, 50.0, 75.0, 90.0, 99.0, 100.0])
         # Ensure strictly non-decreasing knots
@@ -286,15 +286,18 @@ class ScoreNormalizer:
             return np.zeros_like(x, dtype=np.float64)
         kx = np.asarray(self.knots_x, dtype=np.float64)
         ky = np.asarray(self.knots_y, dtype=np.float64)
-        # Base piecewise linear interpolation up to hist_max
+        # Preserve piecewise linear interpolation across all knots [p0, p50, p75, p90, p99, p100]
         out = np.interp(x, kx, ky)
-        # >p90 / >hist_max tail resolution: smoothly map above hist_max toward 100
-        p90 = kx[3]
-        above = x > p90
+        # Smooth tail extrapolation strictly above p100 (hist_max) from 90.0 toward 100.0
+        p100 = float(kx[-1])
+        p90 = float(kx[3]) if len(kx) > 3 else float(kx[0])
+        above = x > p100
         if np.any(above):
-            scale = max(self.hist_max - p90, 1e-9)
-            rel = (x[above] - p90) / scale
-            out[above] = 50.0 + 50.0 * (1.0 - np.exp(-0.8 * rel))
+            iqr = float(kx[2] - kx[1]) if len(kx) > 2 else 0.0
+            span = max(self.hist_max - p90, iqr, abs(self.hist_max) * 0.1, 1e-6)
+            rel = (x[above] - p100) / span
+            y_top = float(ky[-1])
+            out[above] = y_top + (100.0 - y_top) * (1.0 - np.exp(-0.8 * rel))
         return np.clip(out, 0.0, 100.0)
 
     def normalize(

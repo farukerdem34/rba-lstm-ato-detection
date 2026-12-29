@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 from collections.abc import Callable
 
 import numpy as np
@@ -102,6 +103,7 @@ def train_model(
 
     os.makedirs(output_dir, exist_ok=True)
 
+    random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -123,6 +125,7 @@ def train_model(
         RBADataset(train_data["X_num"], train_data["X_cat"]),
         batch_size=batch_size,
         shuffle=True,
+        generator=torch.Generator().manual_seed(seed),
     )
     val_loader = DataLoader(
         RBADataset(val_data["X_num"], val_data["X_cat"]),
@@ -249,7 +252,7 @@ def train_model(
         np.savez(os.path.join(version_dir, "val_error_stats.npz"), **stats_payload)
 
     one_of_n_model = OneOfNScoreModel().fit(best_val_errors)
-    score_normalizer = ScoreNormalizer().fit(best_val_errors)
+    score_normalizer = ScoreNormalizer().fit(best_val_errors, n_train=len(train_data["X_num"]))
 
     train_config = {
         "version_id": version_id,
