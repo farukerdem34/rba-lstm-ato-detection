@@ -201,3 +201,40 @@ def test_scoring_edge_cases_and_empty_val_guard() -> None:
         evaluate_predictions(np.array([0.1, 0.2]), np.array([]), np.array([0, 1]))
     with pytest.raises(ValueError, match="val_errors must be non-empty"):
         decide_batch(np.array([0.1, 0.2]), np.array([]))
+
+
+def test_one_of_n_bic_weights_scale_invariance() -> None:
+    """BIC mixture weights must remain consistent across 0.01x and 100x rescalings."""
+    rng = np.random.default_rng(42)
+    base = rng.lognormal(mean=0.0, sigma=0.5, size=150)
+    m_small = OneOfNScoreModel().fit(base * 0.01)
+    m_large = OneOfNScoreModel().fit(base * 100.0)
+    assert np.isclose(m_small.weights["lognorm"], m_large.weights["lognorm"], atol=1e-2)
+    assert np.isclose(m_small.weights["gmm"], m_large.weights["gmm"], atol=1e-2)
+    assert np.isclose(m_small.weights["gamma"], m_large.weights["gamma"], atol=1e-2)
+
+
+def test_score_normalizer_preserves_p90_p99_p100_knots_and_n_train_cold_start() -> None:
+    """p90/p99/p100 knots must not cliff when hist_max == p90, and n_train lifts cold-start ceiling."""
+    val = np.linspace(0.1, 1.0, 100)
+    norm = ScoreNormalizer().fit(val)
+    p90, p99, p100 = norm.knots_x[3], norm.knots_x[4], norm.knots_x[5]
+    q_map = norm._quantile_map(np.array([p90, p99, p100, p100 * 1.5]))
+    assert np.isclose(q_map[0], 50.0, atol=1e-6)
+    assert np.isclose(q_map[1], 75.0, atol=1e-6)
+    assert np.isclose(q_map[2], 90.0, atol=1e-6)
+    assert 90.0 < q_map[3] < 100.0
+
+    # Tied top 10% (hist_max == p90): must remain smooth with no jump to 100
+    tied = np.array([0.1] * 10 + [0.5] * 20 + [1.0] * 70)
+    norm_tied = ScoreNormalizer().fit(tied)
+    assert norm_tied.hist_max == norm_tied.knots_x[3]
+    out_tied = norm_tied._quantile_map(np.array([1.0, 1.01]))
+    assert np.isclose(out_tied[0], 90.0, atol=1e-6)
+    assert out_tied[1] - out_tied[0] < 2.0
+
+    # Cold-start ceiling uses n_train + n_val
+    norm_val_only = ScoreNormalizer().fit(val[:5])
+    norm_with_train = ScoreNormalizer().fit(val[:5], n_train=40)
+    assert norm_with_train.n_seen == 45
+    assert norm_with_train.normalize_one(2.0) > norm_val_only.normalize_one(2.0)

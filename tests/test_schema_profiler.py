@@ -229,3 +229,41 @@ def test_rule_condition_roundtrips_null_and_non_numeric_values() -> None:
         payload = json.loads(json.dumps(cond.to_dict()))
         restored = RuleCondition.from_dict(payload)
         assert restored.value == expected
+
+
+def test_preset_match_excludes_label_and_ignore_extra_columns() -> None:
+    base_ts = datetime(2025, 1, 1, 9, 0, 0)
+    rba_df = pl.DataFrame(
+        {
+            "Login Timestamp": [(base_ts + timedelta(hours=i)).strftime("%Y-%m-%d %H:%M:%S.000") for i in range(10)],
+            "User ID": [1] * 10,
+            "IP Address": ["10.0.0.1"] * 10,
+            "Country": ["US"] * 10,
+            "Login Successful": [True] * 10,
+            "Is Account Takeover": [False] * 10,
+            "is_fraud": [0] * 9 + [1],
+            "row_id": list(range(10)),
+            "custom_metric": [float(i) for i in range(10)],
+        }
+    )
+    prof = AutoProfiler().profile_dataframe(rba_df)
+    feat_names = {c.name for c in prof.feature_columns()}
+    assert "is_fraud" not in feat_names
+    assert "row_id" not in feat_names
+    assert "custom_metric" in feat_names
+    assert prof.column_by_name("is_fraud").dtype == "ignore"  # type: ignore[union-attr]
+    assert prof.column_by_name("row_id").dtype == "ignore"  # type: ignore[union-attr]
+
+
+def test_autoprofiler_does_not_mark_all_zero_numeric_as_binary() -> None:
+    base_ts = datetime(2025, 1, 1, 9, 0, 0)
+    df = pl.DataFrame(
+        {
+            "ts": [base_ts + timedelta(minutes=i) for i in range(10)],
+            "retry_count": [0] * 10,
+            "is_vip": [0, 1] * 5,
+        }
+    )
+    prof = AutoProfiler().profile_dataframe(df, match_presets=False)
+    assert prof.column_by_name("retry_count").dtype == "numeric"  # type: ignore[union-attr]
+    assert prof.column_by_name("is_vip").dtype == "binary"  # type: ignore[union-attr]
