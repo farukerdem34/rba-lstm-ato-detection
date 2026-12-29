@@ -102,8 +102,14 @@ def test_kibana_detection_rule_dynamic_mappings() -> None:
     rule = json.loads((REPO_ROOT / "deploy" / "kibana" / "detection-rule.json").read_text(encoding="utf-8"))
     assert rule["risk_score"] == 73
     assert rule["severity"] == "high"
-    assert rule["risk_score_mapping"][0]["field"] == "event.risk_score"
+    assert rule["risk_score_mapping"][0]["field"] == "event.code"
+    risk_map = {m["value"]: m["risk_score"] for m in rule["risk_score_mapping"]}
+    assert risk_map == {"ALERT": 73, "BLOCK": 95}
     assert "event.code" in rule["query"]
+    assert 'not anomaly_engine.result_type: "bucket"' in rule["query"]
+    assert "not anomaly_engine.suppressed: true" in rule["query"]
+    assert rule["interval"] == "5m"
+    assert rule["from"] == "now-6m"
     assert rule["severity_mapping"][0]["field"] == "event.code"
     sev_map = {m["value"]: m["severity"] for m in rule["severity_mapping"]}
     assert sev_map == {"ALERT": "high", "BLOCK": "critical"}

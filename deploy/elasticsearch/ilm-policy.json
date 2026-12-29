@@ -10,14 +10,6 @@
           }
         }
       },
-      "warm": {
-        "min_age": "30d",
-        "actions": {
-          "shrink": {
-            "number_of_shards": 1
-          }
-        }
-      },
       "delete": {
         "min_age": "90d",
         "actions": {

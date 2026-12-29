@@ -1,6 +1,9 @@
 {
   "index_patterns": ["rba-lstm-alerts*"],
   "priority": 200,
+  "_meta": {
+    "description": "Strict ECS 8.11 template for rba-lstm-alerts rollover alias. Bootstrap write index rba-lstm-alerts-000001 with alias rba-lstm-alerts (is_write_index: true) before ingest. For HA multi-node clusters, override number_of_replicas to 1 or higher."
+  },
   "template": {
     "settings": {
       "number_of_shards": 1,
