@@ -19,7 +19,7 @@ flowchart LR
 ```text
 rba_lstm/
 ├── core/                         # Pure ML, schema, decision & streaming library
-│   ├── __init__.py               # Public API re-exports
+│   ├── __init__.py               # Lazy PEP 562 public API re-exports
 │   ├── schema.py                 # DatasetProfile, ColumnSpec, CustomRuleSpec, schema_hash
 │   ├── profiler.py               # AutoProfiler (CSV, Parquet, JSONL/glob inference)
 │   ├── presets.py                # Built-in domain presets (rba_dataset, ecs_auth, splunk_cim, transactions)
@@ -37,11 +37,14 @@ rba_lstm/
 │   ├── train.py                  # Device resolution, early stopping, denoising, ReduceLROnPlateau
 │   ├── registry.py               # Versioned model checkpoints, compatibility checks, rollback, prune
 │   ├── evaluate.py               # MSE & Mahalanobis scoring, supervised/unsupervised metrics, plots
+│   ├── scoring.py                # OneOfNScoreModel, ScoreNormalizer (0–100), FeatureEqualizer
 │   ├── decision.py               # 4-tier RBA decision engine (ALLOW/MFA/ALERT/BLOCK) & rule escalation
 │   ├── explain.py                # Per-feature reconstruction error attribution & plain-language reasons
+│   ├── ecs.py                    # Strict ECS 8.11 dataclasses & timestamp/field validators
 │   ├── autotune.py               # Bounded preprocess suggestion, HP search & sigma calibration
 │   ├── benchmark.py              # Latency/EPS, per-scenario evaluation & behavioral drift study
 │   └── siem/
+│       ├── __init__.py           # Lazy PEP 562 re-exports (avoids eager torch import)
 │       ├── schema.py             # EventRecord, SIEMAlert, Elasticsearch ECS, Splunk HEC & BucketRollupAggregator
 │       ├── config.py             # Typed WorkerConfig, ElasticConfig, ApiConfig, DlqConfig, LoggingConfig
 │       ├── detector.py           # StreamingDetector (prequential online learning & cold-start warmup)
@@ -117,8 +120,10 @@ rba_lstm/
 | `core/train.py` | `available_devices`, `resolve_device`, `train_model` | Trains exclusively on normal Train windows with grad clipping, optional denoising noise, `ReduceLROnPlateau`, and early stopping; commits versioned checkpoints. |
 | `core/registry.py` | `list_versions`, `rollback_model`, `prune_versions` | Manages atomic versioned checkpoints under `model/versions/<version_id>/` with `data_meta_hash` compatibility guards. |
 | `core/evaluate.py` | `compute_test_errors`, `run_full_evaluation`, `save_anomaly_plot` | Computes scalar MSE or Ledoit-Wolf Mahalanobis scores, supervised/unsupervised metrics, RBA decisions, and per-feature explanations. |
+| `core/scoring.py` | `OneOfNScoreModel`, `ScoreNormalizer`, `FeatureEqualizer`, `piecewise_raw_score` | Calibrates upper-tail `p_values`, `0–100` anomaly scores, and per-feature equalized influence. |
 | `core/decision.py` | `decide_window`, `decide_batch`, `summarize_decisions` | Maps ML scores to `ALLOW`, `MFA`, `ALERT`, `BLOCK` with max-protective post-inference rule escalation (never used as training labels). |
 | `core/explain.py` | `explain_window_errors`, `format_explanation_summary` | Ranks final-timestep per-feature squared errors to surface the top-K contributing anomaly signals. |
+| `core/ecs.py` | `ECSDocument`, `format_ecs_timestamp`, `validate_required_siem_fields` | Typed ECS 8.11 document models and required-field validation shared across streaming and sink layers. |
 | `core/autotune.py` | `suggest_preprocess_params`, `tune_model_hyperparams`, `find_optimal_sigma` | Provides leakage-free preprocessing recommendations, validation-MSE HP search, and conformal/FAR-constrained sigma calibration. |
 | `core/sdv_engine.py` | `SYNTHESIZER_CHOICES`, `generate_sdv_data` | Runs SDV 2.2 synthesizers with `FixedCombinations` (CAG) constraints and official SDV quality/diagnostic reports. |
 | `core/synthetic.py` | `SCENARIO_CHOICES`, `available_synthetic_scenarios`, `generate_synthetic_entity` | Synthesizes profile-compatible single-entity Parquet datasets with domain or generic anomaly injection. |

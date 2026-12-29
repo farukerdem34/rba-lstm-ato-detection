@@ -14,7 +14,7 @@ uv run python cli/<command>.py [options]
 
 > **Tip:** Every step in the Streamlit app (`Data Explorer`, `Model & Analysis`, `SIEM Simulation`) includes a compact **CLI** popover bubble showing the exact copy-pasteable terminal command reflecting your current parameters.
 
-## Command Overview
+## Command Overview (11 Subcommands)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -28,6 +28,7 @@ uv run python cli/<command>.py [options]
 | `model` | List, roll back, or prune versioned model checkpoints in the local registry. |
 | `benchmark` | Run latency/EPS, per-scenario detection, and behavioral drift benchmarks for any profile. |
 | `simulate` | Replay an entity stream through the prequential online-learning SIEM engine and emit ECS / Splunk HEC JSONL. |
+| `worker` | Run the Elasticsearch sidecar polling loop and optional FastAPI `/health`, `/metrics`, `/feedback` service. |
 
 ---
 

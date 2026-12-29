@@ -30,10 +30,12 @@ Self-hosted behavioral **Account Takeover (ATO) and sequential anomaly detection
 ## Quickstart
 
 ```bash
-# 0. Clone and install (add `--extra all` to also include elastic and plot extras)
+# 0. Clone and install everything (runtime + dev + all optional extras)
 git clone https://github.com/farukerdem34/rba-lstm-ato-detection.git
 cd rba-lstm-ato-detection
-uv sync --extra app --extra api
+uv sync --group dev --extra all
+
+# Scenario-specific extras: --extra research | --extra app | --extra plot | --extra elastic | --extra api
 
 # 1. Inspect built-in presets or auto-profile any CSV / Parquet / JSONL dataset
 uv run python -m cli profile presets

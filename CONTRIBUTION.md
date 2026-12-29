@@ -27,11 +27,14 @@ Before diving in, it helps to skim the core project docs:
 git clone https://github.com/farukerdem34/rba-lstm-ato-detection.git
 cd rba-lstm-ato-detection
 
-# Install runtime, dev (pytest), Streamlit app, and FastAPI dependencies
-uv sync --group dev --extra app --extra api
+# Install runtime, dev (pytest, ruff), and all optional extras
+uv sync --group dev --extra all
 
-# Optional: include Matplotlib (static plots) and Elasticsearch client
-uv sync --group dev --extra app --extra api --extra plot --extra elastic
+# Or install only what your scenario needs:
+#   uv sync --group dev --extra research            # Polars, PyArrow, Pandas, KaggleHub, SDV
+#   uv sync --group dev --extra app                 # Streamlit dashboard (includes research)
+#   uv sync --group dev --extra elastic --extra api # Elasticsearch sidecar worker & FastAPI
+#   uv sync --group dev --extra plot                # Matplotlib static plots
 ```
 
 > **Hardware Acceleration:** PyTorch automatically selects `cuda`, Apple Silicon `mps`, or `cpu` via `core.train.resolve_device()` (`--device auto|cpu|cuda|mps`). No extra setup is required to develop on CPU.
