@@ -85,7 +85,8 @@ def test_pit_search_after_pagination_and_query_dsl(tmp_path) -> None:
     assert "filter" in first_body["query"]["bool"]
     assert first_body["sort"] == [{"@timestamp": "asc"}, {"_shard_doc": "asc"}]
     src.close()
-    assert client.closed_pits == ["pit-1"]
+    assert "pit-1" in client.closed_pits
+    assert len(client.closed_pits) == client.pit_counter
     store.close()
 
 
@@ -153,3 +154,59 @@ def test_auto_commit_false_defers_cursor_persistence(tmp_path) -> None:
     assert store.load("s").last_sort is not None
     src.close()
     store.close()
+
+
+def test_pit_refreshes_after_short_batch_and_deduplicates_boundary_events(tmp_path) -> None:
+    """Newly indexed events after the initial PIT snapshot must be ingested once the PIT refreshes."""
+
+    class _SnapshotFakeESClient:
+        def __init__(self, initial_docs: list[dict]) -> None:
+            self.live_docs = list(initial_docs)
+            self.snapshots: dict[str, list[dict]] = {}
+            self.pit_counter = 0
+            self.closed_pits: list[str] = []
+            self.search_bodies: list[dict] = []
+
+        def open_point_in_time(self, *, index: str, keep_alive: str) -> dict:
+            self.pit_counter += 1
+            pid = f"pit-{self.pit_counter}"
+            self.snapshots[pid] = list(self.live_docs)
+            return {"id": pid}
+
+        def close_point_in_time(self, *, id: str) -> dict:
+            self.closed_pits.append(id)
+            self.snapshots.pop(id, None)
+            return {"succeeded": True}
+
+        def search(self, *, body: dict) -> dict:
+            self.search_bodies.append(body)
+            snap = self.snapshots[body["pit"]["id"]]
+            gte = None
+            for flt in body["query"]["bool"]["filter"]:
+                if "range" in flt and "@timestamp" in flt["range"]:
+                    gte = flt["range"]["@timestamp"]["gte"]
+            filtered = [d for d in snap if gte is None or d["@timestamp"] >= gte]
+            after = body.get("search_after")
+            start = int(after[1]) + 1 if after is not None else 0
+            page = filtered[start : start + body["size"]]
+            hits = [
+                {"_id": d["event"]["id"], "_source": d, "sort": [d["@timestamp"], start + i]}
+                for i, d in enumerate(page)
+            ]
+            return {"pit_id": body["pit"]["id"], "hits": {"hits": hits}}
+
+    client = _SnapshotFakeESClient([_ecs_doc(0)])
+    src = ElasticsearchEventSource(client=client, batch_size=5)
+
+    first = src.poll_batch()
+    assert [e.event_id for e in first] == ["ev-0"]
+    assert client.closed_pits == ["pit-1"]
+
+    # Index a new live event after pit-1 snapshot was taken
+    client.live_docs.append(_ecs_doc(1))
+
+    second = src.poll_batch()
+    assert [e.event_id for e in second] == ["ev-1"]  # ev-0 deduplicated at @timestamp boundary
+    assert client.pit_counter == 2
+    assert client.closed_pits == ["pit-1", "pit-2"]
+    src.close()
