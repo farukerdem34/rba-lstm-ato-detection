@@ -325,6 +325,7 @@
             "rule_escalated": { "type": "boolean" },
             "triggered_rules": { "type": "keyword" },
             "result_type": { "type": "keyword" },
+            "raw_risk_score": { "type": "float" },
             "suppressed": { "type": "boolean" },
             "suppressed_by": { "type": "keyword" },
             "annotations": {
