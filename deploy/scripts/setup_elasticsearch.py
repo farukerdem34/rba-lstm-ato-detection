@@ -80,6 +80,17 @@ def setup_elasticsearch(
             client.indices.get_index_template(name=template_name)
             print(f"Provisioned index template: {template_name} (patterns={result['index_patterns']})")
             result["template_provisioned"] = True
+
+            rollover_alias = tmpl_body.get("template", {}).get("settings", {}).get("index.lifecycle.rollover_alias")
+            if rollover_alias:
+                write_index = f"{rollover_alias}-000001"
+                if not client.indices.exists_alias(name=rollover_alias) and not client.indices.exists(index=write_index):
+                    client.indices.create(
+                        index=write_index,
+                        aliases={rollover_alias: {"is_write_index": True}},
+                    )
+                    print(f"Bootstrapped write index: {write_index} -> alias {rollover_alias} (is_write_index=true)")
+                    result["write_index_bootstrapped"] = write_index
     finally:
         client.close()
 

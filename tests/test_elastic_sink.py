@@ -195,3 +195,47 @@ def test_bucket_rollup_interleaved_users_and_deferred_flush() -> None:
     assert by_user["alice"]["anomaly_engine"]["record_count"] == 2
     assert by_user["alice"]["anomaly_engine"]["tier"] == "BLOCK"
     assert by_user["bob"]["anomaly_engine"]["record_count"] == 1
+
+
+def test_flush_chunks_by_batch_size_and_skips_4xx_retries_and_closes_client() -> None:
+    import pytest
+
+    client = _FakeBulkClient()
+    sink = ElasticsearchAlertSink(client=client, batch_size=2, max_retries=2, backoff_base_sec=0.0, sleep_fn=lambda _: None)
+    # Manually enqueue 5 docs directly to test flush() chunking independent of emit()
+    with sink._lock:
+        for i in range(5):
+            a = _alert(f"chunk-{i}", "ALERT")
+            sink._buffer.append((a.event.event_id, a.to_ecs_dict()))
+    sink.flush()
+    assert [len(c) // 2 for c in client.bulk_calls] == [2, 2, 1]
+    assert sink.indexed_docs == 5
+
+    # Non-retryable 4xx transport errors (400/401/403) must fail fast without retrying
+    for code in (400, 401, 403):
+        class _StatusError(Exception):
+            status_code = code
+
+        class _Client4xx(_FakeBulkClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attempts = 0
+                self.closed = False
+
+            def bulk(self, *, operations: list[dict]) -> dict:
+                self.attempts += 1
+                raise _StatusError(f"HTTP {code}")
+
+            def close(self) -> None:
+                self.closed = True
+
+        bad_client = _Client4xx()
+        sink_bad = ElasticsearchAlertSink(
+            client=bad_client, batch_size=10, max_retries=3, backoff_base_sec=0.0, sleep_fn=lambda _: None
+        )
+        sink_bad._owns_client = True
+        sink_bad.emit(_alert(f"fail-{code}", "ALERT"))
+        with pytest.raises(_StatusError):
+            sink_bad.close()
+        assert bad_client.attempts == 1
+        assert bad_client.closed is True

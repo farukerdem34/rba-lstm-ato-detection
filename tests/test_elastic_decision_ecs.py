@@ -102,8 +102,14 @@ def test_kibana_detection_rule_dynamic_mappings() -> None:
     rule = json.loads((REPO_ROOT / "deploy" / "kibana" / "detection-rule.json").read_text(encoding="utf-8"))
     assert rule["risk_score"] == 73
     assert rule["severity"] == "high"
-    assert rule["risk_score_mapping"][0]["field"] == "event.risk_score"
+    assert rule["risk_score_mapping"][0]["field"] == "event.code"
+    risk_map = {m["value"]: m["risk_score"] for m in rule["risk_score_mapping"]}
+    assert risk_map == {"ALERT": 73, "BLOCK": 95}
     assert "event.code" in rule["query"]
+    assert 'not anomaly_engine.result_type: "bucket"' in rule["query"]
+    assert "not anomaly_engine.suppressed: true" in rule["query"]
+    assert rule["interval"] == "5m"
+    assert rule["from"] == "now-6m"
     assert rule["severity_mapping"][0]["field"] == "event.code"
     sev_map = {m["value"]: m["severity"] for m in rule["severity_mapping"]}
     assert sev_map == {"ALERT": "high", "BLOCK": "critical"}
@@ -293,3 +299,99 @@ def test_combinator_any_rule_matches_when_first_field_is_missing() -> None:
     dec = decide_window(0.1, 0.5, 0.1, 0.1, features={"country": "RU"}, custom_rules=[rule])
     assert dec["tier"] == "ALERT"
     assert "any_with_missing" in dec["triggered_rules"]
+
+
+def test_enable_rule_escalation_false_still_applies_protective_custom_controls() -> None:
+    from core.decision import DecisionConfig
+
+    rules = [
+        CustomRuleSpec(
+            rule_id="esc_country",
+            label="Escalate KP",
+            tier="BLOCK",
+            action="escalate",
+            conditions=(RuleCondition("country", "==", "KP"),),
+        ),
+        CustomRuleSpec(
+            rule_id="cap_vpn",
+            label="Cap VPN",
+            tier="MFA",
+            action="cap_tier",
+            max_tier="MFA",
+            conditions=(RuleCondition("ip", "cidr_match", "10.0.0.0/8"),),
+        ),
+        CustomRuleSpec(
+            rule_id="suppress_bot",
+            label="Suppress healthcheck",
+            tier="MFA",
+            action="suppress",
+            conditions=(RuleCondition("ua", "==", "healthcheck"),),
+        ),
+        CustomRuleSpec(
+            rule_id="skip_scanner",
+            label="Skip model update",
+            tier="MFA",
+            action="skip_model_update",
+            conditions=(RuleCondition("scanner", "==", True),),
+        ),
+    ]
+    cfg = DecisionConfig(enable_rule_escalation=False)
+
+    # Escalation rule must not fire when enable_rule_escalation=False
+    d_esc = decide_window(
+        score=0.1, percentile=0.1, val_mean=0.5, val_std=0.2, config=cfg,
+        custom_rules=rules, raw_fields={"country": "KP", "ip": "1.2.3.4"},
+    )
+    assert d_esc["tier"] == "ALLOW"
+    assert "esc_country" not in d_esc["triggered_rules"]
+
+    # cap_tier and skip_model_update must still apply
+    d_cap = decide_window(
+        score=10.0, percentile=0.999, val_mean=1.0, val_std=0.5, config=cfg,
+        custom_rules=rules, raw_fields={"country": "US", "ip": "10.1.2.3", "scanner": True},
+    )
+    assert d_cap["ml_tier"] == "BLOCK"
+    assert d_cap["tier"] == "MFA"
+    assert d_cap["skip_model_update"] is True
+    assert set(d_cap["triggered_rules"]) == {"cap_vpn", "skip_scanner"}
+
+    # suppress must still apply
+    d_sup = decide_window(
+        score=10.0, percentile=0.999, val_mean=1.0, val_std=0.5, config=cfg,
+        custom_rules=rules, raw_fields={"ua": "healthcheck"},
+    )
+    assert d_sup["suppressed"] is True
+    assert d_sup["suppressed_by"] == ["suppress_bot"]
+    assert d_sup["tier"] == "ALLOW"
+
+
+def test_suppressed_event_normalizes_risk_score_and_preserves_raw_risk() -> None:
+    ts = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+    ev = EventRecord(event_id="sup-risk-1", timestamp=ts, entity_id="alice", fields={})
+    alert = SIEMAlert(
+        event=ev,
+        event_index=0,
+        score=4.2,
+        scoring_mode="sigma",
+        percentile=0.99,
+        threshold=1.5,
+        tier="ALLOW",
+        tier_level=0,
+        ml_tier="BLOCK",
+        escalated=False,
+        triggered_rules=["suppress_corp"],
+        top_reasons=[],
+        inference_ms=1.0,
+        normalized_score=92.5,
+        suppressed=True,
+        suppressed_by=["suppress_corp"],
+    )
+    doc = alert.to_ecs_dict()
+    assert doc["event"]["risk_score"] == 0.0
+    assert doc["event"]["risk_score_norm"] == 0.0
+    assert doc["anomaly_engine"]["raw_risk_score"] == 92.5
+
+    agg = BucketRollupAggregator(bucket_seconds=300)
+    agg.add(alert)
+    bucket_docs = agg.flush()
+    assert bucket_docs[0]["event"]["risk_score"] == 0.0

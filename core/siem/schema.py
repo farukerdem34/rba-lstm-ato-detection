@@ -566,7 +566,8 @@ class SIEMAlert:
         severity = _TIER_TO_ECS_SEVERITY.get(self.tier, 1)
         raw_risk = self.normalized_score if self.normalized_score is not None else self.percentile * 100.0
         raw_risk = max(float(raw_risk), _TIER_MIN_RISK_SCORE.get(self.tier, 0.0))
-        risk_score = round(min(100.0, max(0.0, raw_risk)), 2)
+        raw_risk_score = round(min(100.0, max(0.0, raw_risk)), 2)
+        risk_score = 0.0 if self.suppressed else raw_risk_score
         risk_score_norm = risk_score
 
         categories, types = _domain_event_taxonomy(
@@ -648,6 +649,7 @@ class SIEMAlert:
             "triggered_rules": list(self.triggered_rules),
             "top_reasons": list(self.top_reasons),
             "result_type": self.result_type,
+            "raw_risk_score": raw_risk_score,
             "suppressed": self.suppressed,
             "is_warmup_padded": self.is_warmup_padded,
             "phase": self.phase,
@@ -790,11 +792,15 @@ class BucketRollupAggregator:
         end_dt = datetime.fromtimestamp(end_epoch, tz=UTC)
 
         max_alert = max(alerts, key=lambda a: (a.tier_level, a.score))
-        max_norm = max(
-            (a.normalized_score if a.normalized_score is not None else a.percentile * 100.0)
-            for a in alerts
-        )
-        risk_score = round(min(100.0, max(0.0, float(max_norm))), 2)
+        unsuppressed = [a for a in alerts if not a.suppressed]
+        if unsuppressed:
+            max_norm = max(
+                (a.normalized_score if a.normalized_score is not None else a.percentile * 100.0)
+                for a in unsuppressed
+            )
+            risk_score = round(min(100.0, max(0.0, float(max_norm))), 2)
+        else:
+            risk_score = 0.0
 
         inf_scores: dict[tuple[str, str], float] = {}
         for a in alerts:

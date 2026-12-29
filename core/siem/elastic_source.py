@@ -8,7 +8,7 @@ import random
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -194,7 +194,19 @@ class ElasticsearchEventSource:
         self._cursor = self.cursor_store.load(self.source_name) if self.cursor_store else CursorState()
         self._pending_cursor: CursorState | None = None
         self._buffer: deque[EventRecord] = deque()
+        self._seen_event_ids: OrderedDict[str, None] = OrderedDict()
+        self._max_seen_ids: int = max(1000, self.batch_size * 4)
         self.malformed_hits: int = 0
+
+    def _remember_event_id(self, event_id: str | None) -> None:
+        if not event_id:
+            return
+        if event_id in self._seen_event_ids:
+            self._seen_event_ids.move_to_end(event_id)
+            return
+        self._seen_event_ids[event_id] = None
+        while len(self._seen_event_ids) > self._max_seen_ids:
+            self._seen_event_ids.popitem(last=False)
 
     def peek_remaining(self) -> int | None:
         return None  # unbounded live stream
@@ -257,8 +269,9 @@ class ElasticsearchEventSource:
             resp = self._call_with_retry(lambda: self._client.search(body=body))
 
         hits = resp.get("hits", {}).get("hits", [])
+        active_pit_id = resp.get("pit_id", self._cursor.pit_id)
         next_cursor = CursorState(
-            pit_id=resp.get("pit_id", self._cursor.pit_id),
+            pit_id=active_pit_id,
             last_sort=list(self._cursor.last_sort) if self._cursor.last_sort is not None else None,
             last_timestamp=self._cursor.last_timestamp,
         )
@@ -269,6 +282,8 @@ class ElasticsearchEventSource:
             if not isinstance(src, dict):
                 self.malformed_hits += 1
                 self._write_dlq(hit, "Malformed hit: _source is not a JSON object")
+                if hit.get("_id") is not None:
+                    self._remember_event_id(str(hit["_id"]))
                 if hit.get("sort") is not None:
                     next_cursor.last_sort = list(hit["sort"])
                 continue
@@ -279,6 +294,16 @@ class ElasticsearchEventSource:
                     if hit.get("_id"):
                         ev_obj.setdefault("id", str(hit["_id"]))
                     src_copy["event"] = ev_obj
+                hit_ev_id = str(src_copy.get("event", {}).get("id") or hit.get("_id") or "")
+                if hit_ev_id and hit_ev_id in self._seen_event_ids:
+                    if hit.get("sort") is not None:
+                        next_cursor.last_sort = list(hit["sort"])
+                    ts_val = _extract_field(src, self.timestamp_field)
+                    if ts_val is None:
+                        ts_val = src.get("@timestamp")
+                    if ts_val is not None:
+                        next_cursor.last_timestamp = str(ts_val)
+                    continue
                 hit_index = hit.get("_index")
                 hit_id = hit.get("_id")
                 if hit_index is not None or hit_id is not None:
@@ -290,11 +315,14 @@ class ElasticsearchEventSource:
                     if labels_obj:
                         src_copy["labels"] = labels_obj
                 ev = EventRecord.from_ecs_dict(src_copy)
+                self._remember_event_id(ev.event_id)
                 events.append(ev)
             except Exception as exc:  # noqa: BLE001
                 self.malformed_hits += 1
                 logger.warning("Skipping malformed ECS hit %s: %s", hit.get("_id"), exc)
                 self._write_dlq(hit, str(exc))
+                if hit.get("_id") is not None:
+                    self._remember_event_id(str(hit["_id"]))
                 if hit.get("sort") is not None:
                     next_cursor.last_sort = list(hit["sort"])
                 if isinstance(src, dict):
@@ -312,7 +340,17 @@ class ElasticsearchEventSource:
             if ts_val is not None:
                 next_cursor.last_timestamp = str(ts_val)
 
-        self._cursor.pit_id = next_cursor.pit_id
+        # Close PIT when the current snapshot is exhausted so the next poll sees newly indexed events.
+        if len(hits) < self.batch_size:
+            if active_pit_id:
+                with contextlib.suppress(Exception):
+                    self._client.close_point_in_time(id=active_pit_id)
+            next_cursor.pit_id = None
+            next_cursor.last_sort = None
+            self._cursor.pit_id = None
+        else:
+            self._cursor.pit_id = next_cursor.pit_id
+
         self._pending_cursor = next_cursor
         if hits and self.auto_commit:
             self.commit_cursor()

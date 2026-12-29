@@ -256,14 +256,25 @@ def decide_window(
             features, custom_rules=custom_rules, raw_fields=raw_fields
         )
         final_tier = AlertTier(max(int(ml_tier), int(rule_tier)))
-        if cap_tier is not None:
-            final_tier = AlertTier(min(int(final_tier), int(cap_tier)))
-        if rule_suppressed_by:
-            suppressed = True
-            suppressed_by.extend(rule_suppressed_by)
-            final_tier = AlertTier.ALLOW
-        if rule_skip:
-            skip_model_update = True
+    else:
+        _, c_trig, rule_suppressed_by, cap_tier, rule_skip = _evaluate_custom_rules(
+            features, custom_rules, raw_fields=raw_fields
+        )
+        control_ids = {
+            r.rule_id
+            for r in (custom_rules or ())
+            if r.action in ("suppress", "cap_tier", "skip_model_update")
+        }
+        triggered_rules = [rid for rid in c_trig if rid in control_ids]
+
+    if cap_tier is not None:
+        final_tier = AlertTier(min(int(final_tier), int(cap_tier)))
+    if rule_suppressed_by:
+        suppressed = True
+        suppressed_by.extend(rule_suppressed_by)
+        final_tier = AlertTier.ALLOW
+    if rule_skip:
+        skip_model_update = True
 
     if annotations and timestamp is not None:
         for ann in annotations:

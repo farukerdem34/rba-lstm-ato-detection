@@ -21,6 +21,17 @@ _RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _DEPLOY_ES_DIR = Path(__file__).resolve().parents[2] / "deploy" / "elasticsearch"
 
 
+def _is_retryable_transport_error(exc: Exception) -> bool:
+    """Retry timeouts/connection errors and HTTP 429/5xx; fail fast on non-retryable 4xx."""
+    status = getattr(exc, "status_code", None)
+    if status is not None:
+        try:
+            return int(status) in _RETRYABLE_STATUSES
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 class ElasticsearchAlertSink:
     """Idempotent Bulk AlertSink writing SIEMAlert.to_ecs_dict() with per-item retry."""
 
@@ -143,7 +154,7 @@ class ElasticsearchAlertSink:
             try:
                 resp = self._client.bulk(operations=ops)
             except Exception as exc:
-                if attempt >= self.max_retries:
+                if not _is_retryable_transport_error(exc) or attempt >= self.max_retries:
                     return pending, exc
                 delay = self.backoff_base_sec * (2**attempt) + random.uniform(0.0, 0.1 * self.backoff_base_sec)
                 attempt += 1
@@ -193,17 +204,21 @@ class ElasticsearchAlertSink:
             batch = self._buffer
             self._buffer = []
             self._last_flush = time.monotonic()
-        try:
-            unsent, last_exc = self._send_bulk(batch)
-        except Exception:
-            with self._lock:
-                combined = batch + self._buffer
-                if len(combined) > self.max_buffer_size:
-                    dropped = len(combined) - self.max_buffer_size
-                    logger.warning("ES sink buffer exceeded %d; dropping %d oldest doc(s).", self.max_buffer_size, dropped)
-                    combined = combined[dropped:]
-                self._buffer = combined
-            raise
+        unsent: list[tuple[str, dict[str, Any]]] = []
+        last_exc: Exception | None = None
+        for start in range(0, len(batch), self.batch_size):
+            chunk = batch[start : start + self.batch_size]
+            try:
+                chunk_unsent, chunk_exc = self._send_bulk(chunk)
+            except Exception as exc:
+                unsent.extend(batch[start:])
+                last_exc = exc
+                break
+            if chunk_unsent:
+                unsent.extend(chunk_unsent)
+                unsent.extend(batch[start + self.batch_size :])
+                last_exc = chunk_exc
+                break
         if unsent:
             with self._lock:
                 combined = unsent + self._buffer
@@ -221,6 +236,8 @@ class ElasticsearchAlertSink:
             if self._bucket_aggregator is not None:
                 for bucket_doc in self._bucket_aggregator.flush():
                     self._buffer.append((str(bucket_doc["event"]["id"]), bucket_doc))
-        self.flush()
-        if self._owns_client and hasattr(self._client, "close"):
-            self._client.close()
+        try:
+            self.flush()
+        finally:
+            if self._owns_client and hasattr(self._client, "close"):
+                self._client.close()

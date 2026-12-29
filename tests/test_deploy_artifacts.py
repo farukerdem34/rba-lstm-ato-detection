@@ -43,11 +43,33 @@ def test_worker_yaml_and_docker_compose_parse() -> None:
 
 
 def test_kibana_detection_rule_and_dashboard_ndjson() -> None:
+    ilm = json.loads((ROOT / "deploy" / "elasticsearch" / "ilm-policy.json").read_text("utf-8"))
+    tmpl = json.loads((ROOT / "deploy" / "elasticsearch" / "index-template.json").read_text("utf-8"))
+    assert tmpl["template"]["settings"]["index.lifecycle.name"] == "rba-lstm-alerts-policy"
+    assert tmpl["template"]["settings"]["index.lifecycle.rollover_alias"] == "rba-lstm-alerts"
+    assert "number_of_replicas" in tmpl.get("_meta", {}).get("description", "")
+    # No-op shrink must not be configured when primary shards == 1
+    warm_actions = ilm["policy"]["phases"].get("warm", {}).get("actions", {})
+    if tmpl["template"]["settings"]["number_of_shards"] == 1:
+        assert "shrink" not in warm_actions
+
     rule = json.loads((ROOT / "deploy" / "kibana" / "detection-rule.json").read_text("utf-8"))
     assert rule["type"] == "query"
     assert "rba-lstm-alerts*" in rule["index"]
+    assert 'not anomaly_engine.result_type: "bucket"' in rule["query"]
+    assert "not anomaly_engine.suppressed: true" in rule["query"]
+    assert rule["interval"] == "5m"
+    assert rule["from"] == "now-6m"
+    assert all(m.get("field") == "event.code" and m.get("value") for m in rule["risk_score_mapping"])
 
-    lines = [ln for ln in (ROOT / "deploy" / "kibana" / "dashboard.ndjson").read_text("utf-8").splitlines() if ln.strip()]
+    raw_ndjson = (ROOT / "deploy" / "kibana" / "dashboard.ndjson").read_text("utf-8")
+    assert '"NORMAL"' not in raw_ndjson and r'\"NORMAL\"' not in raw_ndjson
+    assert '"WATCH"' not in raw_ndjson and r'\"WATCH\"' not in raw_ndjson
+    assert r'\"ALLOW\"' in raw_ndjson and r'\"MFA\"' in raw_ndjson
+    assert "source.geo.country_name" not in raw_ndjson
+    assert "source.geo.country_iso_code" in raw_ndjson
+
+    lines = [ln for ln in raw_ndjson.splitlines() if ln.strip()]
     assert len(lines) == 4
     by_id = {}
     for ln in lines:
