@@ -112,7 +112,7 @@ def _is_temporal_dtype(dtype: pl.DataType) -> bool:
     return isinstance(dtype, (pl.Datetime, pl.Date)) or dtype in (pl.Datetime, pl.Date)
 
 
-def _is_boolean_or_binary(series: pl.Series) -> bool:
+def _is_boolean_or_binary(series: pl.Series, *, require_both: bool = False) -> bool:
     if series.dtype == pl.Boolean:
         return True
     non_null = series.drop_nulls()
@@ -120,6 +120,8 @@ def _is_boolean_or_binary(series: pl.Series) -> bool:
         return False
     if _is_numeric_dtype(series.dtype):
         uniq = set(non_null.unique().to_list())
+        if require_both:
+            return uniq == {0, 1}
         return uniq.issubset({0, 1}) and len(uniq) <= 2
     if series.dtype in (pl.String, pl.Utf8):
         uniq = {str(v).strip().lower() for v in non_null.unique().to_list()}
@@ -263,10 +265,17 @@ def _pick_preset_match(
     present_names = {c.name for c in present_specs}
     for extra in df.columns:
         if extra not in present_names:
-            if slugify_name(extra) in ("is_attack_ip", "attack_ip"):
+            slug = slugify_name(extra)
+            if slug in ("is_attack_ip", "attack_ip"):
                 present_specs.append(ColumnSpec(extra, dtype="ignore", role="attack_ip"))
                 continue
             series = df[extra]
+            if slug in _IGNORE_NAME_HINTS or series.null_count() == df.height:
+                present_specs.append(ColumnSpec(extra, dtype="ignore", role="none"))
+                continue
+            if any(slug == h or slug.endswith(f"_{h}") for h in _LABEL_NAME_HINTS) and _is_boolean_or_binary(series):
+                present_specs.append(ColumnSpec(extra, dtype="ignore", role="none"))
+                continue
             dtype = "numeric" if _is_numeric_dtype(series.dtype) else "categorical"
             present_specs.append(ColumnSpec(extra, dtype=dtype, track_novelty=(dtype == "categorical")))
 
@@ -428,7 +437,7 @@ class AutoProfiler:
             n_unique = int(series.drop_nulls().n_unique())
 
             if role == "outcome" or (
-                _is_boolean_or_binary(series)
+                _is_boolean_or_binary(series, require_both=True)
                 and series.dtype not in (pl.String, pl.Utf8)
             ):
                 col_specs.append(ColumnSpec(col, dtype="binary", role=role))

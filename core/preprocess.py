@@ -114,7 +114,7 @@ def compute_split_indices(
     # Choose effective split strategy
     if not has_label_col or first_anomaly_idx is None or policy == "chronological_tail":
         strategy = "chronological_tail"
-        filter_train_val_anomalies = False
+        filter_train_val_anomalies = bool(has_label_col and pos_indices)
         anchor_idx = total_rows
     elif policy == "chronological_filter":
         strategy = "chronological_filter"
@@ -229,9 +229,16 @@ def run_preprocessing(
     val_df = df.slice(train_end_idx, max(0, val_end_idx - train_end_idx))
     test_df = df.slice(val_end_idx, df.height - val_end_idx)
 
+    test_left_context = 0
+    test_left_pad = 0
     if adapted:
-        normal_df = df.filter(pl.col(label_col) == 0) if label_col else df
-        fallback_normal = normal_df.slice(0, 1) if normal_df.height > 0 else df.slice(0, 1)
+        pre_val_df = df.slice(0, val_end_idx) if val_end_idx > 0 else df.slice(0, 0)
+        normal_pre_val = pre_val_df.filter(pl.col(label_col) == 0) if (label_col and not pre_val_df.is_empty()) else pre_val_df
+        fallback_normal = (
+            normal_pre_val.slice(0, 1)
+            if normal_pre_val.height > 0
+            else (pre_val_df.slice(0, 1) if pre_val_df.height > 0 else df.slice(0, 1))
+        )
         if train_df.is_empty():
             train_df = fallback_normal
         if val_df.is_empty():
@@ -243,6 +250,13 @@ def run_preprocessing(
                 val_df = train_df
         if test_df.is_empty():
             test_df = df.slice(df.height - 1, 1)
+        elif seq_len > 1:
+            # Guarantee seq_len - 1 causal left context so ATO events at the start of test_df are never dropped
+            test_left_context = min(val_end_idx, seq_len - 1)
+            test_df = df.slice(val_end_idx - test_left_context, df.height - (val_end_idx - test_left_context))
+            test_left_pad = (seq_len - 1) - test_left_context
+    splits["test_left_context"] = int(test_left_context)
+    splits["test_left_pad"] = int(test_left_pad)
 
     # Fit StandardScaler and categorical vocab exclusively on normal Train rows (zero leakage!)
     normal_train_df = train_df.filter(pl.col(label_col) == 0) if label_col else None
@@ -261,6 +275,7 @@ def run_preprocessing(
         *,
         allow_pad: bool = False,
         exclude_any_positive: bool = False,
+        left_pad: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         X_num = scaler.transform(split_df.select(num_cols).to_numpy().astype(np.float64))
         X_cat = np.zeros((split_df.height, len(cat_cols)), dtype=np.int64)
@@ -271,6 +286,14 @@ def run_preprocessing(
             y = split_df[label_col].to_numpy().astype(np.int64)
         else:
             y = np.full(split_df.height, -1, dtype=np.int64)
+        if left_pad > 0 and len(X_num) > 0:
+            X_num = np.concatenate([np.repeat(X_num[:1], left_pad, axis=0), X_num], axis=0)
+            if X_cat.shape[1] > 0:
+                X_cat = np.concatenate([np.repeat(X_cat[:1], left_pad, axis=0), X_cat], axis=0)
+            else:
+                X_cat = np.zeros((len(X_num), 0), dtype=np.int64)
+            pad_label = -1 if int(y[0]) < 0 else 0
+            y = np.concatenate([np.full(left_pad, pad_label, dtype=y.dtype), y], axis=0)
         return create_windows(
             X_num,
             X_cat,
@@ -282,7 +305,12 @@ def run_preprocessing(
 
     train_tensors = _transform_split(train_df, allow_pad=adapted, exclude_any_positive=filter_tv)
     val_tensors = _transform_split(val_df, allow_pad=adapted, exclude_any_positive=filter_tv)
-    test_tensors = _transform_split(test_df, allow_pad=adapted, exclude_any_positive=False)
+    test_tensors = _transform_split(
+        test_df,
+        allow_pad=adapted,
+        exclude_any_positive=False,
+        left_pad=test_left_pad,
+    )
 
     torch.save({"X_num": train_tensors[0], "X_cat": train_tensors[1], "y": train_tensors[2]}, os.path.join(output_dir, "train.pt"))
     torch.save({"X_num": val_tensors[0], "X_cat": val_tensors[1], "y": val_tensors[2]}, os.path.join(output_dir, "val.pt"))
