@@ -176,6 +176,37 @@ def test_sqlite_store_schema_mismatch_does_not_mutate_journal_mode(tmp_path) -> 
     assert mode.lower() == "delete"
 
 
+def test_sqlite_store_concurrent_init_single_schema_row_and_prune(tmp_path) -> None:
+    import time
+
+    db_path = tmp_path / "concurrent_init.db"
+
+    def _open_and_close(_: int) -> None:
+        with SQLiteStateStore(db_path) as st:
+            assert isinstance(st, StateStore)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_open_and_close, range(16)))
+
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT id, version FROM schema_version").fetchall()
+        assert rows == [(1, 1)]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO schema_version (id, version) VALUES (2, 1)")
+        idx = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_detector_state_updated_at'"
+        ).fetchone()
+        assert idx is not None
+
+    with SQLiteStateStore(db_path) as store:
+        store.save("old_user", b"old")
+        cutoff = time.time() + 0.01
+        time.sleep(0.02)
+        store.save("new_user", b"new")
+        assert store.prune_older_than(cutoff) == 1
+        assert store.list_users() == ["new_user"]
+
+
 def test_lru_evict_then_reload_from_store(tmp_path) -> None:
     store = SQLiteStateStore(tmp_path / "s.db")
     mgr = DetectorManager(max_active_users=2, detector_kwargs=KW, state_store=store)

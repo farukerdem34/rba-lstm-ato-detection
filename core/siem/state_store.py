@@ -18,6 +18,8 @@ class StateStore(Protocol):
 
     def save(self, user_id: str, payload: bytes) -> None: ...
 
+    def save_many(self, items: Iterable[tuple[str, bytes]]) -> int: ...
+
     def load(self, user_id: str) -> bytes | None: ...
 
     def delete(self, user_id: str) -> bool: ...
@@ -41,6 +43,7 @@ class SQLiteStateStore:
         with self._lock:
             c = self._conn
             try:
+                c.execute("PRAGMA busy_timeout=5000")
                 has_ver = c.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
                 ).fetchone()
@@ -52,18 +55,40 @@ class SQLiteStateStore:
                             f"expected {STORE_SCHEMA_VERSION}. Delete or migrate the database file."
                         )
                 c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA busy_timeout=5000")
                 c.execute("PRAGMA synchronous=NORMAL")
-                c.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
-                row = c.execute("SELECT version FROM schema_version").fetchone()
-                if row is None:
-                    c.execute("INSERT INTO schema_version (version) VALUES (?)", (STORE_SCHEMA_VERSION,))
-                c.execute(
-                    "CREATE TABLE IF NOT EXISTS detector_state ("
-                    " user_id TEXT PRIMARY KEY,"
-                    " payload BLOB NOT NULL,"
-                    " updated_at REAL NOT NULL)"
-                )
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    c.execute(
+                        "CREATE TABLE IF NOT EXISTS schema_version ("
+                        " id INTEGER PRIMARY KEY CHECK (id = 1),"
+                        " version INTEGER NOT NULL)"
+                    )
+                    row = c.execute("SELECT version FROM schema_version").fetchone()
+                    if row is None:
+                        c.execute(
+                            "INSERT INTO schema_version (id, version) VALUES (1, ?)",
+                            (STORE_SCHEMA_VERSION,),
+                        )
+                    elif int(row[0]) != STORE_SCHEMA_VERSION:
+                        raise ValueError(
+                            f"Unsupported state store schema_version {row[0]}; "
+                            f"expected {STORE_SCHEMA_VERSION}. Delete or migrate the database file."
+                        )
+                    c.execute(
+                        "CREATE TABLE IF NOT EXISTS detector_state ("
+                        " user_id TEXT PRIMARY KEY,"
+                        " payload BLOB NOT NULL,"
+                        " updated_at REAL NOT NULL)"
+                    )
+                    c.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_detector_state_updated_at"
+                        " ON detector_state(updated_at)"
+                    )
+                    c.execute("COMMIT")
+                except Exception:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK")
+                    raise
             except Exception:
                 c.close()
                 self._conn = None
@@ -115,6 +140,14 @@ class SQLiteStateStore:
         with self._lock:
             cur = self._db().execute("DELETE FROM detector_state WHERE user_id = ?", (str(user_id),))
         return cur.rowcount > 0
+
+    def prune_older_than(self, cutoff_ts: float) -> int:
+        """Delete detector state rows whose updated_at is strictly less than cutoff_ts."""
+        with self._lock:
+            cur = self._db().execute(
+                "DELETE FROM detector_state WHERE updated_at < ?", (float(cutoff_ts),)
+            )
+        return max(0, cur.rowcount)
 
     def list_users(self) -> list[str]:
         with self._lock:
