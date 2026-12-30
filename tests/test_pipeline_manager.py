@@ -299,3 +299,80 @@ def test_mahalanobis_scoring_and_autotune_sigma_and_hyperparams(tmp_path: Path) 
     )
     assert len(trials) == 2
     assert best_hp["hidden_dim"] in (8, 12)
+
+
+def test_pipeline_corrupt_json_recovery_and_eval_version_freshness(tmp_path: Path) -> None:
+    from core.registry import rollback_model
+
+    csv_path = _make_transactions_csv(tmp_path / "tx_recover.csv")
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    mgr.register_dataset(str(csv_path), dataset_id="good_ds")
+
+    # Corrupt profile.json for a second dataset must not crash list_datasets
+    bad_prof_dir = tmp_path / "artifacts" / "datasets" / "corrupt_ds"
+    bad_prof_dir.mkdir(parents=True)
+    (bad_prof_dir / "profile.json").write_text("{broken json", encoding="utf-8")
+    listed_ids = [d["dataset_id"] for d in mgr.list_datasets()]
+    assert listed_ids == ["good_ds"]
+
+    res1 = mgr.run_pipeline(
+        "good_ds",
+        "acct_alpha",
+        preprocess_kwargs={"seq_len": 5, "test_buffer": 18},
+        train_kwargs={"epochs": 1, "hidden_dim": 8, "num_layers": 1, "seed": 1, "device_arg": "cpu"},
+    )
+    ws = res1["workspace"]
+    metrics_json = json.loads((Path(ws.eval_dir) / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics_json["model_version_id"] == res1["train"]["version_id"]
+    assert metrics_json["data_meta_hash"] == res1["train"]["data_meta_hash"]
+    assert mgr.stage_status("good_ds", "acct_alpha")["eval"]["fresh"] is True
+
+    # Retraining a new model version marks eval stale until re-evaluated
+    res_retrain = mgr.run_pipeline(
+        "good_ds",
+        "acct_alpha",
+        stages=("train",),
+        force=True,
+        train_kwargs={"epochs": 1, "hidden_dim": 8, "num_layers": 1, "seed": 2, "device_arg": "cpu"},
+    )
+    assert res_retrain["train"]["version_id"] != res1["train"]["version_id"]
+    st_after_train = mgr.stage_status("good_ds", "acct_alpha")
+    assert st_after_train["model"]["fresh"] is True
+    assert st_after_train["eval"]["fresh"] is False
+
+    # Re-evaluate against v2 -> fresh again
+    mgr.run_pipeline("good_ds", "acct_alpha", stages=("evaluate",))
+    assert mgr.stage_status("good_ds", "acct_alpha")["eval"]["fresh"] is True
+
+    # Rolling back to v1 marks eval stale again
+    rollback_model(ws.model_dir, version_id=res1["train"]["version_id"], data_dir=ws.processed_dir)
+    assert mgr.stage_status("good_ds", "acct_alpha")["eval"]["fresh"] is False
+
+    # Corrupt meta.json and model_config.json mark stages not ready/fresh and allow force recovery
+    (Path(ws.processed_dir) / "meta.json").write_text("{bad", encoding="utf-8")
+    (Path(ws.model_dir) / "model_config.json").write_text("{bad", encoding="utf-8")
+    st_corrupt = mgr.stage_status("good_ds", "acct_alpha")
+    assert st_corrupt["processed"] == {"ready": False, "fresh": False}
+    assert st_corrupt["model"] == {"ready": False, "fresh": False}
+    assert st_corrupt["eval"]["fresh"] is False
+
+    recovered = mgr.run_pipeline(
+        "good_ds",
+        "acct_alpha",
+        stages=("preprocess", "train", "evaluate"),
+        force=True,
+        preprocess_kwargs={"seq_len": 5, "test_buffer": 18},
+        train_kwargs={"epochs": 1, "hidden_dim": 8, "num_layers": 1, "device_arg": "cpu"},
+    )
+    assert recovered["executed_stages"] == ["preprocess", "train", "evaluate"]
+    assert mgr.stage_status("good_ds", "acct_alpha")["eval"]["fresh"] is True
+
+
+def test_import_entity_dataframe_atomic_no_temp_leftover(tmp_path: Path) -> None:
+    mgr = PipelineManager(root_dir=str(tmp_path / "artifacts"))
+    df = pl.DataFrame({"timestamp": [1, 2, 3], "val": [1.0, 2.0, 3.0]})
+    ws = mgr.import_entity_dataframe("demo", "entity_1", df)
+    assert Path(ws.events_path).is_file()
+    leftovers = list(Path(ws.entity_dir).glob(".tmp_*"))
+    assert leftovers == []
+    assert pl.read_parquet(ws.events_path).height == 3
