@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
 import threading
 import time
@@ -10,6 +12,17 @@ from pathlib import Path
 from typing import Protocol, Self, runtime_checkable
 
 STORE_SCHEMA_VERSION = 1
+DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB
+
+
+def _chmod_private(db_path: str) -> None:
+    if db_path == ":memory:":
+        return
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            with contextlib.suppress(OSError):
+                os.chmod(p, 0o600)
 
 
 @runtime_checkable
@@ -32,8 +45,14 @@ class StateStore(Protocol):
 class SQLiteStateStore:
     """Single-file SQLite store (WAL, atomic UPSERT) shared safely across threads via one locked connection."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+    ) -> None:
         self.db_path = str(db_path)
+        self.max_payload_bytes = max(1, int(max_payload_bytes))
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -93,6 +112,13 @@ class SQLiteStateStore:
                 c.close()
                 self._conn = None
                 raise
+        _chmod_private(self.db_path)
+
+    def _validate_payload(self, payload: bytes) -> None:
+        if len(payload) > self.max_payload_bytes:
+            raise ValueError(
+                f"State payload size ({len(payload)} bytes) exceeds max_payload_bytes ({self.max_payload_bytes})."
+            )
 
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -100,6 +126,7 @@ class SQLiteStateStore:
         return self._conn
 
     def save(self, user_id: str, payload: bytes) -> None:
+        self._validate_payload(payload)
         with self._lock:
             self._db().execute(
                 "INSERT INTO detector_state (user_id, payload, updated_at) VALUES (?, ?, ?) "
@@ -110,7 +137,10 @@ class SQLiteStateStore:
     def save_many(self, items: Iterable[tuple[str, bytes]]) -> int:
         """Atomically persist multiple (user_id, payload) pairs inside a single WAL transaction."""
         now = time.time()
-        rows = [(str(uid), sqlite3.Binary(payload), now) for uid, payload in items]
+        rows = []
+        for uid, payload in items:
+            self._validate_payload(payload)
+            rows.append((str(uid), sqlite3.Binary(payload), now))
         if not rows:
             return 0
         with self._lock:

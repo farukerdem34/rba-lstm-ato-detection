@@ -313,3 +313,34 @@ def test_load_registry_handles_corrupt_json_and_allocate_avoids_collision(
     vid2, vdir2 = allocate_version_dir(str(model_dir))
     assert vid1 != vid2
     assert os.path.isdir(vdir1) and os.path.isdir(vdir2)
+
+
+def test_clear_model_artifacts_rejects_symlinks_and_outside_root(tmp_path: Path) -> None:
+    from core.artifacts import clear_model_artifacts
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_file = outside / "best_model.pt"
+    secret_file.write_bytes(b"do-not-delete")
+
+    # Outside allowed_root rejected
+    with pytest.raises(ValueError, match="outside allowed root"):
+        clear_model_artifacts(str(outside), allowed_root=str(root))
+    assert secret_file.exists()
+
+    # Symlinked model_dir rejected
+    link_dir = root / "linked_model"
+    link_dir.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlinked model directory"):
+        clear_model_artifacts(str(link_dir), allowed_root=str(root))
+    assert secret_file.exists()
+
+    # Symlinked artifact file inside model_dir rejected
+    model_dir = root / "real_model"
+    model_dir.mkdir()
+    (model_dir / "best_model.pt").symlink_to(secret_file)
+    with pytest.raises(ValueError, match="symlinked artifact"):
+        clear_model_artifacts(str(model_dir), allowed_root=str(root))
+    assert secret_file.exists()

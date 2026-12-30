@@ -112,19 +112,36 @@ def has_siem_artifacts(siem_dir: str | None) -> bool:
     return bool(siem_dir and os.path.isfile(os.path.join(siem_dir, "siem_meta.json")))
 
 
-def clear_model_artifacts(model_dir: str | None) -> bool:
-    if not model_dir or not os.path.isdir(model_dir):
+def clear_model_artifacts(model_dir: str | None, *, allowed_root: str | None = None) -> bool:
+    if not model_dir:
+        return False
+    if os.path.islink(model_dir):
+        raise ValueError(f"Refusing to clear symlinked model directory: {model_dir}")
+    model_path = Path(model_dir).resolve()
+    if allowed_root is not None:
+        root_path = Path(allowed_root).resolve()
+        if not model_path.is_relative_to(root_path):
+            raise ValueError(
+                f"Refusing to clear model directory outside allowed root {root_path}: {model_path}"
+            )
+    if not model_path.is_dir():
         return False
     removed = False
     for name in ("best_model.pt", "model_config.json", "val_errors.npy", "val_error_stats.npz"):
         path = os.path.join(model_dir, name)
+        if os.path.islink(path):
+            raise ValueError(f"Refusing to remove symlinked artifact: {path}")
         if os.path.isfile(path):
+            if not Path(path).resolve().is_relative_to(model_path):
+                raise ValueError(f"Refusing to remove artifact outside model directory: {path}")
             os.remove(path)
             removed = True
     from core.registry import REGISTRY_FILENAME, _registry_lock, load_registry
     from core.schema import atomic_write_json
 
     reg_path = os.path.join(model_dir, REGISTRY_FILENAME)
+    if os.path.islink(reg_path):
+        raise ValueError(f"Refusing to modify symlinked registry file: {reg_path}")
     if os.path.isfile(reg_path):
         with _registry_lock(model_dir):
             registry = load_registry(model_dir)

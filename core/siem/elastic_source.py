@@ -4,6 +4,7 @@ from __future__ import annotations  # noqa: I001
 
 import json
 import logging
+import os
 import random
 import sqlite3
 import threading
@@ -50,6 +51,12 @@ class SQLiteCursorStore:
                 " cursor_json TEXT NOT NULL,"
                 " updated_at REAL NOT NULL)"
             )
+        if self.db_path != ":memory:":
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.db_path}{suffix}")
+                if p.exists():
+                    with contextlib.suppress(OSError):
+                        os.chmod(p, 0o600)
 
     def load(self, source_name: str) -> CursorState:
         with self._lock:
@@ -89,6 +96,45 @@ class SQLiteCursorStore:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+
+_DLQ_MAX_PAYLOAD_BYTES = 8192
+_SENSITIVE_KEY_PARTS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+)
+
+
+def _redact_sensitive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if any(part in kl for part in _SENSITIVE_KEY_PARTS):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _redact_sensitive(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_sensitive(x) for x in obj]
+    return obj
+
+
+def _sanitize_dlq_payload(payload: Any, max_bytes: int = _DLQ_MAX_PAYLOAD_BYTES) -> Any:
+    redacted = _redact_sensitive(payload)
+    encoded = json.dumps(redacted, default=str, ensure_ascii=False).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return redacted
+    preview = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return {"_truncated": True, "_original_bytes": len(encoded), "preview": preview}
 
 
 def _is_pit_expired_error(exc: Exception) -> bool:
@@ -366,7 +412,7 @@ class ElasticsearchEventSource:
                     "source_index": hit.get("_index"),
                     "source_doc_id": hit.get("_id"),
                     "error": error,
-                    "raw_payload": hit,
+                    "raw_payload": _sanitize_dlq_payload(hit),
                 }
             )
         except Exception:  # noqa: BLE001

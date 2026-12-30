@@ -475,3 +475,16 @@ def test_state_codec_filters_unexpected_config_keys() -> None:
     restored = load_detector_state(StreamingDetector, _ZLIB_MAGIC + zlib.compress(buf.getvalue()))
     assert restored._event_counter == 1
     assert not hasattr(restored, "unexpected_injected_key")
+
+
+def test_sqlite_state_store_permissions_and_payload_cap(tmp_path: Path) -> None:
+    import stat
+
+    db_path = tmp_path / "priv.db"
+    with SQLiteStateStore(db_path, max_payload_bytes=128) as store:
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        store.save("alice", b"x" * 64)
+        with pytest.raises(ValueError, match="max_payload_bytes"):
+            store.save("alice", b"x" * 256)
+        with pytest.raises(ValueError, match="max_payload_bytes"):
+            store.save_many([("bob", b"y" * 256)])

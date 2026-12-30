@@ -210,3 +210,35 @@ def test_pit_refreshes_after_short_batch_and_deduplicates_boundary_events(tmp_pa
     assert client.pit_counter == 2
     assert client.closed_pits == ["pit-1", "pit-2"]
     src.close()
+
+
+def test_dlq_payload_redacts_secrets_and_caps_size(tmp_path: Path) -> None:
+    import stat
+
+    from core.siem.elastic_source import _sanitize_dlq_payload
+
+    hit = {
+        "_id": "doc-1",
+        "_source": {
+            "user": {"name": "alice", "password": "super-secret-password"},
+            "http": {"headers": {"Authorization": "Bearer tok-123"}},
+            "note": "ok",
+        },
+    }
+    clean = _sanitize_dlq_payload(hit)
+    assert clean["_source"]["user"]["password"] == "[REDACTED]"
+    assert clean["_source"]["http"]["headers"]["Authorization"] == "[REDACTED]"
+    assert clean["_source"]["note"] == "ok"
+
+    huge = {"_id": "doc-2", "_source": {"blob": "A" * 20_000}}
+    capped = _sanitize_dlq_payload(huge, max_bytes=1024)
+    assert capped["_truncated"] is True
+    assert capped["_original_bytes"] > 1024
+    assert len(capped["preview"].encode("utf-8")) <= 1024
+
+    db_path = tmp_path / "cursor_perms.db"
+    store = SQLiteCursorStore(db_path)
+    try:
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    finally:
+        store.close()
