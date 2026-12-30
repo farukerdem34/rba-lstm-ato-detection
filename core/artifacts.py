@@ -121,4 +121,15 @@ def clear_model_artifacts(model_dir: str | None) -> bool:
         if os.path.isfile(path):
             os.remove(path)
             removed = True
+    from core.registry import REGISTRY_FILENAME, _registry_lock, load_registry
+    from core.schema import atomic_write_json
+
+    reg_path = os.path.join(model_dir, REGISTRY_FILENAME)
+    if os.path.isfile(reg_path):
+        with _registry_lock(model_dir):
+            registry = load_registry(model_dir)
+            if registry.get("active_version") is not None:
+                registry["active_version"] = None
+                atomic_write_json(reg_path, registry)
+                removed = True
     return removed

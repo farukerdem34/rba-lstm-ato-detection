@@ -239,3 +239,77 @@ def test_mirror_version_validates_all_files_and_rejects_traversal(tmp_path: Path
     ok, msg = check_version_compatibility(str(model_dir), "../escape", str(tmp_path))
     assert not ok
     assert "Invalid version_id" in msg
+
+
+def test_prune_writes_registry_before_rmtree(
+    processed_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    model_dir = tmp_path / "model"
+    v_ids = [
+        train_model(
+            data_dir=str(processed_dir),
+            output_dir=str(model_dir),
+            hidden_dim=8,
+            num_layers=1,
+            epochs=1,
+            seed=seed,
+            device_arg="cpu",
+        )["version_id"]
+        for seed in (1, 2, 3)
+    ]
+
+    seen_during_rmtree: list[list[str]] = []
+    real_rmtree = shutil.rmtree
+
+    def spy_rmtree(path, *args, **kwargs):
+        reg = load_registry(str(model_dir))
+        seen_during_rmtree.append([v["version_id"] for v in reg["versions"]])
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", spy_rmtree)
+    pruned = prune_versions(str(model_dir), keep_last=1)
+    assert pruned == v_ids[:2]
+    assert len(seen_during_rmtree) == 2
+    for ids_on_disk in seen_during_rmtree:
+        assert ids_on_disk == [v_ids[2]]
+
+
+def test_clear_model_artifacts_resets_active_version(
+    processed_dir: Path, tmp_path: Path
+) -> None:
+    from core.artifacts import clear_model_artifacts
+
+    model_dir = tmp_path / "model"
+    cfg = train_model(
+        data_dir=str(processed_dir),
+        output_dir=str(model_dir),
+        hidden_dim=8,
+        num_layers=1,
+        epochs=1,
+        seed=1,
+        device_arg="cpu",
+    )
+    assert load_registry(str(model_dir))["active_version"] == cfg["version_id"]
+
+    assert clear_model_artifacts(str(model_dir)) is True
+    reg = load_registry(str(model_dir))
+    assert reg["active_version"] is None
+    assert len(reg["versions"]) == 1
+
+
+def test_load_registry_handles_corrupt_json_and_allocate_avoids_collision(
+    tmp_path: Path,
+) -> None:
+    from core.registry import allocate_version_dir
+
+    model_dir = tmp_path / "corrupt"
+    model_dir.mkdir()
+    (model_dir / "registry.json").write_text("{not valid json", encoding="utf-8")
+    assert load_registry(str(model_dir)) == {"active_version": None, "versions": []}
+
+    vid1, vdir1 = allocate_version_dir(str(model_dir))
+    vid2, vdir2 = allocate_version_dir(str(model_dir))
+    assert vid1 != vid2
+    assert os.path.isdir(vdir1) and os.path.isdir(vdir2)

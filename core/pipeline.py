@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
 import polars as pl
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_load_json(path: str) -> dict[str, Any] | None:
+    """Load a JSON object from path, returning None on I/O, parse, or type errors."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning("Corrupt or unreadable JSON at %s (%s).", path, exc)
+        return None
 
 from core.artifacts import (
     DEFAULT_ARTIFACTS_ROOT,
@@ -112,7 +127,11 @@ class PipelineManager:
     def list_datasets(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for ds_id in discover_dataset_ids(self.root_dir):
-            prof = self.load_profile(ds_id)
+            try:
+                prof = self.load_profile(ds_id)
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("Skipping corrupt dataset profile %r (%s).", ds_id, exc)
+                continue
             entities = discover_entity_slugs(ds_id, self.root_dir)
             rows.append(
                 {
@@ -179,7 +198,15 @@ class PipelineManager:
         """Write an in-memory single-entity DataFrame directly into the managed workspace."""
         ws = self.workspace(dataset_id, entity_id)
         os.makedirs(ws.entity_dir, exist_ok=True)
-        df.write_parquet(ws.events_path)
+        fd, tmp_path = tempfile.mkstemp(dir=ws.entity_dir, prefix=".tmp_", suffix=".parquet")
+        os.close(fd)
+        try:
+            df.write_parquet(tmp_path)
+            os.replace(tmp_path, ws.events_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
         return ws
 
     # ------------------------------------------------------------------
@@ -202,25 +229,46 @@ class PipelineManager:
         processed_fresh = False
         data_meta_hash: str | None = None
         if processed_ready:
-            with open(os.path.join(ws.processed_dir, "meta.json"), "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            processed_fresh = meta.get("profile_hash") == expected_profile_hash
-            data_meta_hash = compute_meta_hash(meta)
+            meta = _safe_load_json(os.path.join(ws.processed_dir, "meta.json"))
+            if meta is None:
+                processed_ready = False
+            else:
+                processed_fresh = meta.get("profile_hash") == expected_profile_hash
+                data_meta_hash = compute_meta_hash(meta)
 
         model_fresh = False
-        if model_ready and processed_fresh:
-            with open(os.path.join(ws.model_dir, "model_config.json"), "r", encoding="utf-8") as f:
-                mcfg = json.load(f)
-            model_fresh = (
-                mcfg.get("data_meta_hash") == data_meta_hash
-                and mcfg.get("profile_hash") == expected_profile_hash
-            )
+        active_model_version: str | None = None
+        if model_ready:
+            mcfg = _safe_load_json(os.path.join(ws.model_dir, "model_config.json"))
+            if mcfg is None:
+                model_ready = False
+            else:
+                active_model_version = mcfg.get("version_id")
+                if processed_fresh:
+                    model_fresh = (
+                        mcfg.get("data_meta_hash") == data_meta_hash
+                        and mcfg.get("profile_hash") == expected_profile_hash
+                    )
+
+        eval_fresh = False
+        if eval_ready:
+            eval_meta = _safe_load_json(eval_metrics_path)
+            if eval_meta is None:
+                eval_ready = False
+            else:
+                eval_fresh = (
+                    model_fresh
+                    and eval_meta.get("model_version_id") == active_model_version
+                    and eval_meta.get("data_meta_hash") == data_meta_hash
+                )
 
         siem_fresh = False
         if siem_ready:
-            with open(os.path.join(ws.siem_dir, "siem_meta.json"), "r", encoding="utf-8") as f:
-                smeta = json.load(f)
-            siem_fresh = smeta.get("profile_hash") == expected_profile_hash
+            smeta = _safe_load_json(os.path.join(ws.siem_dir, "siem_meta.json"))
+            if smeta is None:
+                siem_ready = False
+            else:
+                siem_fresh = smeta.get("profile_hash") == expected_profile_hash
 
         return {
             "dataset_id": dataset_id,
@@ -231,7 +279,7 @@ class PipelineManager:
             "extracted": {"ready": extracted_ready, "fresh": extracted_ready},
             "processed": {"ready": processed_ready, "fresh": processed_fresh},
             "model": {"ready": model_ready, "fresh": model_fresh},
-            "eval": {"ready": eval_ready, "fresh": eval_ready and model_fresh},
+            "eval": {"ready": eval_ready, "fresh": eval_fresh},
             "siem": {"ready": siem_ready, "fresh": siem_fresh},
         }
 
@@ -336,6 +384,18 @@ class PipelineManager:
                 k: v.tolist() if hasattr(v, "tolist") else v
                 for k, v in metrics.items()
             }
+            mcfg = results.get("train") or _safe_load_json(
+                os.path.join(ws.model_dir, "model_config.json")
+            )
+            pmeta = results.get("preprocess") or _safe_load_json(
+                os.path.join(ws.processed_dir, "meta.json")
+            )
+            serializable_metrics["model_version_id"] = mcfg.get("version_id") if mcfg else None
+            serializable_metrics["data_meta_hash"] = (
+                compute_meta_hash(pmeta)
+                if pmeta is not None
+                else (mcfg.get("data_meta_hash") if mcfg else None)
+            )
             atomic_write_json(os.path.join(ws.eval_dir, "metrics.json"), serializable_metrics)
             if save_plot:
                 plot_path = os.path.join(ws.eval_dir, "anomaly_scores.png")
