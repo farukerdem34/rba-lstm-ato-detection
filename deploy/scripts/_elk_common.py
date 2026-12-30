@@ -11,6 +11,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -124,8 +125,25 @@ def resolve_connection(args: argparse.Namespace) -> ELKConnection:
         kibana_port = _lookup(None, env_map, "KIBANA_LOCAL_PORT")
         kibana_url = f"http://localhost:{kibana_port}" if kibana_port else "http://localhost:5601"
 
-    api_key = _lookup(getattr(args, "api_key", None), env_map, "RBA_LSTM_ES_API_KEY", "ES_LOCAL_API_KEY")
-    password = _lookup(getattr(args, "password", None), env_map, "RBA_LSTM_ES_PASSWORD", "ES_LOCAL_PASSWORD")
+    cli_password = getattr(args, "password", None)
+    cli_api_key = getattr(args, "api_key", None)
+    if cli_password:
+        warnings.warn(
+            "Passing --password via CLI exposes secrets in process listings/shell history; "
+            "prefer RBA_LSTM_ES_PASSWORD or --env-file.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if cli_api_key:
+        warnings.warn(
+            "Passing --api-key via CLI exposes secrets in process listings/shell history; "
+            "prefer RBA_LSTM_ES_API_KEY or --env-file.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    api_key = _lookup(cli_api_key, env_map, "RBA_LSTM_ES_API_KEY", "ES_LOCAL_API_KEY")
+    password = _lookup(cli_password, env_map, "RBA_LSTM_ES_PASSWORD", "ES_LOCAL_PASSWORD")
     username = _lookup(getattr(args, "username", None), env_map, "RBA_LSTM_ES_USERNAME")
     if password and not username:
         username = "elastic"
@@ -133,6 +151,23 @@ def resolve_connection(args: argparse.Namespace) -> ELKConnection:
     insecure = bool(getattr(args, "insecure", False))
     verify_env = _lookup(None, env_map, "RBA_LSTM_ES_VERIFY_CERTS")
     verify_certs = False if insecure else (verify_env.lower() not in ("0", "false", "no") if verify_env else True)
+    if not verify_certs:
+        warnings.warn(
+            "TLS certificate verification is disabled (verify_certs=False); do not use in production.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if api_key or password:
+        for label, url in (("Elasticsearch", es_url), ("Kibana", kibana_url)):
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+                warnings.warn(
+                    f"Sending credentials over plaintext HTTP to non-localhost {label} host {host!r}; use HTTPS.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     return ELKConnection(
         es_url=es_url.rstrip("/"),

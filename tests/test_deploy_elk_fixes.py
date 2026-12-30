@@ -250,3 +250,30 @@ def test_encode_multipart_file_content_type(tmp_path: Path, filename: str, expec
     body, header = _encode_multipart_file("file", target)
     assert header.startswith("multipart/form-data; boundary=")
     assert f"Content-Type: {expected_type}\r\n".encode("utf-8") in body
+
+
+def test_resolve_connection_warns_on_insecure_cli_secret_and_plaintext_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from _elk_common import resolve_connection
+
+    monkeypatch.delenv("RBA_LSTM_ES_PASSWORD", raising=False)
+    monkeypatch.delenv("RBA_LSTM_ES_API_KEY", raising=False)
+    monkeypatch.delenv("RBA_LSTM_ES_VERIFY_CERTS", raising=False)
+
+    ns = argparse.Namespace(
+        env_file=None,
+        es_url="http://remote-es.example.com:9200",
+        kibana_url=None,
+        username="elastic",
+        password="secret",
+        api_key=None,
+        insecure=True,
+    )
+    with pytest.warns(UserWarning) as record:
+        conn = resolve_connection(ns)
+    assert conn.verify_certs is False
+    msgs = [str(w.message) for w in record]
+    assert any("--password" in m for m in msgs)
+    assert any("verify_certs=False" in m for m in msgs)
+    assert any("plaintext HTTP" in m for m in msgs)
