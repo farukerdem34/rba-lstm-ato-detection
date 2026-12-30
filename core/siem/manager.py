@@ -10,17 +10,23 @@ outside it (after acquiring the victim's own lock so an in-flight event finishes
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from core.siem.detector import StreamingDetector
 from core.siem.drift import PopulationSketchTracker
 from core.siem.schema import EventRecord, SIEMAlert
 from core.siem.state_store import StateStore
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -47,6 +53,8 @@ class DetectorManager:
         enable_population_sketch: bool = True,
         population_spray_threshold: int = 5,
         population_asn_threshold: int = 5,
+        max_evict_gen: int | None = None,
+        population_state_path: str | Path | None = None,
     ) -> None:
         if int(max_active_users) < 1:
             raise ValueError(f"max_active_users must be >= 1, got {max_active_users}")
@@ -60,8 +68,13 @@ class DetectorManager:
         self.state_store = state_store
         # user_id -> Event set once its evicted state is durably saved (evict-vs-reload barrier)
         self._evicting: dict[str, threading.Event] = {}
-        # user_id -> eviction generation; a candidate loaded before a newer eviction is stale and discarded
-        self._evict_gen: dict[str, int] = {}
+        # user_id -> eviction generation; bounded LRU map so churned users don't leak memory
+        self._evict_gen: OrderedDict[str, int] = OrderedDict()
+        self._max_evict_gen = (
+            max(1, int(max_evict_gen))
+            if max_evict_gen is not None
+            else max(64, self.max_active_users * 4)
+        )
 
         self._registry_lock = threading.Lock()
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
@@ -71,7 +84,49 @@ class DetectorManager:
         self.enable_population_sketch = bool(enable_population_sketch)
         self.population_spray_threshold = max(2, int(population_spray_threshold))
         self.population_asn_threshold = max(2, int(population_asn_threshold))
-        self.population_tracker = PopulationSketchTracker() if self.enable_population_sketch else None
+        self._population_state_path: Path | None = self._resolve_population_state_path(population_state_path)
+        self._population_dirty = False
+        self.population_tracker: PopulationSketchTracker | None = (
+            self._load_population_tracker() if self.enable_population_sketch else None
+        )
+
+    def _resolve_population_state_path(self, explicit_path: str | Path | None) -> Path | None:
+        if explicit_path is not None:
+            return Path(explicit_path)
+        db_path = getattr(self.state_store, "db_path", None)
+        if db_path and str(db_path) != ":memory:":
+            return Path(f"{db_path}.population.json")
+        return None
+
+    def _load_population_tracker(self) -> PopulationSketchTracker:
+        path = self._population_state_path
+        if path is not None and path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return PopulationSketchTracker.from_dict(data)
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to load population sketch state from %s; starting fresh", path)
+        return PopulationSketchTracker()
+
+    def flush_population_tracker(self) -> bool:
+        """Atomically persist population sketch summary state alongside the state store."""
+        if self.population_tracker is None or self._population_state_path is None:
+            return False
+        if not self._population_dirty:
+            return False
+        path = self._population_state_path
+        tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.population_tracker.to_dict(), separators=(",", ":"))
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, path)
+            self._population_dirty = False
+            return True
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to persist population sketch state to %s", path)
+            return False
 
     def _default_factory(self, user_id: str) -> StreamingDetector:
         return StreamingDetector.from_cold_start(**self.detector_kwargs)
@@ -133,6 +188,13 @@ class DetectorManager:
             uid, entry = user_id, self._entries.pop(user_id)
         self._evicting.setdefault(uid, threading.Event())
         self._evict_gen[uid] = self._evict_gen.get(uid, 0) + 1
+        self._evict_gen.move_to_end(uid)
+        if len(self._evict_gen) > self._max_evict_gen:
+            for old_uid in list(self._evict_gen):
+                if len(self._evict_gen) <= self._max_evict_gen:
+                    break
+                if old_uid not in self._evicting:
+                    self._evict_gen.pop(old_uid, None)
         return uid, entry
 
     def _finalize_evictions(self, victims: list[tuple[str, _Entry]]) -> None:
@@ -215,38 +277,57 @@ class DetectorManager:
                     login_ok = event.fields.get("Login Successful", True)
                     failed = not bool(login_ok) if isinstance(login_ok, bool) else str(login_ok).lower() in ("false", "0", "no")
                 self.population_tracker.update(ip=ip_str, asn=asn_str, user_id=user_id, failed=failed, timestamp_sec=ts_sec)
+                self._population_dirty = True
             with self._registry_lock:
                 self._total_events += 1
             return alert
 
+    def configure_all(self, **kwargs: Any) -> int:
+        """Thread-safely update default detector kwargs and reconfigure all active detectors."""
+        with self._registry_lock:
+            self.detector_kwargs.update(kwargs)
+            entries = list(self._entries.values())
+        updated = 0
+        for entry in entries:
+            with entry.lock:
+                if entry.evicted:
+                    continue
+                entry.detector.configure(**kwargs)
+                updated += 1
+        return updated
+
     def record_feedback(self, user_id: str, event_index: int, tag: str) -> dict[str, Any]:
         uid = str(user_id)
-        with self._registry_lock:
-            entry = self._entries.get(uid)
-            pending = self._evicting.get(uid)
-        if entry is None:
-            if self.state_store is None:
-                raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
-            if pending is not None:
-                # Wait for in-flight eviction to finish before checking/reloading from SQLite.
-                pending.wait()
+        for _ in range(5):
             with self._registry_lock:
                 entry = self._entries.get(uid)
+                pending = self._evicting.get(uid)
             if entry is None:
-                payload = self.state_store.load(uid)
-                if payload is None:
+                if self.state_store is None:
                     raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
-                entry = self._acquire_entry(uid, preloaded_payload=payload)
-        with entry.lock:
-            if entry.evicted:
-                raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
-            result = entry.detector.record_feedback(event_index, tag)
-            if self.state_store is not None:
-                self.state_store.save(uid, entry.detector.save_state())
-                entry.dirty = False
-            else:
-                entry.dirty = True
-            return result
+                if pending is not None:
+                    # Wait for in-flight eviction to finish before checking/reloading from SQLite.
+                    pending.wait()
+                with self._registry_lock:
+                    entry = self._entries.get(uid)
+                if entry is None:
+                    payload = self.state_store.load(uid)
+                    if payload is None:
+                        raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
+                    entry = self._acquire_entry(uid, preloaded_payload=payload)
+            with entry.lock:
+                if entry.evicted:
+                    if self.state_store is None:
+                        raise KeyError(f"Unknown or evicted user_id {user_id!r}.")
+                    continue
+                result = entry.detector.record_feedback(event_index, tag)
+                if self.state_store is not None:
+                    self.state_store.save(uid, entry.detector.save_state())
+                    entry.dirty = False
+                else:
+                    entry.dirty = True
+                return result
+        raise KeyError(f"Unknown or evicted user_id {user_id!r} (eviction race retry limit exceeded).")
 
     def get_detector(self, user_id: str) -> StreamingDetector | None:
         with self._registry_lock:
@@ -314,6 +395,7 @@ class DetectorManager:
                         with e.lock:
                             e.dirty = True
                     raise
+            self.flush_population_tracker()
             return total_written
         written = 0
         for uid, entry in snapshot:
@@ -322,6 +404,7 @@ class DetectorManager:
                     continue
             if self.flush_user(uid):
                 written += 1
+        self.flush_population_tracker()
         return written
 
     def prune_idle(self, now: datetime | None = None) -> list[str]:
@@ -332,14 +415,30 @@ class DetectorManager:
         """
         if self.idle_ttl_sec is None:
             return []
+        with self._registry_lock:
+            snapshot = list(self._entries.items())
+        # Read each entry's last_seen under its own lock (never nesting under _registry_lock).
+        timestamps: list[tuple[str, _Entry, datetime]] = []
+        for uid, entry in snapshot:
+            with entry.lock:
+                if entry.evicted or entry.last_seen is None:
+                    continue
+                timestamps.append((uid, entry, entry.last_seen))
+        if not timestamps:
+            return []
+        ref = now if now is not None else max(ts for _, _, ts in timestamps)
+        candidates = [
+            (uid, entry)
+            for uid, entry, ts in timestamps
+            if (ref - ts).total_seconds() > self.idle_ttl_sec
+        ]
+        if not candidates:
+            return []
         victims: list[tuple[str, _Entry]] = []
         with self._registry_lock:
-            seen = [e.last_seen for e in self._entries.values() if e.last_seen is not None]
-            ref = now if now is not None else (max(seen) if seen else None)
-            if ref is None:
-                return []
-            for uid, entry in list(self._entries.items()):
-                if entry.last_seen is not None and (ref - entry.last_seen).total_seconds() > self.idle_ttl_sec:
+            for uid, entry in candidates:
+                cur = self._entries.get(uid)
+                if cur is entry:
                     victims.append(self._pop_for_eviction_locked(uid))
             self._evictions_ttl += len(victims)
         self._finalize_evictions(victims)

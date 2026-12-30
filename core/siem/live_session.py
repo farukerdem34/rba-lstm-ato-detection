@@ -431,52 +431,69 @@ class LiveElasticSession:
         if reset_state and config.state.db_path != ":memory:":
             _remove_sqlite_files(config.state.db_path)
 
-        if client is not None:
-            self._client = client
-            self._owns_client = False
-        else:
-            self._client = build_elasticsearch_client(config.elastic)
-            self._owns_client = True
+        self.cursor_store: SQLiteCursorStore | None = None
+        self.state_store: SQLiteStateStore | None = None
+        self.source: ElasticsearchEventSource | None = None
+        self.es_sink: ElasticsearchAlertSink | None = None
+        self._client: Any | None = None
+        self._owns_client = False
 
-        self.cursor_store = SQLiteCursorStore(config.state.db_path)
-        self.state_store = SQLiteStateStore(config.state.db_path)
+        try:
+            if client is not None:
+                self._client = client
+                self._owns_client = False
+            else:
+                self._client = build_elasticsearch_client(config.elastic)
+                self._owns_client = True
 
-        query_filter = (
-            [{"term": {"event.category": "authentication"}}]
-            if self.filter_auth_category
-            else []
-        )
-        self.source = ElasticsearchEventSource(
-            index=config.elastic.source_index,
-            client=self._client,
-            batch_size=config.elastic.batch_size,
-            pit_keep_alive=config.elastic.pit_keep_alive,
-            query_filter=query_filter,
-            cursor_store=self.cursor_store,
-            auto_commit=False,
-        )
-        self.es_sink = ElasticsearchAlertSink(
-            index=config.elastic.alert_index,
-            client=self._client,
-            profile=self.profile,
-            min_tier=config.elastic.min_alert_tier,
-            batch_size=config.elastic.batch_size,
-            enable_bucket_rollup=self.enable_bucket_rollup,
-        )
-        self.mem_sink = InMemorySink(max_events=max_memory_events)
-        self.composite_sink = CompositeAlertSink([self.es_sink, self.mem_sink])
+            self.cursor_store = SQLiteCursorStore(config.state.db_path)
+            self.state_store = SQLiteStateStore(config.state.db_path)
 
-        if ensure_template:
-            self.es_sink.ensure_ilm_policy()
-            self.es_sink.ensure_index_template()
+            query_filter = (
+                [{"term": {"event.category": "authentication"}}]
+                if self.filter_auth_category
+                else []
+            )
+            self.source = ElasticsearchEventSource(
+                index=config.elastic.source_index,
+                client=self._client,
+                batch_size=config.elastic.batch_size,
+                pit_keep_alive=config.elastic.pit_keep_alive,
+                query_filter=query_filter,
+                cursor_store=self.cursor_store,
+                auto_commit=False,
+            )
+            self.es_sink = ElasticsearchAlertSink(
+                index=config.elastic.alert_index,
+                client=self._client,
+                profile=self.profile,
+                min_tier=config.elastic.min_alert_tier,
+                batch_size=config.elastic.batch_size,
+                enable_bucket_rollup=self.enable_bucket_rollup,
+            )
+            self.mem_sink = InMemorySink(max_events=max_memory_events)
+            self.composite_sink = CompositeAlertSink([self.es_sink, self.mem_sink])
 
-        self.worker = SIEMWorker(
-            config,
-            source=self.source,
-            sink=self.composite_sink,
-            state_store=self.state_store,
-            profile=self.profile,
-        )
+            if ensure_template:
+                self.es_sink.ensure_ilm_policy()
+                self.es_sink.ensure_index_template()
+
+            self.worker = SIEMWorker(
+                config,
+                source=self.source,
+                sink=self.composite_sink,
+                state_store=self.state_store,
+                profile=self.profile,
+            )
+        except Exception:
+            for obj in (self.es_sink, self.source, self.cursor_store, self.state_store):
+                if obj is not None and hasattr(obj, "close"):
+                    with contextlib.suppress(Exception):
+                        obj.close()
+            if self._owns_client and self._client is not None and hasattr(self._client, "close"):
+                with contextlib.suppress(Exception):
+                    self._client.close()
+            raise
 
     def poll_once(self) -> dict[str, Any]:
         """Run one poll-score-index cycle, capturing ES errors instead of crashing the UI."""
@@ -502,24 +519,12 @@ class LiveElasticSession:
         adaptive_threshold: bool,
     ) -> None:
         """Update detector kwargs for new users and live-configure all active user detectors."""
-        mgr = self.worker.manager
-        mgr.detector_kwargs.update(
-            {
-                "sigma": float(sigma),
-                "scoring_mode": str(scoring_mode),
-                "enable_rule_escalation": bool(enable_rule_escalation),
-                "adaptive_threshold": bool(adaptive_threshold),
-            }
+        self.worker.manager.configure_all(
+            sigma=float(sigma),
+            scoring_mode=str(scoring_mode),
+            enable_rule_escalation=bool(enable_rule_escalation),
+            adaptive_threshold=bool(adaptive_threshold),
         )
-        for uid in self.active_users():
-            det = mgr.get_detector(uid)
-            if det is not None:
-                det.configure(
-                    sigma=float(sigma),
-                    scoring_mode=str(scoring_mode),
-                    enable_rule_escalation=bool(enable_rule_escalation),
-                    adaptive_threshold=bool(adaptive_threshold),
-                )
 
     def inject_events_to_source(
         self,

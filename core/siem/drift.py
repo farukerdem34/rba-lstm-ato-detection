@@ -431,6 +431,30 @@ class _CountMinSketch:
     def query(self, key: str) -> int:
         return min(self.tables[r][self._hash(key, r)] for r in range(self.depth))
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "depth": self.depth,
+            "width": self.width,
+            "decay_interval": self.decay_interval,
+            "updates": self._updates,
+            "tables": [list(row) for row in self.tables],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _CountMinSketch:
+        depth = int(data.get("depth", 4))
+        width = int(data.get("width", 2048))
+        decay_interval = int(data.get("decay_interval", 50_000))
+        obj = cls(depth=depth, width=width, decay_interval=decay_interval)
+        obj._updates = int(data.get("updates", 0))
+        raw_tables = data.get("tables")
+        if isinstance(raw_tables, list) and len(raw_tables) == depth:
+            obj.tables = [
+                [int(v) for v in row[:width]] + [0] * max(0, width - len(row))
+                for row in raw_tables
+            ]
+        return obj
+
 
 class PopulationSketchTracker:
     """Fixed-memory population tracker for IP password-spraying and org-wide ASN shifts.
@@ -537,3 +561,47 @@ class PopulationSketchTracker:
             if asn:
                 self._asn_cms.add(asn)
                 self._add_distinct(self._asn_users, asn, uid, now_sec)
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "cms_depth": self.cms_depth,
+                "cms_width": self.cms_width,
+                "decay_interval": self.decay_interval,
+                "max_tracked_keys": self.max_tracked_keys,
+                "max_users_per_key": self.max_users_per_key,
+                "window_sec": self.window_sec,
+                "ip_cms": self._ip_cms.to_dict(),
+                "asn_cms": self._asn_cms.to_dict(),
+                "ip_users": {k: dict(v) for k, v in self._ip_users.items()},
+                "ip_failed_users": {k: dict(v) for k, v in self._ip_failed_users.items()},
+                "asn_users": {k: dict(v) for k, v in self._asn_users.items()},
+            }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PopulationSketchTracker:
+        obj = cls(
+            cms_depth=int(data.get("cms_depth", 4)),
+            cms_width=int(data.get("cms_width", 2048)),
+            decay_interval=int(data.get("decay_interval", 50_000)),
+            max_tracked_keys=int(data.get("max_tracked_keys", 4096)),
+            max_users_per_key=int(data.get("max_users_per_key", 256)),
+            window_sec=float(data.get("window_sec", 3600.0)),
+        )
+        if isinstance(data.get("ip_cms"), dict):
+            obj._ip_cms = _CountMinSketch.from_dict(data["ip_cms"])
+        if isinstance(data.get("asn_cms"), dict):
+            obj._asn_cms = _CountMinSketch.from_dict(data["asn_cms"])
+        for field_name, attr in (
+            ("ip_users", "_ip_users"),
+            ("ip_failed_users", "_ip_failed_users"),
+            ("asn_users", "_asn_users"),
+        ):
+            raw = data.get(field_name)
+            if isinstance(raw, dict):
+                store: OrderedDict[str, dict[str, float]] = OrderedDict()
+                for k, users in raw.items():
+                    if isinstance(users, dict):
+                        store[str(k)] = {str(u): float(ts) for u, ts in users.items()}
+                setattr(obj, attr, store)
+        return obj

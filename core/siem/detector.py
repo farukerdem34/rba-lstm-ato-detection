@@ -818,9 +818,31 @@ class StreamingDetector:
         self._adaptive_mse_ids = restored._adaptive_mse_ids
         self._adaptive_maha_buffer = restored._adaptive_maha_buffer
         self._adaptive_maha_ids = restored._adaptive_maha_ids
+        self._calibrated_mse_errors = restored._calibrated_mse_errors.copy()
+        self._calibrated_maha_errors = restored._calibrated_maha_errors.copy()
         self._res_buffer = restored._res_buffer
         self._res_ids = restored._res_ids
+        self._maha_mu = None if restored._maha_mu is None else restored._maha_mu.copy()
+        self._maha_precision = (
+            None if restored._maha_precision is None else restored._maha_precision.copy()
+        )
         self._replay_windows = restored._replay_windows
+        if restored._anchor_windows:
+            self._anchor_windows = list(restored._anchor_windows)
+        self._slow_weights = (
+            None
+            if restored._slow_weights is None
+            else {k: v.detach().clone() for k, v in restored._slow_weights.items()}
+        )
+        self._drift_ewma = restored._drift_ewma
+        self._drift_ewma_var = restored._drift_ewma_var
+        self._drift_detected_count = restored._drift_detected_count
+        self._window_num = restored._window_num
+        self._window_cat = restored._window_cat
+        self._window_ids = restored._window_ids
+        self.feature_state = restored.feature_state
+        self._last_timestamp = restored._last_timestamp
+        self._last_baseline_fields = restored._last_baseline_fields
         self._cp_snapshot_bytes = None
         self._change_point.consume_snapshot()
         self._in_drift_recovery = 0
