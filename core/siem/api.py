@@ -10,18 +10,26 @@ from core.siem.worker import SIEMWorker
 logger = logging.getLogger(__name__)
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def create_app(worker: SIEMWorker) -> Any:
     """Build the FastAPI application (lazy-imports fastapi/pydantic)."""
+    if worker.config.api.host not in _LOOPBACK_HOSTS and not worker.config.api.token:
+        raise ValueError(
+            "Refusing to create API app on non-loopback host without RBA_LSTM_API_TOKEN / api.token."
+        )
+
     from fastapi import FastAPI, Header, HTTPException
     from fastapi.responses import JSONResponse, PlainTextResponse
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
 
     class FeedbackRequest(BaseModel):
-        user_id: str
-        event_index: int
-        tag: str
-        analyst_id: str | None = None
-        reason: str | None = None
+        user_id: str = Field(..., min_length=1, max_length=256)
+        event_index: int = Field(..., ge=0)
+        tag: str = Field(..., min_length=1, max_length=64)
+        analyst_id: str | None = Field(default=None, max_length=256)
+        reason: str | None = Field(default=None, max_length=1024)
 
     def _require_bearer_token(authorization: str | None) -> None:
         expected_token = worker.config.api.token
@@ -64,7 +72,10 @@ def create_app(worker: SIEMWorker) -> Any:
         try:
             result = worker.submit_feedback(body.user_id, body.event_index, body.tag)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=404,
+                detail="Event not found for the specified user and index.",
+            ) from exc
         logger.info(
             "analyst_feedback_recorded",
             extra={

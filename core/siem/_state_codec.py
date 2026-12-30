@@ -19,6 +19,7 @@ from core.siem.drift import MultiEventPersistenceTracker, UndoableChangePointDet
 
 STATE_SCHEMA_VERSION = 1
 _ZLIB_MAGIC = b"RBZ1"
+DEFAULT_MAX_STATE_BYTES = 64 * 1024 * 1024  # 64 MiB uncompressed state cap
 _CONFIG_KEYS = (
     "hidden_dim", "num_layers", "dropout", "rnn_type", "lr", "seed", "sigma", "scoring_mode",
     "decision_mode", "enable_rule_escalation", "adaptive_threshold", "adaptive_window",
@@ -95,12 +96,29 @@ def _collect_missing_rows(
             row_cat[key] = cat_seq[offset + j]
 
 
+def _bounded_zlib_decompress(data: bytes, max_bytes: int) -> bytes:
+    if max_bytes <= 0:
+        raise ValueError("max_decompressed_bytes must be positive.")
+    decomp = zlib.decompressobj()
+    out = decomp.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise ValueError(f"Decompressed detector state exceeds maximum allowed size ({max_bytes} bytes).")
+    tail = decomp.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError(f"Decompressed detector state exceeds maximum allowed size ({max_bytes} bytes).")
+    if not decomp.eof:
+        raise ValueError("Truncated zlib stream in detector state payload.")
+    return out + tail
+
+
 def _reconstruct_window(
     wids: Any,
     row_num: dict[int, np.ndarray],
     row_cat: dict[int, np.ndarray],
     seq_len: int,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if not wids:
+        raise ValueError("Cannot reconstruct window from empty window_ids.")
     w_nums = [row_num[int(w)] for w in wids]
     w_cats = [row_cat[int(w)] for w in wids]
     if len(w_nums) < seq_len:
@@ -244,11 +262,20 @@ def save_detector_state(det: Any, *, include_history: bool = True) -> bytes:
     return _ZLIB_MAGIC + zlib.compress(buf.getvalue(), level=1)
 
 
-def load_detector_state(cls: type[Any], payload: bytes) -> Any:
+def load_detector_state(
+    cls: type[Any],
+    payload: bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_STATE_BYTES,
+) -> Any:
     """Restore a StreamingDetector from :func:`save_detector_state` bytes (``weights_only=True``)."""
     try:
         if payload.startswith(_ZLIB_MAGIC):
-            payload = zlib.decompress(payload[len(_ZLIB_MAGIC) :])
+            payload = _bounded_zlib_decompress(payload[len(_ZLIB_MAGIC) :], max_decompressed_bytes)
+        elif len(payload) > max_decompressed_bytes:
+            raise ValueError(
+                f"Detector state payload exceeds maximum allowed size ({max_decompressed_bytes} bytes)."
+            )
         env = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ValueError(f"Invalid detector state payload: {exc}") from exc
@@ -261,8 +288,20 @@ def load_detector_state(cls: type[Any], payload: bytes) -> Any:
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Malformed detector state payload: {exc}") from exc
 
+    try:
+        return _restore_detector_from_state(cls, state, tens)
+    except ValueError:
+        raise
+    except (KeyError, TypeError, RuntimeError, IndexError) as exc:
+        raise ValueError(f"Failed to restore detector state: {exc}") from exc
+
+
+def _restore_detector_from_state(cls: type[Any], state: dict[str, Any], tens: dict[str, Any]) -> Any:
     meta = state["meta"]
-    cfg = state["config"]
+    raw_cfg = state["config"]
+    if not isinstance(raw_cfg, dict):
+        raise ValueError("Detector state config must be a dict.")
+    cfg = {k: v for k, v in raw_cfg.items() if k in _CONFIG_KEYS}
     profile = DatasetProfile.from_dict(meta["profile"])
     if state["initialized"]:
         det = cls(meta, profile=profile, **cfg)
