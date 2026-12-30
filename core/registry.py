@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 from core.schema import atomic_write_json
 
+logger = logging.getLogger(__name__)
+
 REGISTRY_FILENAME = "registry.json"
+REGISTRY_LOCK_FILENAME = ".registry.lock"
 VERSIONS_DIRNAME = "versions"
 REQUIRED_ARTIFACT_FILES = ("best_model.pt", "val_errors.npy", "model_config.json")
 OPTIONAL_ARTIFACT_FILES = ("val_error_stats.npz",)
@@ -43,6 +51,19 @@ def _versions_root(model_dir: str) -> str:
     return os.path.join(model_dir, VERSIONS_DIRNAME)
 
 
+@contextmanager
+def _registry_lock(model_dir: str) -> Iterator[None]:
+    """Serialize registry mutations using an advisory flock file."""
+    os.makedirs(model_dir, exist_ok=True)
+    lock_path = os.path.join(model_dir, REGISTRY_LOCK_FILENAME)
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_copy_file(src: str, dst: str) -> None:
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
@@ -50,6 +71,8 @@ def _atomic_copy_file(src: str, dst: str) -> None:
     os.close(fd)
     try:
         shutil.copy2(src, tmp_path)
+        with open(tmp_path, "rb+") as f:
+            os.fsync(f.fileno())
         os.replace(tmp_path, dst)
     except Exception:
         if os.path.exists(tmp_path):
@@ -76,12 +99,18 @@ def _mirror_version_to_root(model_dir: str, version_dir: str) -> None:
 
 
 def load_registry(model_dir: str) -> dict[str, Any]:
-    """Load registry.json from model_dir, returning an empty registry if absent."""
+    """Load registry.json from model_dir, returning an empty registry if absent or corrupt."""
     path = _registry_path(model_dir)
     if not os.path.exists(path):
         return {"active_version": None, "versions": []}
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("registry.json root must be a JSON object")
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning("Corrupt registry at %s (%s); treating as empty.", path, exc)
+        return {"active_version": None, "versions": []}
     return {
         "active_version": data.get("active_version"),
         "versions": list(data.get("versions", [])),
@@ -134,18 +163,24 @@ def _snapshot_legacy_if_needed(model_dir: str, registry: dict[str, Any]) -> None
 
 def allocate_version_dir(model_dir: str) -> tuple[str, str]:
     """Allocate a new immutable version ID and directory (migrating legacy root if present)."""
-    os.makedirs(model_dir, exist_ok=True)
-    registry = load_registry(model_dir)
-    _snapshot_legacy_if_needed(model_dir, registry)
-    if registry["versions"] and not os.path.exists(_registry_path(model_dir)):
-        atomic_write_json(_registry_path(model_dir), registry)
+    with _registry_lock(model_dir):
+        registry = load_registry(model_dir)
+        _snapshot_legacy_if_needed(model_dir, registry)
+        if registry["versions"] and not os.path.exists(_registry_path(model_dir)):
+            atomic_write_json(_registry_path(model_dir), registry)
 
-    seq = _next_version_seq(registry)
-    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    version_id = f"v{seq:04d}_{stamp}"
-    version_dir = os.path.join(_versions_root(model_dir), version_id)
-    os.makedirs(version_dir, exist_ok=True)
-    return version_id, version_dir
+        seq = _next_version_seq(registry)
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        versions_root = _versions_root(model_dir)
+        os.makedirs(versions_root, exist_ok=True)
+        version_id = f"v{seq:04d}_{stamp}"
+        while True:
+            version_dir = os.path.join(versions_root, version_id)
+            try:
+                os.makedirs(version_dir, exist_ok=False)
+                return version_id, version_dir
+            except FileExistsError:
+                version_id = f"v{seq:04d}_{stamp}_{uuid.uuid4().hex[:6]}"
 
 
 def commit_version(
@@ -157,29 +192,30 @@ def commit_version(
     note: str | None = None,
 ) -> dict[str, Any]:
     """Register an immutable version directory and atomically promote it as active."""
-    version_dir = os.path.join(_versions_root(model_dir), version_id)
-    _mirror_version_to_root(model_dir, version_dir)
+    with _registry_lock(model_dir):
+        version_dir = os.path.join(_versions_root(model_dir), version_id)
+        _mirror_version_to_root(model_dir, version_dir)
 
-    registry = load_registry(model_dir)
-    entry = {
-        "version_id": version_id,
-        "created_at": datetime.now(UTC).isoformat(),
-        "best_val_loss": train_config.get("best_val_loss"),
-        "best_epoch": train_config.get("best_epoch"),
-        "rnn_type": train_config.get("rnn_type"),
-        "hidden_dim": train_config.get("hidden_dim"),
-        "num_layers": train_config.get("num_layers"),
-        "seq_len": train_config.get("seq_len"),
-        "data_meta_hash": data_meta_hash or train_config.get("data_meta_hash"),
-        "note": note or "",
-    }
-    registry["versions"] = [
-        v for v in registry["versions"] if v.get("version_id") != version_id
-    ]
-    registry["versions"].append(entry)
-    registry["active_version"] = version_id
-    atomic_write_json(_registry_path(model_dir), registry)
-    return entry
+        registry = load_registry(model_dir)
+        entry = {
+            "version_id": version_id,
+            "created_at": datetime.now(UTC).isoformat(),
+            "best_val_loss": train_config.get("best_val_loss"),
+            "best_epoch": train_config.get("best_epoch"),
+            "rnn_type": train_config.get("rnn_type"),
+            "hidden_dim": train_config.get("hidden_dim"),
+            "num_layers": train_config.get("num_layers"),
+            "seq_len": train_config.get("seq_len"),
+            "data_meta_hash": data_meta_hash or train_config.get("data_meta_hash"),
+            "note": note or "",
+        }
+        registry["versions"] = [
+            v for v in registry["versions"] if v.get("version_id") != version_id
+        ]
+        registry["versions"].append(entry)
+        registry["active_version"] = version_id
+        atomic_write_json(_registry_path(model_dir), registry)
+        return entry
 
 
 def list_versions(model_dir: str) -> list[dict[str, Any]]:
@@ -245,37 +281,38 @@ def rollback_model(
     force: bool = False,
 ) -> dict[str, Any]:
     """Activate a target version (or the previous version when version_id is None)."""
-    registry = load_registry(model_dir)
-    versions = registry.get("versions", [])
-    if not versions:
-        raise ValueError(f"No registered model versions in {model_dir}.")
+    with _registry_lock(model_dir):
+        registry = load_registry(model_dir)
+        versions = registry.get("versions", [])
+        if not versions:
+            raise ValueError(f"No registered model versions in {model_dir}.")
 
-    active = registry.get("active_version")
-    if version_id is None:
-        candidates = [v for v in versions if v.get("version_id") != active]
-        if not candidates:
-            raise ValueError("No previous model version available to roll back to.")
-        target = candidates[-1]
-        version_id = str(target["version_id"])
-    else:
-        matches = [v for v in versions if v.get("version_id") == version_id]
-        if not matches:
-            raise ValueError(f"Model version '{version_id}' not found in {model_dir}.")
-        target = matches[0]
+        active = registry.get("active_version")
+        if version_id is None:
+            candidates = [v for v in versions if v.get("version_id") != active]
+            if not candidates:
+                raise ValueError("No previous model version available to roll back to.")
+            target = candidates[-1]
+            version_id = str(target["version_id"])
+        else:
+            matches = [v for v in versions if v.get("version_id") == version_id]
+            if not matches:
+                raise ValueError(f"Model version '{version_id}' not found in {model_dir}.")
+            target = matches[0]
 
-    if data_dir is not None and not force:
-        ok, reason = check_version_compatibility(model_dir, version_id, data_dir)
-        if not ok:
-            raise VersionCompatibilityError(reason)
+        if data_dir is not None and not force:
+            ok, reason = check_version_compatibility(model_dir, version_id, data_dir)
+            if not ok:
+                raise VersionCompatibilityError(reason)
 
-    version_dir = os.path.join(_versions_root(model_dir), version_id)
-    _mirror_version_to_root(model_dir, version_dir)
+        version_dir = os.path.join(_versions_root(model_dir), version_id)
+        _mirror_version_to_root(model_dir, version_dir)
 
-    registry["active_version"] = version_id
-    atomic_write_json(_registry_path(model_dir), registry)
-    result = dict(target)
-    result["is_active"] = True
-    return result
+        registry["active_version"] = version_id
+        atomic_write_json(_registry_path(model_dir), registry)
+        result = dict(target)
+        result["is_active"] = True
+        return result
 
 
 def prune_versions(model_dir: str, keep_last: int = 5) -> list[str]:
@@ -283,28 +320,32 @@ def prune_versions(model_dir: str, keep_last: int = 5) -> list[str]:
     if keep_last < 1:
         raise ValueError("keep_last must be >= 1.")
 
-    registry = load_registry(model_dir)
-    versions = registry.get("versions", [])
-    if len(versions) <= keep_last:
-        return []
+    with _registry_lock(model_dir):
+        registry = load_registry(model_dir)
+        versions = registry.get("versions", [])
+        if len(versions) <= keep_last:
+            return []
 
-    active = registry.get("active_version")
-    keep_ids = {v["version_id"] for v in versions[-keep_last:]}
-    if active is not None:
-        keep_ids.add(active)
+        active = registry.get("active_version")
+        keep_ids = {v["version_id"] for v in versions[-keep_last:]}
+        if active is not None:
+            keep_ids.add(active)
 
-    pruned: list[str] = []
-    remaining: list[dict[str, Any]] = []
-    for entry in versions:
-        vid = str(entry["version_id"])
-        if vid in keep_ids:
-            remaining.append(entry)
-        else:
+        pruned: list[str] = []
+        remaining: list[dict[str, Any]] = []
+        for entry in versions:
+            vid = str(entry["version_id"])
+            if vid in keep_ids:
+                remaining.append(entry)
+            else:
+                pruned.append(vid)
+
+        # Persist registry before deleting directories so a crash never leaves dangling refs.
+        registry["versions"] = remaining
+        atomic_write_json(_registry_path(model_dir), registry)
+
+        for vid in pruned:
             vdir = os.path.join(_versions_root(model_dir), vid)
             if os.path.isdir(vdir):
                 shutil.rmtree(vdir)
-            pruned.append(vid)
-
-    registry["versions"] = remaining
-    atomic_write_json(_registry_path(model_dir), registry)
-    return pruned
+        return pruned
