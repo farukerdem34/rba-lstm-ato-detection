@@ -425,3 +425,66 @@ def test_legacy_v1_state_payload_backward_compatibility() -> None:
     for idx in det._event_record_order:
         assert np.array_equal(det._event_records[idx]["num_seq"], reloaded._event_records[idx]["num_seq"])
         assert np.array_equal(det._event_records[idx]["cat_seq"], reloaded._event_records[idx]["cat_seq"])
+
+
+def test_state_codec_rejects_zip_bomb_and_truncated_rbz1() -> None:
+    import zlib
+
+    from core.siem._state_codec import _ZLIB_MAGIC, _reconstruct_window, load_detector_state
+
+    # Zip-bomb: 2 MiB of zeros compresses to ~2 KiB, far exceeding a 64 KiB cap.
+    bomb = _ZLIB_MAGIC + zlib.compress(b"\x00" * (2 * 1024 * 1024), level=9)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        load_detector_state(StreamingDetector, bomb, max_decompressed_bytes=64 * 1024)
+
+    # Truncated zlib stream
+    full = zlib.compress(b"x" * 1000, level=1)
+    truncated = _ZLIB_MAGIC + full[:-4]
+    with pytest.raises(ValueError, match="Truncated zlib"):
+        load_detector_state(StreamingDetector, truncated, max_decompressed_bytes=64 * 1024)
+
+    # Oversized uncompressed payload
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        load_detector_state(StreamingDetector, b"A" * 2048, max_decompressed_bytes=1024)
+
+    # Empty window_ids raises ValueError instead of IndexError
+    with pytest.raises(ValueError, match="empty window_ids"):
+        _reconstruct_window([], {}, {}, 4)
+
+
+def test_state_codec_filters_unexpected_config_keys() -> None:
+    import io
+    import json
+    import zlib
+
+    from core.siem._state_codec import _ZLIB_MAGIC, load_detector_state
+
+    det = StreamingDetector.from_cold_start(
+        profile=rba_dataset_profile(), seq_len=4, warmup_events=6, hidden_dim=8, num_layers=1
+    )
+    det.score_event(_ev("cfg", 0))
+    raw = det.save_state()
+    if raw.startswith(_ZLIB_MAGIC):
+        raw = zlib.decompress(raw[len(_ZLIB_MAGIC) :])
+    env = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    state = json.loads(env["state_json"])
+    state["config"]["unexpected_injected_key"] = "boom"
+    env["state_json"] = json.dumps(state)
+    buf = io.BytesIO()
+    torch.save(env, buf, _use_new_zipfile_serialization=True)
+    restored = load_detector_state(StreamingDetector, _ZLIB_MAGIC + zlib.compress(buf.getvalue()))
+    assert restored._event_counter == 1
+    assert not hasattr(restored, "unexpected_injected_key")
+
+
+def test_sqlite_state_store_permissions_and_payload_cap(tmp_path: Path) -> None:
+    import stat
+
+    db_path = tmp_path / "priv.db"
+    with SQLiteStateStore(db_path, max_payload_bytes=128) as store:
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        store.save("alice", b"x" * 64)
+        with pytest.raises(ValueError, match="max_payload_bytes"):
+            store.save("alice", b"x" * 256)
+        with pytest.raises(ValueError, match="max_payload_bytes"):
+            store.save_many([("bob", b"y" * 256)])

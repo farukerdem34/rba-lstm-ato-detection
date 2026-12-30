@@ -266,3 +266,53 @@ def test_worker_run_forever_updates_running_under_metrics_lock(tmp_path) -> None
     finally:
         t.join(timeout=5.0)
     assert worker.health_snapshot()["running"] is False
+
+
+def test_create_app_fails_closed_on_non_loopback_without_token(tmp_path) -> None:
+    import pytest
+
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "failclosed.db"), "max_active_users": 5},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+            "api": {"host": "0.0.0.0", "token": ""},
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    try:
+        with pytest.raises(ValueError, match="non-loopback"):
+            create_app(worker)
+    finally:
+        worker.shutdown()
+
+
+def test_feedback_bounds_and_generic_404(tmp_path) -> None:
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "bounds.db"), "max_active_users": 5},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    try:
+        app = create_app(worker)
+        # Empty user_id rejected
+        st, _ = _asgi_call(app, "POST", "/feedback", {"user_id": "", "event_index": 0, "tag": "false_positive"})
+        assert st == 422
+        # Negative event_index rejected
+        st, _ = _asgi_call(app, "POST", "/feedback", {"user_id": "alice", "event_index": -1, "tag": "false_positive"})
+        assert st == 422
+        # Overlong reason rejected
+        st, _ = _asgi_call(
+            app,
+            "POST",
+            "/feedback",
+            {"user_id": "alice", "event_index": 0, "tag": "false_positive", "reason": "x" * 1025},
+        )
+        assert st == 422
+        # 404 does not leak raw KeyError text (user_id / event_index)
+        st, body = _asgi_call(app, "POST", "/feedback", {"user_id": "secret_user", "event_index": 42, "tag": "false_positive"})
+        assert st == 404
+        assert "secret_user" not in body
+    finally:
+        worker.shutdown()

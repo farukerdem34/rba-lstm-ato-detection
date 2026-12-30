@@ -36,10 +36,26 @@ def _temp_sys_path(path: Path) -> Iterator[None]:
 def test_worker_yaml_and_docker_compose_parse() -> None:
     cfg = WorkerConfig.from_file(ROOT / "deploy" / "worker.yaml")
     assert cfg.elastic.alert_index == "rba-lstm-alerts"
+    assert cfg.elastic.min_alert_tier == "MFA"
+    assert cfg.logging.format == "json"
     assert cfg.api.port == 8080
 
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text("utf-8"))
     assert set(compose["services"]) >= {"elasticsearch", "kibana", "rba-lstm-worker"}
+    for svc_name, expected_port in (("elasticsearch", "9200"), ("kibana", "5601"), ("rba-lstm-worker", "8080")):
+        ports = compose["services"][svc_name]["ports"]
+        assert ports == [f"127.0.0.1:{expected_port}:{expected_port}"]
+        assert "no-new-privileges:true" in compose["services"][svc_name].get("security_opt", [])
+    assert "es-data" in compose["volumes"]
+    assert "rba-state" in compose["volumes"]
+    assert "ALL" in compose["services"]["rba-lstm-worker"]["cap_drop"]
+
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    assert "python:3.12-slim" not in dockerfile
+    assert "uv:latest" not in dockerfile
+    assert "uv sync --frozen --no-dev --extra elastic --extra api" in dockerfile
+    assert "download.pytorch.org/whl/cpu" in dockerfile
+    assert "RBA_LSTM_API_SSL_CERTFILE" in dockerfile
 
 
 def test_kibana_detection_rule_and_dashboard_ndjson() -> None:

@@ -10,7 +10,7 @@ elastic:
   batch_size: 200
   poll_interval_sec: 2.0
   pit_keep_alive: "5m"
-  min_alert_tier: "ALLOW"
+  min_alert_tier: "MFA" # Use "ALLOW" only for local dev/demo debugging
 
 state:
   db_path: "/var/lib/rba-lstm/state.db"
@@ -32,6 +32,7 @@ api:
   enabled: true
   host: "127.0.0.1"
   port: 8080
+  # Required (or RBA_LSTM_API_TOKEN env var) when api.host is non-loopback:
   # token: ""
   # ssl_certfile: "/etc/rba-lstm/certs/server.crt"
   # ssl_keyfile: "/etc/rba-lstm/certs/server.key"
