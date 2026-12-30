@@ -3,6 +3,7 @@
 from __future__ import annotations  # noqa: I001
 
 import logging
+import random
 import threading
 import time
 from datetime import UTC, datetime
@@ -14,7 +15,6 @@ from core.siem.config import WorkerConfig
 from core.siem.dlq import DeadLetterQueue, build_dlq
 from core.siem.manager import DetectorManager
 from core.siem.state_store import SQLiteStateStore
-import contextlib
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +140,8 @@ class SIEMWorker:
             self._owns_sink = True
 
         self._metrics_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed: bool = False
         self.running: bool = False
         self.last_poll_at: str | None = None
         self.events_processed: int = 0
@@ -149,9 +151,12 @@ class SIEMWorker:
         self.poll_errors: int = 0
         self.consecutive_poll_errors: int = 0
         self.dlq_written_total: int = 0
+        self.dlq_errors_total: int = 0
         self.last_poll_duration_seconds: float = 0.0
         self.last_flush_duration_seconds: float = 0.0
         self._dirty_users: set[str] = set()
+        self._pending_sink_alerts: list[Any] = []
+        self._last_batch_size: int = 0
 
     def record_dlq(self, record: dict[str, Any]) -> None:
         if self.dlq is None:
@@ -160,6 +165,8 @@ class SIEMWorker:
             self.dlq.write(record)
         except Exception:  # noqa: BLE001
             logger.exception("Failed to write record to DLQ")
+            with self._metrics_lock:
+                self.dlq_errors_total += 1
             return
         with self._metrics_lock:
             self.dlq_written_total += 1
@@ -176,14 +183,27 @@ class SIEMWorker:
             }
         )
 
+    def _flush_pending_alerts(self) -> int:
+        if not self._pending_sink_alerts:
+            return 0
+        for alert in self._pending_sink_alerts:
+            self.sink.emit(alert)
+        self.sink.flush()
+        flushed = len(self._pending_sink_alerts)
+        self._pending_sink_alerts.clear()
+        return flushed
+
     def run_once(self) -> dict[str, int]:
         poll_start = time.perf_counter()
         try:
+            retried = self._flush_pending_alerts()
             events = self.source.poll_batch() if hasattr(self.source, "poll_batch") else []
+            self._last_batch_size = len(events)
             processed = 0
             dups = 0
-            emitted = 0
+            emitted = retried
             dirty_users: set[str] = set()
+            batch_alerts: list[Any] = []
             for ev in events:
                 alert = self.manager.score_event(ev)
                 processed += 1
@@ -191,20 +211,27 @@ class SIEMWorker:
                     dups += 1
                     continue
                 dirty_users.add(str(ev.entity_id))
-                self.sink.emit(alert)
-                emitted += 1
-            if emitted > 0:
+                batch_alerts.append(alert)
+            if batch_alerts:
+                self._pending_sink_alerts.extend(batch_alerts)
+                with self._metrics_lock:
+                    self._dirty_users.update(dirty_users)
+                for alert in batch_alerts:
+                    self.sink.emit(alert)
                 self.sink.flush()
+                self._pending_sink_alerts.clear()
+                emitted += len(batch_alerts)
             with self._metrics_lock:
-                self._dirty_users.update(dirty_users)
                 pending_dirty = set(self._dirty_users)
             if pending_dirty and self.manager.state_store is not None:
                 flush_start = time.perf_counter()
                 for uid in pending_dirty:
                     self.manager.flush_user(uid)
+                    with self._metrics_lock:
+                        self._dirty_users.discard(uid)
+                self.manager.flush_population_tracker()
                 flush_dur = time.perf_counter() - flush_start
                 with self._metrics_lock:
-                    self._dirty_users.difference_update(pending_dirty)
                     self.last_flush_duration_seconds = flush_dur
             if hasattr(self.source, "commit_cursor"):
                 self.source.commit_cursor()
@@ -237,9 +264,11 @@ class SIEMWorker:
         last_flush = time.monotonic()
         try:
             while not stop.is_set():
+                poll_failed = False
                 try:
                     self.run_once()
                 except Exception:
+                    poll_failed = True
                     logger.exception("SIEMWorker poll error")
                 now = time.monotonic()
                 if now - last_flush >= self.config.state.flush_interval_sec:
@@ -254,7 +283,18 @@ class SIEMWorker:
                         last_flush = now
                     except Exception:
                         logger.exception("SIEMWorker state flush error")
-                stop.wait(self.config.elastic.poll_interval_sec)
+                if poll_failed:
+                    with self._metrics_lock:
+                        errs = max(1, self.consecutive_poll_errors)
+                    base = max(0.05, float(self.config.elastic.poll_interval_sec))
+                    max_backoff = max(base, 60.0)
+                    delay = min(max_backoff, base * (2 ** min(errs - 1, 6))) * random.uniform(0.8, 1.2)
+                    stop.wait(delay)
+                elif self._last_batch_size >= max(1, int(self.config.elastic.batch_size)):
+                    # Full batch returned: keep draining backlog without sleeping.
+                    continue
+                else:
+                    stop.wait(self.config.elastic.poll_interval_sec)
         finally:
             with self._metrics_lock:
                 self.running = False
@@ -269,6 +309,7 @@ class SIEMWorker:
 
     def health_snapshot(self) -> dict[str, Any]:
         st = self.manager.stats()
+        dlq_backend_errors = int(getattr(self.dlq, "errors_total", 0)) if self.dlq is not None else 0
         with self._metrics_lock:
             status = "degraded" if self.consecutive_poll_errors > 0 else "ok"
             return {
@@ -283,6 +324,7 @@ class SIEMWorker:
                 "poll_errors": self.poll_errors,
                 "consecutive_poll_errors": self.consecutive_poll_errors,
                 "dlq_written_total": self.dlq_written_total,
+                "dlq_errors_total": self.dlq_errors_total + dlq_backend_errors,
                 "last_poll_at": self.last_poll_at,
                 "last_poll_duration_seconds": self.last_poll_duration_seconds,
                 "last_flush_duration_seconds": self.last_flush_duration_seconds,
@@ -312,6 +354,9 @@ class SIEMWorker:
             "# HELP rba_lstm_dlq_written_total Total records written to the Dead-Letter Queue",
             "# TYPE rba_lstm_dlq_written_total counter",
             f"rba_lstm_dlq_written_total {snap['dlq_written_total']}",
+            "# HELP rba_lstm_dlq_errors_total Total Dead-Letter Queue write errors",
+            "# TYPE rba_lstm_dlq_errors_total counter",
+            f"rba_lstm_dlq_errors_total {snap['dlq_errors_total']}",
             "# HELP rba_lstm_last_poll_duration_seconds Duration of the most recent poll cycle in seconds",
             "# TYPE rba_lstm_last_poll_duration_seconds gauge",
             f"rba_lstm_last_poll_duration_seconds {snap['last_poll_duration_seconds']:.6f}",
@@ -322,20 +367,37 @@ class SIEMWorker:
         return "\n".join(lines) + "\n"
 
     def shutdown(self) -> None:
-        with contextlib.suppress(Exception):
-            self.manager.flush_all()
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        if self.manager.state_store is not None:
+            try:
+                self.manager.flush_all()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to flush detector state")
         if self._owns_sink and hasattr(self.sink, "close"):
-            with contextlib.suppress(Exception):
+            try:
                 self.sink.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to close alert sink")
         if self._owns_source and hasattr(self.source, "close"):
-            with contextlib.suppress(Exception):
+            try:
                 self.source.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to close event source")
         if self._cursor_store is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self._cursor_store.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to close cursor store")
         if self._owns_store:
-            with contextlib.suppress(Exception):
+            try:
                 self.state_store.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to close state store")
         if self._owns_dlq and self.dlq is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self.dlq.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("SIEMWorker shutdown: failed to close DLQ")
