@@ -15,7 +15,13 @@ from core.features.engine import (
     _compute_causal_dirichlet_surprisal,
     _compute_causal_welford_zscore,
 )
-from core.features.parsing import extract_ip_subnet
+from core.features.parsing import (
+    extract_browser_family,
+    extract_ip_subnet,
+    extract_os_family,
+    parse_timestamp_column,
+    parse_timestamp_value,
+)
 from core.presets import rba_dataset_profile, transaction_fraud_profile
 
 
@@ -24,8 +30,67 @@ def test_ipv6_and_ipv4_subnet_extraction() -> None:
     assert extract_ip_subnet("10.0.255.1") == "10.0"
     assert extract_ip_subnet("2001:0db8:85a3:0000:0000:8a2e:0370:7334") == "2001:db8::/32"
     assert extract_ip_subnet("2001:db8:1234::1") == "2001:db8::/32"
+    assert extract_ip_subnet("::ffff:192.168.1.10") == "192.168"
     assert extract_ip_subnet(None) == "0.0"
     assert extract_ip_subnet("not-an-ip") == "0.0"
+
+
+def test_parse_timestamp_value_epochs_bool_nan_and_numeric_strings() -> None:
+    expected = datetime(2023, 11, 14, 22, 13, 20)
+    assert parse_timestamp_value(1_700_000_000) == expected
+    assert parse_timestamp_value(1_700_000_000_000) == expected
+    assert parse_timestamp_value(1_700_000_000_000_000) == expected
+    assert parse_timestamp_value(1_700_000_000_000_000_000) == expected
+    assert parse_timestamp_value("1700000000") == expected
+    assert parse_timestamp_value("1700000000000") == expected
+    assert parse_timestamp_value("1700000000000000") == expected
+    assert parse_timestamp_value("1700000000000000000") == expected
+    assert parse_timestamp_value("20250101") == datetime(2025, 1, 1, 0, 0, 0)
+
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            parse_timestamp_value(bad)
+
+
+def test_parse_timestamp_column_vectorized_iso_without_format() -> None:
+    from core.schema import ColumnSpec, DatasetProfile
+
+    profile = DatasetProfile(
+        profile_id="vec_ts",
+        name="Vec TS",
+        timestamp_col="ts",
+        columns=(ColumnSpec("ts", dtype="timestamp"),),
+    )
+    df = pl.DataFrame({"ts": ["2025-05-01T12:00:00Z", "2025-05-01T10:00:00Z"]})
+    out = parse_timestamp_column(df, profile)
+    assert out["ts"].to_list() == [datetime(2025, 5, 1, 10, 0, 0), datetime(2025, 5, 1, 12, 0, 0)]
+
+
+def test_ua_browser_and_os_priority_order() -> None:
+    edge_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
+    assert extract_browser_family(None, edge_ua) == "edge"
+    chrome_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+    assert extract_browser_family(None, chrome_ua) == "chrome"
+    safari_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_2) AppleWebKit/605.1.15 Version/17.2 Safari/605.1.15"
+    assert extract_browser_family(None, safari_ua) == "safari"
+
+    android_ua = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
+    assert extract_os_family(None, android_ua) == "android"
+    ios_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+    assert extract_os_family(None, ios_ua) == "ios"
+    linux_ua = "Mozilla/5.0 (X11; Linux x86_64; rv:122.0) Gecko/20100101 Firefox/122.0"
+    assert extract_os_family(None, linux_ua) == "linux"
+
+
+def test_local_file_connector_reads_tsv_with_tab_separator(tmp_path) -> None:
+    from core.connectors import LocalFileConnector
+
+    tsv_path = tmp_path / "events.tsv"
+    tsv_path.write_text("ts\tuser\tamount\n2025-01-01T00:00:00Z\talice\t42.5\n", encoding="utf-8")
+    df = LocalFileConnector(str(tsv_path)).resolve().collect()
+    assert df.columns == ["ts", "user", "amount"]
+    assert df["user"][0] == "alice"
+    assert df["amount"][0] == 42.5
 
 
 def test_cv_floor_on_large_magnitude_near_constant() -> None:
