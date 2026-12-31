@@ -11,25 +11,28 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_model_args
 from core.train import resolve_device, train_model
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", type=str, default="artifacts/processed", help="Directory containing processed tensors")
     parser.add_argument("--output-dir", type=str, default="artifacts/model", help="Output directory for model artifacts")
-    parser.add_argument("--hidden-dim", type=int, default=32, help="RNN hidden layer dimension")
-    parser.add_argument("--num-layers", type=int, default=2, help="Number of stacked RNN layers")
+    add_model_args(parser, include_seq_len=False)
     parser.add_argument("--dropout", type=float, default=0.2, help="Dropout rate")
     parser.add_argument("--batch-size", type=int, default=32, help="Training batch size")
     parser.add_argument("--epochs", type=int, default=50, help="Maximum number of training epochs")
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
     parser.add_argument("--patience", type=int, default=5, help="Early stopping patience")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Compute device")
-    parser.add_argument("--rnn-type", type=str, default="lstm", choices=["lstm", "gru"], help="RNN backbone type (lstm or gru)")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient norm clipping limit (0 to disable)")
     parser.add_argument("--noise-std", type=float, default=0.0, help="Gaussian noise std for denoising training (0 to disable)")
-    parser.add_argument("--no-lr-scheduler", action="store_true", help="Disable ReduceLROnPlateau learning rate scheduler")
+    parser.add_argument(
+        "--lr-scheduler",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable or disable ReduceLROnPlateau learning rate scheduler",
+    )
     parser.add_argument("--note", type=str, default=None, help="Optional release note stored in model registry")
 
 
@@ -55,7 +58,7 @@ def run(args: argparse.Namespace) -> None:
         rnn_type=args.rnn_type,
         grad_clip=args.grad_clip,
         noise_std=args.noise_std,
-        use_lr_scheduler=not args.no_lr_scheduler,
+        use_lr_scheduler=args.lr_scheduler,
         on_epoch_end=log_epoch,
         version_note=args.note,
     )

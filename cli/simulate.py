@@ -11,6 +11,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_artifacts_root_arg, add_model_args, add_scoring_args
 from cli._profile import resolve_cli_profile
 from core.siem import run_siem_simulation
 from core.synthetic import SCENARIO_CHOICES
@@ -20,19 +21,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--parquet", type=str, required=True, help="Single-entity Parquet file to stream")
     parser.add_argument("--profile", type=str, default=None, help="profile.json path, preset name, or dataset ID")
     parser.add_argument("--siem-dir", type=str, default=None, help="Optional directory for siem_meta.json")
-    parser.add_argument("--seq-len", type=int, default=10)
+    add_model_args(parser)
     parser.add_argument("--warmup-events", type=int, default=30)
-    parser.add_argument("--hidden-dim", type=int, default=32)
-    parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
     parser.add_argument("--lr", type=float, default=0.005)
-    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--format", dest="siem_format", choices=["ecs", "splunk"], default="ecs")
     parser.add_argument("--output", type=str, default="-", help="Output JSONL path or '-' for stdout")
-    parser.add_argument("--sigma", type=float, default=3.0)
-    parser.add_argument("--scoring-mode", choices=["mse", "mahalanobis"], default="mse")
-    parser.add_argument("--decision-mode", choices=["sigma", "percentile"], default="sigma")
-    parser.add_argument("--no-rule-escalation", action="store_true")
+    add_scoring_args(parser)
     parser.add_argument("--adaptive-threshold", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--adaptive-window", type=int, default=100)
     parser.add_argument("--threshold-clamp-min", type=float, default=0.5)
@@ -43,7 +37,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--inject", choices=SCENARIO_CHOICES, default=None)
     parser.add_argument("--max-events", type=int, default=None)
     parser.add_argument("--splunk-index", type=str, default="anomaly_alerts")
-    parser.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(parser)
     return parser
 
 
@@ -65,7 +59,7 @@ def run(args: argparse.Namespace) -> dict:
         sigma=args.sigma,
         scoring_mode=args.scoring_mode,
         decision_mode=args.decision_mode,
-        enable_rule_escalation=not args.no_rule_escalation,
+        enable_rule_escalation=args.rule_escalation,
         adaptive_threshold=args.adaptive_threshold,
         adaptive_window=args.adaptive_window,
         threshold_clamp_min=args.threshold_clamp_min,

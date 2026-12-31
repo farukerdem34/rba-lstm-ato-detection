@@ -12,6 +12,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_artifacts_root_arg, add_model_args, add_scoring_args
 from core.pipeline import PipelineManager
 from core.presets import list_presets
 
@@ -28,22 +29,22 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_reg.add_argument("--timestamp-col", type=str, default=None)
     p_reg.add_argument("--entity-col", type=str, default=None)
     p_reg.add_argument("--label-col", type=str, default=None)
-    p_reg.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(p_reg)
 
     p_ds = sub.add_parser("datasets", help="List registered datasets")
-    p_ds.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(p_ds)
 
     p_ent = sub.add_parser("entities", help="List candidate entities in a registered dataset")
     p_ent.add_argument("--dataset-id", type=str, required=True)
     p_ent.add_argument("--min-events", type=int, default=20)
     p_ent.add_argument("--top-k", type=int, default=20)
     p_ent.add_argument("--require-positive-label", action="store_true")
-    p_ent.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(p_ent)
 
     p_stat = sub.add_parser("status", help="Inspect stage readiness and freshness for an entity")
     p_stat.add_argument("--dataset-id", type=str, required=True)
     p_stat.add_argument("--entity-id", type=str, default=None)
-    p_stat.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(p_stat)
 
     p_run = sub.add_parser("run", help="Run end-to-end adaptive pipeline for an entity")
     p_run.add_argument("--dataset-id", type=str, required=True)
@@ -56,15 +57,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     p_run.add_argument("--autotune-preprocess", action="store_true")
     p_run.add_argument("--force", action="store_true")
-    p_run.add_argument("--seq-len", type=int, default=None)
     p_run.add_argument("--test-buffer", type=int, default=None)
     p_run.add_argument("--epochs", type=int, default=30)
-    p_run.add_argument("--hidden-dim", type=int, default=32)
-    p_run.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
-    p_run.add_argument("--sigma", type=float, default=3.0)
-    p_run.add_argument("--scoring-mode", choices=["mse", "mahalanobis"], default="mse")
+    add_model_args(p_run, seq_len=None, include_num_layers=False, include_seed=False)
+    add_scoring_args(p_run, include_decision_mode=False, include_rule_escalation=False)
     p_run.add_argument("--save-plot", action="store_true")
-    p_run.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(p_run)
 
 
 def run(args: argparse.Namespace) -> None:

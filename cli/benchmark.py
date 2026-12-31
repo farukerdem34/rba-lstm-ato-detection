@@ -13,6 +13,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_artifacts_root_arg, add_json_flag, add_model_args
 from cli._profile import resolve_cli_profile
 from core.benchmark import (
     format_markdown_report,
@@ -25,10 +26,10 @@ from core.benchmark import (
 
 def _add_common_args(parser: argparse.ArgumentParser, *, default_profile: str = "rba_dataset") -> None:
     parser.add_argument("--profile", type=str, default=default_profile, help="profile.json path, preset name, or dataset ID")
-    parser.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(parser)
     parser.add_argument("--json-out", type=str, default=None)
     parser.add_argument("--markdown-out", type=str, default=None)
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    add_json_flag(parser)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -37,11 +38,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_lat = sub.add_parser("latency", help="Measure StreamingDetector latency and EPS throughput")
     p_lat.add_argument("--num-events", type=int, default=300)
     p_lat.add_argument("--warmup-events", type=int, default=30)
-    p_lat.add_argument("--seq-len", type=int, default=10)
-    p_lat.add_argument("--hidden-dim", type=int, default=32)
-    p_lat.add_argument("--num-layers", type=int, default=2)
-    p_lat.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
-    p_lat.add_argument("--seed", type=int, default=42)
+    add_model_args(p_lat)
     p_lat.add_argument("--parquet", type=str, default=None)
     _add_common_args(p_lat)
 
@@ -66,17 +63,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_all = sub.add_parser("all", help="Run latency, per-scenario eval, and drift study together")
     p_all.add_argument("--num-events", type=int, default=None)
     p_all.add_argument("--warmup-events", type=int, default=None)
-    p_all.add_argument("--seq-len", type=int, default=None)
-    p_all.add_argument("--hidden-dim", type=int, default=None)
-    p_all.add_argument("--num-layers", type=int, default=None)
-    p_all.add_argument("--rnn-type", choices=["lstm", "gru"], default=None)
+    add_model_args(p_all, seq_len=None, hidden_dim=None, num_layers=None, rnn_type=None)
     p_all.add_argument("--parquet", type=str, default=None)
     p_all.add_argument("--scenarios", nargs="+", default=None)
     p_all.add_argument("--phase-a", type=int, default=None)
     p_all.add_argument("--phase-b", type=int, default=None)
     p_all.add_argument("--epochs", type=int, default=12)
     p_all.add_argument("--sigma", type=float, default=3.0)
-    p_all.add_argument("--seed", type=int, default=42)
     _add_common_args(p_all)
 
     p_soak = sub.add_parser("soak", help="Run multi-user ECS soak benchmark with LRU eviction & SQLite parity")
@@ -86,18 +79,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     p_soak.add_argument("--max-active-users", type=int, default=500)
     p_soak.add_argument("--distribution", choices=["zipf", "uniform"], default="zipf")
     p_soak.add_argument("--zipf-alpha", type=float, default=1.2)
-    p_soak.add_argument("--hidden-dim", type=int, default=16)
-    p_soak.add_argument("--num-layers", type=int, default=1)
-    p_soak.add_argument("--seq-len", type=int, default=8)
+    add_model_args(p_soak, seq_len=8, hidden_dim=16, num_layers=1)
     p_soak.add_argument("--warmup-events", type=int, default=15)
-    p_soak.add_argument("--rnn-type", choices=["lstm", "gru"], default="lstm")
-    p_soak.add_argument("--seed", type=int, default=42)
     p_soak.add_argument("--duplicate-rate", type=float, default=0.01)
     p_soak.add_argument("--out-of-order-rate", type=float, default=0.01)
     p_soak.add_argument("--feedback-interval", type=int, default=500)
     p_soak.add_argument("--checkpoint-interval", type=int, default=0)
     p_soak.add_argument("--parity-sample-size", type=int, default=50)
-    p_soak.add_argument("--no-tracemalloc", action="store_true")
+    p_soak.add_argument(
+        "--tracemalloc",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Track Python memory allocations with tracemalloc",
+    )
     p_soak.add_argument("--db-path", type=str, default=None)
     _add_common_args(p_soak, default_profile="ecs_auth")
 
@@ -217,7 +211,7 @@ def run(args: argparse.Namespace) -> None:
             feedback_interval=args.feedback_interval,
             checkpoint_interval=args.checkpoint_interval,
             parity_sample_size=args.parity_sample_size,
-            track_tracemalloc=not args.no_tracemalloc,
+            track_tracemalloc=args.tracemalloc,
             db_path=args.db_path,
         )
 

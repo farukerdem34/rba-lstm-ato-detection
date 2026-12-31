@@ -11,6 +11,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_scoring_args
 from core.decision import RULE_LABELS_EN, TIER_LABELS_EN
 from core.evaluate import compute_test_errors, run_full_evaluation, save_anomaly_plot
 
@@ -19,14 +20,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", type=str, default="artifacts/processed")
     parser.add_argument("--model-dir", type=str, default="artifacts/model")
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--sigma", type=float, default=3.0)
-    parser.add_argument("--scoring-mode", type=str, default="mse", choices=["mse", "mahalanobis"])
+    add_scoring_args(parser)
     parser.add_argument("--f-beta", type=float, default=2.0)
-    parser.add_argument("--decision-mode", type=str, default="sigma", choices=["sigma", "percentile"])
-    parser.add_argument("--no-rule-escalation", action="store_true")
     parser.add_argument("--plot-path", type=str, default="artifacts/anomaly_scores.png")
-    parser.add_argument("--no-plot", action="store_true", help="Skip saving a static matplotlib plot")
-    parser.add_argument("--no-show", action="store_true")
+    parser.add_argument(
+        "--plot",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save a static matplotlib plot",
+    )
+    parser.add_argument(
+        "--show",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Display the plot interactively",
+    )
 
 
 def run(args: argparse.Namespace) -> None:
@@ -42,7 +50,7 @@ def run(args: argparse.Namespace) -> None:
         processed_dir=args.data_dir,
         f_beta=args.f_beta,
         decision_mode=args.decision_mode,
-        enable_rule_escalation=not args.no_rule_escalation,
+        enable_rule_escalation=args.rule_escalation,
         top_k=3,
     )
     test_errors = eval_bundle["test_errors"]
@@ -94,12 +102,12 @@ def run(args: argparse.Namespace) -> None:
                 f"| pct={row['percentile'] * 100:.1f}% | flagged={row['flagged']}"
             )
 
-    if not args.no_plot and args.plot_path:
+    if args.plot and args.plot_path:
         plot_path = save_anomaly_plot(
             test_errors,
             metrics,
             plot_path=args.plot_path,
-            show=not args.no_show,
+            show=args.show,
             scoring_mode=eval_bundle["scoring_mode"],
         )
         print(f"\nPlot saved -> {plot_path}")

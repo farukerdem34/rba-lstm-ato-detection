@@ -27,11 +27,23 @@ _COMMANDS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _find_subcommand(raw_argv: Sequence[str], cmd_names: set[str]) -> str | None:
+    """Return the first non-flag positional token only if it is a known subcommand."""
+    for tok in raw_argv:
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            continue
+        return tok if tok in cmd_names else None
+    return None
+
+
 def build_parser(*, load_commands: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rba-lstm",
         description="Adaptive sequential anomaly detection pipeline manager & LSTM/GRU Autoencoder CLI",
     )
+    parser.add_argument("--debug", action="store_true", help="Show full traceback on unexpected errors")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     for name, help_text, mod_path in _COMMANDS:
@@ -45,14 +57,13 @@ def build_parser(*, load_commands: bool = True) -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    raw_argv = list(argv) if argv is not None else None
-    if raw_argv is None:
-        import sys
+    import sys
 
-        raw_argv = sys.argv[1:]
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    debug = "--debug" in raw_argv
 
     cmd_names = {name for name, _, _ in _COMMANDS}
-    target = next((tok for tok in raw_argv if tok in cmd_names), None)
+    target = _find_subcommand(raw_argv, cmd_names)
     if target is None:
         parser = build_parser(load_commands=False)
         parser.parse_args(raw_argv)
@@ -65,13 +76,25 @@ def main(argv: Sequence[str] | None = None) -> None:
         prog="rba-lstm",
         description="Adaptive sequential anomaly detection pipeline manager & LSTM/GRU Autoencoder CLI",
     )
+    parser.add_argument("--debug", action="store_true", help="Show full traceback on unexpected errors")
     subparsers = parser.add_subparsers(dest="command", required=True)
     sub = subparsers.add_parser(target, help=help_text, description=help_text)
     module = importlib.import_module(mod_path)
     module.add_arguments(sub)
     sub.set_defaults(handler=module.run)
     args = parser.parse_args(raw_argv)
-    args.handler(args)
+    try:
+        args.handler(args)
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        raise SystemExit(130) from None
+    except SystemExit:
+        raise
+    except Exception as exc:
+        if debug or getattr(args, "debug", False):
+            raise
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

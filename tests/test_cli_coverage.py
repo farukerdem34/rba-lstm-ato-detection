@@ -182,12 +182,14 @@ class TestCliParsers:
         assert args.seq_len == 12
         assert args.train_ratio == 0.8
         assert args.test_buffer == 30
+        alias_args = self._parse(cli_preprocess, ["--parquet", "entity.parquet"])
+        assert alias_args.input_parquet == "entity.parquet"
 
     def test_train_parser(self) -> None:
         args = self._parse(cli_train, ["--epochs", "10", "--rnn-type", "gru", "--no-lr-scheduler"])
         assert args.epochs == 10
         assert args.rnn_type == "gru"
-        assert args.no_lr_scheduler is True
+        assert args.lr_scheduler is False
         assert args.seed == 42
 
     def test_evaluate_parser(self) -> None:
@@ -197,7 +199,7 @@ class TestCliParsers:
         )
         assert args.scoring_mode == "mahalanobis"
         assert args.decision_mode == "percentile"
-        assert args.no_plot is True
+        assert args.plot is False
 
     @pytest.mark.parametrize(
         ("argv", "expected_action"),
@@ -251,3 +253,31 @@ class TestCliParsers:
         parser = cli_main.build_parser(load_commands=False)
         parsed = parser.parse_args(["extract"])
         assert parsed.command == "extract"
+
+    def test_main_invalid_subcommand_before_valid_name_exits_2(self) -> None:
+        with pytest.raises(SystemExit) as exc:
+            cli_main.main(["invalid", "train"])
+        assert exc.value.code == 2
+
+    def test_main_centralized_exit_codes_and_debug(self, monkeypatch, capsys) -> None:
+        import cli.model as model_mod
+
+        def _domain_err(_args) -> None:
+            raise ValueError("bad domain state")
+
+        def _interrupt(_args) -> None:
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(model_mod, "run", _domain_err)
+        with pytest.raises(SystemExit) as exc1:
+            cli_main.main(["model", "list"])
+        assert exc1.value.code == 1
+        assert "bad domain state" in capsys.readouterr().err
+
+        with pytest.raises(ValueError, match="bad domain state"):
+            cli_main.main(["--debug", "model", "list"])
+
+        monkeypatch.setattr(model_mod, "run", _interrupt)
+        with pytest.raises(SystemExit) as exc2:
+            cli_main.main(["model", "list"])
+        assert exc2.value.code == 130
