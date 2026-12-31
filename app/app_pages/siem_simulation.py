@@ -26,7 +26,6 @@ from core.siem import (
     ANALYST_TAGS,
     AnomalyInjectorFactory,
     alerts_to_jsonl,
-    summarize_siem_alerts,
 )
 
 root = st.session_state.artifacts_root
@@ -122,7 +121,7 @@ with st.container(border=True):
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         seq_len = st.number_input(
-            "seq_len",
+            t("studio.seq_len_label"),
             min_value=2,
             max_value=30,
             value=8,
@@ -130,7 +129,7 @@ with st.container(border=True):
             key="siem_seq_len",
         )
         warmup_events = st.number_input(
-            "Warmup events",
+            t("siem.warmup_label"),
             min_value=5,
             max_value=200,
             value=30,
@@ -139,14 +138,14 @@ with st.container(border=True):
         )
     with c2:
         hidden_dim = st.selectbox(
-            "Hidden dim",
+            t("siem.hidden_dim_label"),
             options=[16, 32, 64],
             index=1,
             help=TERMS["hidden_dim"],
             key="siem_hidden",
         )
         rnn_type = st.segmented_control(
-            "Backbone",
+            t("siem.backbone_label"),
             options=["lstm", "gru"],
             default="lstm",
             required=True,
@@ -155,7 +154,7 @@ with st.container(border=True):
         )
     with c3:
         sigma = st.slider(
-            "Sigma",
+            t("siem.sigma_label"),
             min_value=1.0,
             max_value=10.0,
             value=3.0,
@@ -164,7 +163,7 @@ with st.container(border=True):
             key="siem_sigma",
         )
         scoring_mode = st.segmented_control(
-            "Scoring",
+            t("siem.scoring_label"),
             options=["mse", "mahalanobis"],
             default="mse",
             required=True,
@@ -191,7 +190,7 @@ with st.container(border=True):
     opt_c1, opt_c2, opt_c3 = st.columns(3)
     with opt_c1:
         adaptive_threshold = st.toggle(
-            "Adaptive threshold",
+            t("siem.adaptive_threshold_label"),
             value=True,
             help=TERMS["siem_adaptive_threshold"],
             key="siem_adaptive",
@@ -205,7 +204,7 @@ with st.container(border=True):
         )
     with opt_c3:
         auto_soc = st.toggle(
-            "Auto SOC feedback",
+            t("siem.auto_soc_label"),
             value=False,
             help=t("siem.auto_soc_help"),
             key="siem_auto_soc",
@@ -437,7 +436,7 @@ with st.container(border=True):
                 engine.inject(injected)
                 for _ in range(len(injected)):
                     engine.step()
-                st.toast(f"Injected & scored {len(injected)} event(s) ({scen})")
+                st.toast(t("siem.injected_scored_toast", count=len(injected), scenario=scen))
                 st.rerun()
 
     custom_exp = st.expander(t("siem.custom_json_title"), on_change="rerun")
@@ -499,7 +498,7 @@ def _live_siem_stream_fragment() -> None:
             st.rerun(scope="app")
 
     alerts = sink.alerts
-    stats = summarize_siem_alerts(alerts)
+    stats = sink.summary()
     remaining = eng.remaining_source_events or 0
     total_expected = stats["total_processed"] + remaining
 
@@ -561,7 +560,7 @@ def _live_siem_stream_fragment() -> None:
         return
 
     display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
-    visible_alerts = alerts[-display_limit:] if display_limit > 0 else alerts
+    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
     rows = []
     ctx_cols = profile.effective_context_cols()
     for a in visible_alerts:

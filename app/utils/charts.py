@@ -308,14 +308,14 @@ def render_siem_live_timeline(
 
     mark_points: list[dict] = []
     if not has_outcome_col:
-        high_rows = chart_df[chart_df["tier"].isin(["ALERT", "BLOCK"])]
-        for _, row in high_rows.tail(25).iterrows():
-            color = "#7C2D12" if row["tier"] == "BLOCK" else "#DC2626"
+        high_rows = chart_df[chart_df["tier"].isin(["ALERT", "BLOCK"])].tail(25)
+        for lbl, score, tier in zip(high_rows["event_label"], high_rows["score"], high_rows["tier"]):
+            color = "#7C2D12" if tier == "BLOCK" else "#DC2626"
             mark_points.append(
                 {
-                    "name": str(row["tier"]),
-                    "coord": [str(row["event_label"]), float(row["score"])],
-                    "value": str(row["tier"]),
+                    "name": str(tier),
+                    "coord": [str(lbl), float(score)],
+                    "value": str(tier),
                     "itemStyle": {"color": color},
                 }
             )
@@ -376,10 +376,11 @@ def render_siem_live_timeline(
                     ]
                 )
 
+    dense_series = len(chart_df) > 300
     series_item: dict = {
         "type": "line",
         "name": series_name,
-        "showSymbol": True,
+        "showSymbol": not dense_series,
         "symbolSize": 5,
         "encode": {
             "x": "event_label",
@@ -391,6 +392,8 @@ def render_siem_live_timeline(
             "data": mark_lines,
         },
     }
+    if dense_series:
+        series_item["sampling"] = "lttb"
     if mark_areas:
         series_item["markArea"] = {
             "silent": True,
@@ -433,8 +436,8 @@ def render_siem_live_timeline(
                     "z": 5,
                     "itemStyle": {"color": color, "borderColor": "#FFFFFF", "borderWidth": 1},
                     "data": [
-                        [str(r["event_label"]), float(r["score"])]
-                        for _, r in subset.iterrows()
+                        [str(lbl), float(score)]
+                        for lbl, score in zip(subset["event_label"], subset["score"])
                     ],
                 }
             )

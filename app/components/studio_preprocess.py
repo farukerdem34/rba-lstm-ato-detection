@@ -309,7 +309,10 @@ def render_preprocess_card(
                 pd.DataFrame(
                     [
                         (t("studio.row_source_parquet"), src_name),
-                        ("Profile / Strategy", f"{meta.get('profile_id', '—')} ({meta.get('splits', {}).get('strategy', '—')})"),
+                        (
+                            t("studio.row_profile_strategy"),
+                            f"{meta.get('profile_id', '—')} ({meta.get('splits', {}).get('strategy', '—')})",
+                        ),
                         (t("studio.row_seq_len"), str(meta.get("seq_len", "—"))),
                         (
                             t("studio.row_num_cat_features"),

@@ -45,8 +45,9 @@ for k, v in _FORM_DEFAULTS.items():
 
 st.caption(t("studio.page_caption"))
 
-ds_id, ent_slug, profile, ws = enforce_workflow_gate()
-render_step_progress_bar(compute_workflow_state())
+wf = compute_workflow_state()
+ds_id, ent_slug, profile, ws = enforce_workflow_gate(state=wf)
+render_step_progress_bar(wf)
 
 with st.container(border=True):
     ctrl = card_header(

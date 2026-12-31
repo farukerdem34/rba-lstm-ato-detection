@@ -158,17 +158,19 @@ def load_evaluation_bundle(
     )
 
 
-def build_test_window_table(
+@st.cache_data(show_spinner=False)
+def _build_test_window_table_cached(
     eval_bundle: dict[str, Any],
     sigma: float,
-    *,
-    processed_dir: str | None = None,
-    profile: DatasetProfile | None = None,
-    decision_mode: str = "sigma",
-    enable_rule_escalation: bool = True,
+    processed_dir: str | None,
+    profile_json: str | None,
+    decision_mode: str,
+    enable_rule_escalation: bool,
+    lang: str,
+    parquet_mtime: float,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Format adaptive supervised/unsupervised evaluation results and context columns for UI display."""
-    lang = get_lang()
+    _ = parquet_mtime
+    profile = DatasetProfile.from_dict(json.loads(profile_json)) if profile_json else None
     metrics = run_full_evaluation(
         eval_bundle,
         sigma=sigma,
@@ -191,9 +193,9 @@ def build_test_window_table(
     rule_label_map = {r.rule_id: r.label for r in (profile.rules if profile is not None else ())}
     reason_summaries: list[str] = []
     for dec, reasons in zip(decisions, explanations):
-        summary = format_explanation_summary_localized(reasons, max_items=3)
+        summary = format_explanation_summary_localized(reasons, max_items=3, lang=lang)
         if dec["triggered_rules"]:
-            localized_rules = [rule_label_map.get(r, translate_rule_text(r)) for r in dec["triggered_rules"]]
+            localized_rules = [rule_label_map.get(r, translate_rule_text(r, lang=lang)) for r in dec["triggered_rules"]]
             summary = f"{summary} | {'; '.join(localized_rules)}"
         reason_summaries.append(summary)
 
@@ -232,13 +234,40 @@ def build_test_window_table(
     return window_df, metrics
 
 
-def compute_sigma_sweep(
+def build_test_window_table(
+    eval_bundle: dict[str, Any],
+    sigma: float,
+    *,
+    processed_dir: str | None = None,
+    profile: DatasetProfile | None = None,
+    decision_mode: str = "sigma",
+    enable_rule_escalation: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Format adaptive supervised/unsupervised evaluation results and context columns for UI display."""
+    profile_json = json.dumps(profile.to_dict(), sort_keys=True) if profile is not None else None
+    input_parquet = eval_bundle.get("meta", {}).get("input_parquet")
+    parquet_mtime = _file_mtime(input_parquet) if input_parquet else 0.0
+    return _build_test_window_table_cached(
+        eval_bundle,
+        float(sigma),
+        processed_dir,
+        profile_json,
+        decision_mode,
+        bool(enable_rule_escalation),
+        get_lang(),
+        parquet_mtime,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _compute_sigma_sweep_cached(
     test_errors: np.ndarray,
     val_errors: np.ndarray,
     y_test: np.ndarray,
-    sigmas: np.ndarray | None = None,
-    sampling: str = "linear",
-    sigma_max: float = 20.0,
+    sigmas: np.ndarray | None,
+    sampling: str,
+    sigma_max: float,
+    lang: str,
 ) -> pd.DataFrame:
     raw_rows = compute_sigma_sweep_rows(
         test_errors,
@@ -255,13 +284,32 @@ def compute_sigma_sweep(
             "far_pct": r["far_pct"],
             "flagged_count": r["flagged_count"],
             "ato_detected": 100.0 if r["detected"] else 0.0,
-            "ato_status": t("common.detected") if r["detected"] else t("common.missed"),
+            "ato_status": t("common.detected", lang=lang) if r["detected"] else t("common.missed", lang=lang),
             "f2_score": r["f2_score"],
             "f05_score": r["f05_score"],
         }
         for r in raw_rows
     ]
     return pd.DataFrame(rows)
+
+
+def compute_sigma_sweep(
+    test_errors: np.ndarray,
+    val_errors: np.ndarray,
+    y_test: np.ndarray,
+    sigmas: np.ndarray | None = None,
+    sampling: str = "linear",
+    sigma_max: float = 20.0,
+) -> pd.DataFrame:
+    return _compute_sigma_sweep_cached(
+        test_errors,
+        val_errors,
+        y_test,
+        sigmas,
+        sampling,
+        float(sigma_max),
+        get_lang(),
+    )
 
 
 def clear_artifact_caches() -> None:
@@ -272,6 +320,8 @@ def clear_artifact_caches() -> None:
         _load_processed_meta_cached,
         _load_model_config_cached,
         _load_evaluation_bundle_cached,
+        _build_test_window_table_cached,
+        _compute_sigma_sweep_cached,
     ):
         fn.clear()
 
