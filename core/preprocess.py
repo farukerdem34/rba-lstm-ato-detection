@@ -84,7 +84,11 @@ def create_windows(
         X_cat_win = X_cat_win[clean_mask]
         y_win = y_win[clean_mask]
 
-    return torch.tensor(X_num_win), torch.tensor(X_cat_win), torch.tensor(y_win, dtype=torch.float32)
+    return (
+        torch.from_numpy(np.ascontiguousarray(X_num_win, dtype=np.float32)),
+        torch.from_numpy(np.ascontiguousarray(X_cat_win, dtype=np.int64)),
+        torch.from_numpy(np.ascontiguousarray(y_win, dtype=np.float32)),
+    )
 
 
 def compute_split_indices(

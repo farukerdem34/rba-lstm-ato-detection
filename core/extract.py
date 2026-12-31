@@ -7,8 +7,25 @@ import os
 import polars as pl
 
 from core.connectors import SourceConnector, open_lazy_frame
-from core.features.parsing import normalize_binary_series, parse_timestamp_column
+from core.features.parsing import parse_timestamp_column
 from core.schema import DatasetProfile, SourceSpec, slugify_name
+
+
+def _label_anomaly_sum_expr(label_col: str, lbl_dtype: pl.DataType) -> pl.Expr:
+    """Build a lazy Polars expression summing positive anomaly labels across dtypes."""
+    if lbl_dtype in (pl.Float32, pl.Float64):
+        return (pl.col(label_col).fill_nan(0).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count")
+    if lbl_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
+        return (pl.col(label_col).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count")
+    return (
+        pl.col(label_col)
+        .cast(pl.String)
+        .str.to_lowercase()
+        .is_in(["1", "true", "yes", "fraud", "anomaly", "attack"])
+        .cast(pl.Int64)
+        .sum()
+        .alias("anomaly_count")
+    )
 
 
 def _resolve_source(
@@ -31,35 +48,25 @@ def list_candidate_entities(
 ) -> pl.DataFrame:
     """List candidate entities ranked by event volume (and positive label counts when labeled)."""
     lf = _resolve_source(source, profile)
+    schema = lf.collect_schema()
+    label_col = profile.label_col if (profile.label_col and profile.label_col in schema) else None
     if profile.entity_col is None:
-        df = lf.collect()
-        row: dict[str, object] = {"entity_id": "default", "total_events": int(df.height)}
-        if profile.label_col and profile.label_col in df.columns:
-            lbl = normalize_binary_series(df[profile.label_col])
-            row["anomaly_count"] = int(lbl.sum())
+        exprs: list[pl.Expr] = [pl.len().alias("total_events")]
+        if label_col is not None:
+            exprs.append(_label_anomaly_sum_expr(label_col, schema[label_col]))
+        agg_df = lf.select(exprs).collect()
+        row: dict[str, object] = {
+            "entity_id": "default",
+            "total_events": int(agg_df["total_events"][0]),
+        }
+        if label_col is not None:
+            row["anomaly_count"] = int(agg_df["anomaly_count"][0])
         return pl.DataFrame([row])
 
     entity_col = profile.entity_col
-    schema = lf.collect_schema()
     aggs: list[pl.Expr] = [pl.len().alias("total_events")]
-
-    label_col = profile.label_col if (profile.label_col and profile.label_col in schema) else None
     if label_col is not None:
-        lbl_dtype = schema[label_col]
-        if lbl_dtype in (pl.Float32, pl.Float64):
-            aggs.append((pl.col(label_col).fill_nan(0).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count"))
-        elif lbl_dtype in (pl.Boolean, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
-            aggs.append((pl.col(label_col).fill_null(0) != 0).cast(pl.Int64).sum().alias("anomaly_count"))
-        else:
-            aggs.append(
-                pl.col(label_col)
-                .cast(pl.String)
-                .str.to_lowercase()
-                .is_in(["1", "true", "yes", "fraud", "anomaly", "attack"])
-                .cast(pl.Int64)
-                .sum()
-                .alias("anomaly_count")
-            )
+        aggs.append(_label_anomaly_sum_expr(label_col, schema[label_col]))
 
     outcome_spec = profile.column_by_role("outcome")
     if outcome_spec is not None and outcome_spec.name in schema:
