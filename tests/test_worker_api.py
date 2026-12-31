@@ -372,3 +372,46 @@ def test_ready_probe_www_authenticate_and_openapi_models(tmp_path) -> None:
         assert "FeedbackResponse" in schema["components"]["schemas"]
     finally:
         worker.shutdown()
+
+
+def test_worker_config_validation_and_strict_env_parsing(monkeypatch, tmp_path) -> None:
+    import pytest
+
+    # Unknown top-level and section keys fail clearly
+    with pytest.raises(ValueError, match="Unknown top-level config key"):
+        WorkerConfig.from_dict({"bogus_section": {}})
+    with pytest.raises(ValueError, match="Unknown key\\(s\\) in config section 'api'"):
+        WorkerConfig.from_dict({"api": {"unknown_flag": True}})
+    with pytest.raises(ValueError, match="must be a mapping"):
+        WorkerConfig.from_dict({"elastic": "not-a-dict"})
+
+    # Invalid env var types report the RBA_LSTM_* key name
+    monkeypatch.setenv("RBA_LSTM_ES_VERIFY_CERTS", "maybe")
+    with pytest.raises(ValueError, match="RBA_LSTM_ES_VERIFY_CERTS"):
+        WorkerConfig.from_env()
+    monkeypatch.delenv("RBA_LSTM_ES_VERIFY_CERTS")
+
+    monkeypatch.setenv("RBA_LSTM_API_PORT", "not_a_port")
+    with pytest.raises(ValueError, match="RBA_LSTM_API_PORT"):
+        WorkerConfig.from_env()
+    monkeypatch.delenv("RBA_LSTM_API_PORT")
+
+    monkeypatch.setenv("RBA_LSTM_POLL_INTERVAL_SEC", "abc")
+    with pytest.raises(ValueError, match="RBA_LSTM_POLL_INTERVAL_SEC"):
+        WorkerConfig.from_env()
+    monkeypatch.delenv("RBA_LSTM_POLL_INTERVAL_SEC")
+
+    # Bounds / enum / TLS checks in validate()
+    with pytest.raises(ValueError, match="api\\.port"):
+        WorkerConfig.from_dict({"api": {"port": 70000}}).validate()
+    with pytest.raises(ValueError, match="detector\\.rnn_type"):
+        WorkerConfig.from_dict({"detector": {"rnn_type": "transformer"}}).validate()
+    with pytest.raises(ValueError, match="detector\\.out_of_order_policy"):
+        WorkerConfig.from_dict({"detector": {"out_of_order_policy": "invalid"}}).validate()
+    with pytest.raises(ValueError, match="elastic\\.min_alert_tier"):
+        WorkerConfig.from_dict({"elastic": {"min_alert_tier": "CRITICAL"}}).validate()
+    with pytest.raises(ValueError, match="dlq\\.backend"):
+        WorkerConfig.from_dict({"dlq": {"backend": "kafka"}}).validate()
+    with pytest.raises(FileNotFoundError, match="ca_certs"):
+        WorkerConfig.from_dict({"elastic": {"ca_certs": str(tmp_path / "missing.pem")}}).validate()
+    assert WorkerConfig().validate() is not None

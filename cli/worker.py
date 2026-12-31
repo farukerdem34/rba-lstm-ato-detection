@@ -35,6 +35,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> None:
     cfg = WorkerConfig.from_file(args.config) if args.config else WorkerConfig.from_env()
+    cfg.validate()
     configure_logging(cfg.logging)
     uvicorn_kwargs: dict[str, Any] | None = None
     if cfg.api.enabled and not args.no_api:
