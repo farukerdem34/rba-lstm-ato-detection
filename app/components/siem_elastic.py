@@ -22,7 +22,6 @@ from core.siem import (
     alerts_to_jsonl,
     load_elastic_env_file,
     provision_elasticsearch_assets,
-    summarize_siem_alerts,
     test_elasticsearch_connection,
 )
 from core.siem.config import ApiConfig, DetectorConfig, ElasticConfig, StateConfig, WorkerConfig
@@ -729,7 +728,7 @@ def render_elastic_siem_workspace() -> None:
             st.warning(t("siem.es_poll_error_banner", error=snap["last_error"]), icon=":material/warning:")
 
         all_alerts = sess.mem_sink.alerts
-        stats = summarize_siem_alerts(all_alerts)
+        stats = sess.mem_sink.summary()
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric(

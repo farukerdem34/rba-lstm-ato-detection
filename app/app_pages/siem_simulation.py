@@ -26,7 +26,6 @@ from core.siem import (
     ANALYST_TAGS,
     AnomalyInjectorFactory,
     alerts_to_jsonl,
-    summarize_siem_alerts,
 )
 
 root = st.session_state.artifacts_root
@@ -499,7 +498,7 @@ def _live_siem_stream_fragment() -> None:
             st.rerun(scope="app")
 
     alerts = sink.alerts
-    stats = summarize_siem_alerts(alerts)
+    stats = sink.summary()
     remaining = eng.remaining_source_events or 0
     total_expected = stats["total_processed"] + remaining
 
@@ -561,7 +560,7 @@ def _live_siem_stream_fragment() -> None:
         return
 
     display_limit = int(st.session_state.get("siem_chart_max_events", 250) or 0)
-    visible_alerts = alerts[-display_limit:] if display_limit > 0 else alerts
+    visible_alerts = alerts[-max(200, display_limit) :] if display_limit > 0 else alerts
     rows = []
     ctx_cols = profile.effective_context_cols()
     for a in visible_alerts:

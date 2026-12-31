@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -451,14 +452,67 @@ class InMemorySink:
     def __init__(self, max_events: int | None = None) -> None:
         self.max_events = max_events
         self.alerts: list[SIEMAlert] = []
+        self._tier_counts: Counter[str] = Counter()
+        self._inference_ms_sum: float = 0.0
+        self._escalated_count: int = 0
+        self._mon_count: int = 0
+        self._mon_allow_count: int = 0
+
+    def _add_stats(self, alert: SIEMAlert) -> None:
+        self._tier_counts[alert.tier] += 1
+        self._inference_ms_sum += alert.inference_ms
+        if getattr(alert, "escalated", False):
+            self._escalated_count += 1
+        if alert.phase == "MONITORING":
+            self._mon_count += 1
+            if alert.tier == "ALLOW":
+                self._mon_allow_count += 1
+
+    def _remove_stats(self, alert: SIEMAlert) -> None:
+        new_cnt = self._tier_counts[alert.tier] - 1
+        if new_cnt <= 0:
+            self._tier_counts.pop(alert.tier, None)
+        else:
+            self._tier_counts[alert.tier] = new_cnt
+        self._inference_ms_sum -= alert.inference_ms
+        if getattr(alert, "escalated", False):
+            self._escalated_count -= 1
+        if alert.phase == "MONITORING":
+            self._mon_count -= 1
+            if alert.tier == "ALLOW":
+                self._mon_allow_count -= 1
 
     def emit(self, alert: SIEMAlert) -> None:
         self.alerts.append(alert)
+        self._add_stats(alert)
         if self.max_events is not None and len(self.alerts) > self.max_events:
-            del self.alerts[: len(self.alerts) - self.max_events]
+            drop_n = len(self.alerts) - self.max_events
+            for old in self.alerts[:drop_n]:
+                self._remove_stats(old)
+            del self.alerts[:drop_n]
+
+    def summary(self) -> dict[str, Any]:
+        """Return O(1) incremental summary metrics over the retained alert buffer."""
+        total = len(self.alerts)
+        avg_ms = (self._inference_ms_sum / total) if total else 0.0
+        mon_allow_rate = (self._mon_allow_count / self._mon_count) if self._mon_count else 0.0
+        return {
+            "total_processed": total,
+            "tier_counts": dict(self._tier_counts),
+            "high_alerts": self._tier_counts.get("ALERT", 0) + self._tier_counts.get("BLOCK", 0),
+            "mfa_count": self._tier_counts.get("MFA", 0),
+            "escalated_count": self._escalated_count,
+            "avg_inference_ms": round(avg_ms, 3),
+            "monitoring_allow_rate": round(mon_allow_rate, 4),
+        }
 
     def clear(self) -> None:
         self.alerts.clear()
+        self._tier_counts.clear()
+        self._inference_ms_sum = 0.0
+        self._escalated_count = 0
+        self._mon_count = 0
+        self._mon_allow_count = 0
 
     def update_tag(self, event_index: int, analyst_tag: str) -> bool:
         for i in range(len(self.alerts) - 1, -1, -1):
