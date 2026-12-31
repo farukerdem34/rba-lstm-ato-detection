@@ -133,6 +133,7 @@ def test_mtls_wiring_into_es_client_and_uvicorn_kwargs(tmp_path: Path, monkeypat
         "host": "127.0.0.1",
         "port": 8443,
         "log_level": "warning",
+        "log_config": None,
         "ssl_certfile": cert,
         "ssl_keyfile": key,
         "ssl_ca_certs": ca,
@@ -184,6 +185,26 @@ def test_json_and_text_logging_redact_secrets() -> None:
     assert "tok123" not in text_out
     assert "abc:def" not in text_out
     assert "Bearer [REDACTED]" in text_out
+    assert "raw-api-key" not in text_out
+    assert "hunter2" not in text_out
+    assert 'api_key="[REDACTED]"' in text_out
+    assert 'nested=' in text_out
+
+    url_record = logging.LogRecord(
+        name="rba.worker",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=20,
+        msg="connecting to https://elastic:s3cr3tp4ss@es.internal:9200/index",
+        args=(),
+        exc_info=None,
+    )
+    url_text = RedactingTextFormatter().format(url_record)
+    assert "s3cr3tp4ss" not in url_text
+    assert "https://elastic:[REDACTED]@es.internal:9200/index" in url_text
+    url_json = json.loads(json_fmt.format(url_record))
+    assert "s3cr3tp4ss" not in url_json["message"]
+    assert "https://elastic:[REDACTED]@es.internal:9200/index" in url_json["message"]
 
     with pytest.raises(ValueError, match="Unsupported log format"):
         configure_logging(LoggingConfig(format="xml"))

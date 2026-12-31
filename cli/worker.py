@@ -17,6 +17,7 @@ def build_uvicorn_kwargs(api_cfg: ApiConfig, *, log_level: str = "info") -> dict
         "host": api_cfg.host,
         "port": api_cfg.port,
         "log_level": log_level,
+        "log_config": None,
         **api_cfg.uvicorn_ssl_kwargs(),
     }
 

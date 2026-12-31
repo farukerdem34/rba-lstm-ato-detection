@@ -48,13 +48,13 @@ def _ecs_event(uid: str, i: int) -> EventRecord:
     )
 
 
-def _asgi_call(
+def _asgi_call_full(
     app,
     method: str,
     path: str,
     body: dict | None = None,
     extra_headers: list[tuple[bytes, bytes]] | None = None,
-) -> tuple[int, str]:
+) -> tuple[int, dict[str, str], str]:
     raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
     headers = (
         [(b"content-type", b"application/json"), (b"content-length", str(len(raw_body)).encode("ascii"))]
@@ -87,8 +87,20 @@ def _asgi_call(
         sent.append(msg)
 
     asyncio.run(app(scope, receive, send))
-    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start.get("headers", [])}
     payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body").decode("utf-8")
+    return start["status"], resp_headers, payload
+
+
+def _asgi_call(
+    app,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> tuple[int, str]:
+    status, _headers, payload = _asgi_call_full(app, method, path, body, extra_headers)
     return status, payload
 
 
@@ -314,5 +326,49 @@ def test_feedback_bounds_and_generic_404(tmp_path) -> None:
         st, body = _asgi_call(app, "POST", "/feedback", {"user_id": "secret_user", "event_index": 42, "tag": "false_positive"})
         assert st == 404
         assert "secret_user" not in body
+    finally:
+        worker.shutdown()
+
+
+def test_ready_probe_www_authenticate_and_openapi_models(tmp_path) -> None:
+    cfg = WorkerConfig.from_dict(
+        {
+            "state": {"db_path": str(tmp_path / "ready.db"), "max_active_users": 5},
+            "detector": {"seq_len": 4, "warmup_events": 6, "hidden_dim": 8, "num_layers": 1},
+            "api": {"token": "tok-1"},
+        }
+    )
+    worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    try:
+        app = create_app(worker)
+        # Stopped worker -> /ready is 503, /health is still 200 (liveness)
+        st_h, _ = _asgi_call(app, "GET", "/health")
+        assert st_h == 200
+        st_r, _ = _asgi_call(app, "GET", "/ready")
+        assert st_r == 503
+
+        # Running & healthy -> /ready is 200
+        worker.running = True
+        st_r2, body_r2 = _asgi_call(app, "GET", "/ready")
+        assert st_r2 == 200
+        assert json.loads(body_r2)["status"] == "ok"
+
+        # Running but consecutive poll errors -> /ready is 503
+        worker.consecutive_poll_errors = 2
+        st_r3, body_r3 = _asgi_call(app, "GET", "/ready")
+        assert st_r3 == 503
+        assert json.loads(body_r3)["status"] == "degraded"
+
+        # 401 includes WWW-Authenticate: Bearer
+        st_401, hdrs_401, _ = _asgi_call_full(app, "GET", "/metrics")
+        assert st_401 == 401
+        assert hdrs_401.get("www-authenticate") == "Bearer"
+
+        # OpenAPI schema reflects Literal tag and response_model definitions
+        schema = app.openapi()
+        tag_schema = schema["components"]["schemas"]["FeedbackRequest"]["properties"]["tag"]
+        assert set(tag_schema["enum"]) == {"default", "false_positive", "false_negative"}
+        assert "HealthResponse" in schema["components"]["schemas"]
+        assert "FeedbackResponse" in schema["components"]["schemas"]
     finally:
         worker.shutdown()

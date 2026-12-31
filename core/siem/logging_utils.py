@@ -21,6 +21,7 @@ _SENSITIVE_KEY_PARTS = (
     "secret",
 )
 _CREDENTIAL_RE = re.compile(r"(?i)\b(Bearer|ApiKey|Basic)\s+[A-Za-z0-9._~+/=:-]+")
+_URL_CREDENTIAL_RE = re.compile(r"(://[^:/\s@]+):[^/\s@]+@")
 _STANDARD_LOG_ATTRS = frozenset(
     {
         "args",
@@ -51,8 +52,17 @@ _STANDARD_LOG_ATTRS = frozenset(
 
 
 def redact_string(text: str) -> str:
-    """Redact inline auth credentials (Bearer, ApiKey, Basic) from a string."""
-    return _CREDENTIAL_RE.sub(r"\1 [REDACTED]", text)
+    """Redact inline auth credentials (Bearer, ApiKey, Basic, URL user:pass) from a string."""
+    redacted = _CREDENTIAL_RE.sub(r"\1 [REDACTED]", text)
+    return _URL_CREDENTIAL_RE.sub(r"\1:[REDACTED]@", redacted)
+
+
+def _extract_extra(record: logging.LogRecord) -> dict[str, Any]:
+    return {
+        k: redact_value(v, key=k)
+        for k, v in record.__dict__.items()
+        if k not in _STANDARD_LOG_ATTRS and not k.startswith("_")
+    }
 
 
 def redact_value(value: Any, *, key: str | None = None) -> Any:
@@ -82,11 +92,7 @@ class JSONLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": redact_string(record.getMessage()),
         }
-        extra = {
-            k: redact_value(v, key=k)
-            for k, v in record.__dict__.items()
-            if k not in _STANDARD_LOG_ATTRS and not k.startswith("_")
-        }
+        extra = _extract_extra(record)
         if extra:
             payload["extra"] = extra
         if record.exc_info:
@@ -97,13 +103,21 @@ class JSONLogFormatter(logging.Formatter):
 
 
 class RedactingTextFormatter(logging.Formatter):
-    """Plain text formatter that redacts inline auth credentials."""
+    """Plain text formatter that redacts inline auth credentials and renders extra fields."""
 
     def __init__(self, fmt: str = "%(asctime)s %(levelname)s %(name)s %(message)s") -> None:
         super().__init__(fmt)
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact_string(super().format(record))
+        base = super().format(record)
+        extra = _extract_extra(record)
+        if extra:
+            suffix = " " + " ".join(
+                f"{k}={json.dumps(v, default=str, ensure_ascii=False)}"
+                for k, v in extra.items()
+            )
+            base = f"{base}{suffix}"
+        return redact_string(base)
 
 
 def configure_logging(cfg: LoggingConfig) -> None:
