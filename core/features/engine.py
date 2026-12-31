@@ -592,11 +592,16 @@ class CausalStreamState:
         for col in self.profile.categorical_feature_columns():
             cleaned_cats[col.name] = clean_categorical_value(row.get(col.name), col.null_sentinels)
 
+        ts_ms = math.floor(ts.replace(tzinfo=UTC).timestamp() * 1000.0)
+        ts_sec_ms = ts_ms / 1000.0
+        is_in_order = self.prev_timestamp is None or ts >= self.prev_timestamp
         if self.prev_timestamp is None:
             time_delta_sec: float | None = None
+            prev_ts_sec_ms: float | None = None
         else:
-            delta_ms = int((ts - self.prev_timestamp) // timedelta(milliseconds=1))
-            time_delta_sec = delta_ms / 1000.0
+            prev_ts_ms = math.floor(self.prev_timestamp.replace(tzinfo=UTC).timestamp() * 1000.0)
+            prev_ts_sec_ms = prev_ts_ms / 1000.0
+            time_delta_sec = (ts_ms - prev_ts_ms) / 1000.0
 
         features: dict[str, float] = {}
 
@@ -656,7 +661,7 @@ class CausalStreamState:
         if plan.has_temporal:
             frac_hour = float(hour) + float(ts.minute) / 60.0
             tod_group = 1 if weekday >= 6 else 0
-            ts_sec_tod = math.floor(ts.replace(tzinfo=UTC).timestamp() * 1000.0) / 1000.0
+            ts_sec_tod = ts_sec_ms
             hist_g = self._tod_hist[tod_group]
             if self._tod_last_ts[tod_group] is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
                 decay_tod = math.exp(
@@ -671,7 +676,7 @@ class CausalStreamState:
             features["is_weekend"] = 1.0 if weekday >= 6 else 0.0
             features["causal_hour_zscore"] = self._compute_hour_zscore(hour)
             features["causal_tod_surprisal"] = _tod_surprisal_from_hist(hist_g, frac_hour)
-            if mutate:
+            if mutate and is_in_order:
                 b_tod = int(frac_hour) % 24
                 hist_g[b_tod] += 1.0
                 self._tod_hist[tod_group] = hist_g
@@ -710,8 +715,8 @@ class CausalStreamState:
                 features[f"delta_{key}"] = 0.0 if prev_val is None else (transformed - prev_val)
 
                 w, mean, m2, eff_count = self._welford[col.name]
-                if self.prev_timestamp is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
-                    dt_w = max(0.0, (ts - self.prev_timestamp).total_seconds())
+                if plan.has_temporal and prev_ts_sec_ms is not None and DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                    dt_w = max(0.0, ts_sec_ms - prev_ts_sec_ms)
                     decay_w = math.exp(-math.log(2.0) * dt_w / DEFAULT_DECAY_HALF_LIFE_SEC)
                     w_decayed = w * decay_w
                     m2_decayed = m2 * decay_w
@@ -728,7 +733,7 @@ class CausalStreamState:
                 features[f"causal_z_{key}"] = z
 
                 # Update Welford state AFTER scoring current event (skip out-of-order events)
-                if mutate and (self.prev_timestamp is None or ts >= self.prev_timestamp):
+                if mutate and is_in_order:
                     eff_count += 1.0
                     w_new = w_decayed + 1.0
                     d1 = transformed - mean
@@ -832,7 +837,7 @@ class CausalStreamState:
                 features[f"distinct_{key}_24h"] = float(cnt)
                 features[f"log_distinct_{key}_24h"] = math.log1p(cnt)
 
-            ts_sec_stream = math.floor(ts.replace(tzinfo=UTC).timestamp() * 1000.0) / 1000.0
+            ts_sec_stream = ts_sec_ms
             ln2 = math.log(2.0)
             for col in plan.novelty_cols:
                 key = plan.col_keys[col.name]
@@ -860,11 +865,20 @@ class CausalStreamState:
 
                 if mutate:
                     self._inc_bounded(self._counts[key], val, prev_cnt + 1)
-                    w_map[val] = (w_k + 1.0, ts_sec_stream)
-                    if len(w_map) > self.max_tracked_categories:
-                        oldest_key = min(w_map, key=lambda k: w_map[k][1])
-                        del w_map[oldest_key]
-                    self._dirichlet_totals[key] = (total_w + 1.0, ts_sec_stream)
+                    if is_in_order:
+                        w_map[val] = (w_k + 1.0, ts_sec_stream)
+                        new_total_w = total_w + 1.0
+                        if len(w_map) > self.max_tracked_categories:
+                            oldest_key = min(w_map, key=lambda k: w_map[k][1])
+                            old_w, old_ts = w_map.pop(oldest_key)
+                            if DEFAULT_DECAY_HALF_LIFE_SEC > 0.0:
+                                evicted_w = old_w * math.exp(
+                                    -ln2 * max(0.0, ts_sec_stream - old_ts) / DEFAULT_DECAY_HALF_LIFE_SEC
+                                )
+                            else:
+                                evicted_w = old_w
+                            new_total_w = max(0.0, new_total_w - evicted_w)
+                        self._dirichlet_totals[key] = (new_total_w, ts_sec_stream)
 
         # --- 5. Advance causal state ---
         if mutate:

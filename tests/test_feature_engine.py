@@ -342,3 +342,88 @@ def test_stream_state_converts_tz_aware_timestamps_to_utc() -> None:
 
     assert f_aware["causal_tod_surprisal"] == pytest.approx(f_utc["causal_tod_surprisal"])
     assert f_aware["cat_surprisal_country"] == pytest.approx(f_utc["cat_surprisal_country"])
+
+
+def test_parity_numeric_without_temporal_pack_no_welford_decay() -> None:
+    """When temporal pack is disabled, stream Welford must not decay (matching batch)."""
+    base = datetime(2025, 1, 1, 10, 0, 0)
+    df = pl.DataFrame(
+        {
+            "ts": [base + timedelta(days=40 * i) for i in range(12)],
+            "amount": [10.0, 20.0, 15.0, 25.0, 12.0, 18.0, 22.0, 14.0, 19.0, 21.0, 16.0, 150.0],
+        }
+    )
+    profile = DatasetProfile(
+        profile_id="num_only_no_temp",
+        name="Numeric Without Temporal",
+        timestamp_col="ts",
+        feature_packs=("numeric",),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("amount", dtype="numeric", role="amount"),
+        ),
+    )
+    _assert_batch_stream_parity(df, profile)
+
+
+def test_stream_dirichlet_eviction_subtracts_decayed_weight() -> None:
+    """LRU eviction in Dirichlet counts must subtract the evicted key's decayed weight from totals."""
+    import math
+    from core.features.engine import DEFAULT_DECAY_HALF_LIFE_SEC
+
+    base = datetime(2025, 10, 1, 10, 0, 0)
+    profile = DatasetProfile(
+        profile_id="dir_evict",
+        name="Dirichlet Eviction",
+        timestamp_col="ts",
+        feature_packs=("temporal", "categorical_novelty"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("country", dtype="categorical", role="country", track_novelty=True),
+        ),
+    )
+    engine = FeatureEngine(profile)
+    st = CausalStreamState(profile, engine.plan, max_tracked_categories=16)
+    ln2 = math.log(2.0)
+
+    for i in range(40):
+        ts = base + timedelta(hours=6 * i)
+        st.update_and_extract({"ts": ts, "country": f"C{i}"}, timestamp=ts)
+
+    w_map = st._dirichlet_counts["country"]
+    total_w, last_ts = st._dirichlet_totals["country"]
+    assert len(w_map) == 16
+    assert last_ts is not None
+    expected_total = sum(
+        w_k * math.exp(-ln2 * max(0.0, last_ts - ts_k) / DEFAULT_DECAY_HALF_LIFE_SEC)
+        for w_k, ts_k in w_map.values()
+    )
+    assert total_w == pytest.approx(expected_total, rel=1e-9, abs=1e-9)
+
+
+def test_stream_out_of_order_skips_tod_and_dirichlet_updates() -> None:
+    """Out-of-order events (ts < prev_timestamp) must not corrupt ToD histogram or Dirichlet state."""
+    base = datetime(2025, 10, 1, 10, 0, 0)
+    profile = DatasetProfile(
+        profile_id="ooo_guard",
+        name="Out of Order Guard",
+        timestamp_col="ts",
+        feature_packs=("temporal", "categorical_novelty"),
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("country", dtype="categorical", role="country", track_novelty=True),
+        ),
+    )
+    st = FeatureEngine(profile).create_stream_state()
+    st.update_and_extract({"ts": base + timedelta(hours=2), "country": "US"}, timestamp=base + timedelta(hours=2))
+    tod_hist_before = [list(h) for h in st._tod_hist]
+    tod_last_before = list(st._tod_last_ts)
+    dir_counts_before = dict(st._dirichlet_counts["country"])
+    dir_totals_before = st._dirichlet_totals["country"]
+
+    st.update_and_extract({"ts": base, "country": "DE"}, timestamp=base)
+
+    assert st._tod_hist == tod_hist_before
+    assert st._tod_last_ts == tod_last_before
+    assert st._dirichlet_counts["country"] == dir_counts_before
+    assert st._dirichlet_totals["country"] == dir_totals_before

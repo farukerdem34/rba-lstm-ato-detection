@@ -53,6 +53,94 @@ def test_create_windows_pads_labeled_y_with_zero_not_first_label() -> None:
     assert y_win_unl.tolist() == [-1.0]
 
 
+def test_create_windows_uses_zero_copy_from_numpy() -> None:
+    """create_windows must construct output tensors via torch.from_numpy (no double 3D copy)."""
+    x_num = np.arange(24, dtype=np.float32).reshape(8, 3)
+    x_cat = np.zeros((8, 1), dtype=np.int64)
+    y = np.zeros(8, dtype=np.int64)
+
+    with patch("core.preprocess.torch.from_numpy", wraps=torch.from_numpy) as spy:
+        X_num_t, X_cat_t, y_t = create_windows(x_num, x_cat, y, seq_len=4)
+
+    assert spy.call_count == 3
+    assert X_num_t.shape == (5, 4, 3)
+    assert X_cat_t.shape == (5, 4, 1)
+    assert y_t.shape == (5,)
+    assert X_num_t.dtype == torch.float32
+    assert X_cat_t.dtype == torch.int64
+    assert y_t.dtype == torch.float32
+
+
+def test_reconstruct_from_sdv_samples_aligns_hour_and_weekend_monotonically() -> None:
+    """_reconstruct_from_sdv_samples must honor SDV hour_of_day and is_weekend while staying strictly monotonic."""
+    import pandas as pd
+    from core.synthetic import _reconstruct_from_sdv_samples
+
+    profile = DatasetProfile(
+        profile_id="sdv_align",
+        name="SDV Align",
+        timestamp_col="ts",
+        entity_col="uid",
+        label_col="label",
+        columns=(
+            ColumnSpec("ts", dtype="timestamp"),
+            ColumnSpec("uid", dtype="categorical"),
+            ColumnSpec("amount", dtype="numeric", role="amount"),
+            ColumnSpec("label", dtype="label"),
+        ),
+    )
+    sampled = pd.DataFrame(
+        {
+            "log_delta_sec": [5.0, 4.0, 6.0, 4.5],
+            "hour_of_day": [14.5, 9.25, 22.0, 8.75],
+            "is_weekend": [False, True, True, False],
+            "amount": [10.0, 20.0, 30.0, 40.0],
+        }
+    )
+    start = datetime(2025, 1, 15, 9, 0, 0)  # Wednesday
+    rows = _reconstruct_from_sdv_samples(sampled, profile, entity_id="u1", start_time=start)
+    timestamps = [r["ts"] for r in rows]
+
+    for prev, curr in zip(timestamps, timestamps[1:]):
+        assert curr > prev
+
+    for ts, (_, srow) in zip(timestamps, sampled.iterrows()):
+        expected_hour = int(srow["hour_of_day"])
+        expected_min = min(59, int(round((float(srow["hour_of_day"]) - expected_hour) * 60.0)))
+        assert ts.hour == expected_hour
+        assert ts.minute == expected_min
+        assert (ts.isoweekday() >= 6) == bool(srow["is_weekend"])
+
+
+def test_list_candidate_entities_single_entity_uses_lazy_select_not_full_collect(tmp_path: Path) -> None:
+    """Single-entity listing must aggregate lazily via .select(pl.len(), ...) instead of full collect()."""
+    from core.extract import list_candidate_entities
+
+    src = tmp_path / "single.parquet"
+    pl.DataFrame(
+        {
+            "ts": [datetime(2025, 1, 1, 0, i) for i in range(5)],
+            "label": [0, 0, 1, 0, 1],
+        }
+    ).write_parquet(src)
+    profile = DatasetProfile(
+        profile_id="single_ent",
+        name="Single",
+        timestamp_col="ts",
+        entity_col=None,
+        label_col="label",
+        columns=(ColumnSpec("ts", dtype="timestamp"), ColumnSpec("label", dtype="label")),
+    )
+
+    with patch.object(pl.LazyFrame, "select", wraps=pl.LazyFrame.select, autospec=True) as select_spy:
+        df = list_candidate_entities(str(src), profile)
+
+    assert select_spy.call_count >= 1
+    assert df["entity_id"][0] == "default"
+    assert df["total_events"][0] == 5
+    assert df["anomaly_count"][0] == 2
+
+
 def test_compute_test_errors_mahalanobis_missing_keys_raises_clear_error(tmp_path: Path) -> None:
     """Older val_error_stats.npz without val_mahalanobis must raise ModelCompatibilityError."""
     data_dir = tmp_path / "data"

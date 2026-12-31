@@ -37,7 +37,13 @@ def _scan_path(path: str, fmt: str = "auto", *, infer_schema_length: int = 10000
     if resolved_fmt == "jsonl":
         return pl.scan_ndjson(path, infer_schema_length=infer_schema_length)
     if resolved_fmt == "csv":
-        return pl.scan_csv(path, infer_schema_length=infer_schema_length)
+        lower = path.lower()
+        for suffix in (".gz", ".zst", ".bz2"):
+            if lower.endswith(suffix):
+                lower = lower[: -len(suffix)]
+                break
+        sep = "\t" if lower.endswith(".tsv") else ","
+        return pl.scan_csv(path, separator=sep, infer_schema_length=infer_schema_length)
     raise ValueError(f"Unsupported format {resolved_fmt!r}.")
 
 

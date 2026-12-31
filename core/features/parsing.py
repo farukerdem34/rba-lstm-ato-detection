@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -24,11 +25,27 @@ AUTO_UA_RE = re.compile(AUTO_UA_REGEX)
 NON_DIGIT_PREFIX_RE = re.compile(NON_DIGIT_PREFIX_REGEX)
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
-_UA_BROWSER_RE = re.compile(
-    r"(?i)\b(edg|edge|chrome|chromium|firefox|safari|opera|curl|python-requests|wget|okhttp|go-http-client)\b"
+_UA_BROWSER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("edge", re.compile(r"(?i)\b(?:edg|edge)\b")),
+    ("opera", re.compile(r"(?i)\b(?:opr|opera)\b")),
+    ("curl", re.compile(r"(?i)\bcurl\b")),
+    ("python-requests", re.compile(r"(?i)\bpython-requests\b")),
+    ("wget", re.compile(r"(?i)\bwget\b")),
+    ("okhttp", re.compile(r"(?i)\bokhttp\b")),
+    ("go-http-client", re.compile(r"(?i)\bgo-http-client\b")),
+    ("firefox", re.compile(r"(?i)\bfirefox\b")),
+    ("chromium", re.compile(r"(?i)\bchromium\b")),
+    ("chrome", re.compile(r"(?i)\bchrome\b")),
+    ("safari", re.compile(r"(?i)\bsafari\b")),
 )
-_UA_OS_RE = re.compile(
-    r"(?i)(windows|mac\s*os|macintosh|linux|android|iphone|ipad|ios|ubuntu|debian)"
+_UA_OS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("android", re.compile(r"(?i)\bandroid\b")),
+    ("ios", re.compile(r"(?i)\b(?:iphone|ipad|ios)\b")),
+    ("windows", re.compile(r"(?i)\bwindows\b")),
+    ("macos", re.compile(r"(?i)(?:mac\s*os|macintosh)")),
+    ("ubuntu", re.compile(r"(?i)\bubuntu\b")),
+    ("debian", re.compile(r"(?i)\bdebian\b")),
+    ("linux", re.compile(r"(?i)\blinux\b")),
 )
 
 _FALSY_STRINGS: frozenset[str] = frozenset(
@@ -39,18 +56,30 @@ _TRUTHY_STRINGS: frozenset[str] = frozenset(
 )
 
 
+def _epoch_to_naive_utc(v: float) -> datetime:
+    """Convert epoch seconds, ms, us, or ns float to naive UTC datetime."""
+    if not math.isfinite(v):
+        raise ValueError(f"Non-finite epoch timestamp: {v!r}")
+    av = abs(v)
+    if av >= 1e17:
+        v /= 1e9
+    elif av >= 1e14:
+        v /= 1e6
+    elif av >= 1e11:
+        v /= 1e3
+    return datetime.fromtimestamp(v, tz=UTC).replace(tzinfo=None)
+
+
 def parse_timestamp_value(value: Any, fmt: str | None = None) -> datetime:
-    """Parse datetime, ISO-8601 string, custom strptime format, or epoch seconds to naive UTC datetime."""
+    """Parse datetime, ISO-8601 string, custom strptime format, or epoch s/ms/us/ns to naive UTC datetime."""
+    if isinstance(value, bool):
+        raise ValueError(f"Boolean is not a valid timestamp: {value!r}")
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             return value.astimezone(UTC).replace(tzinfo=None)
         return value
     if isinstance(value, (int, float)):
-        v = float(value)
-        # Support epoch milliseconds if value > 1e12
-        if v > 1e12:
-            v /= 1000.0
-        return datetime.fromtimestamp(v, tz=UTC).replace(tzinfo=None)
+        return _epoch_to_naive_utc(float(value))
 
     text = str(value).strip()
     if fmt:
@@ -75,6 +104,12 @@ def parse_timestamp_value(value: Any, fmt: str | None = None) -> datetime:
             return datetime.strptime(text, fallback)
         except ValueError:
             continue
+
+    try:
+        return _epoch_to_naive_utc(float(text))
+    except ValueError:
+        pass
+
     raise ValueError(f"Unsupported timestamp format: {value!r}")
 
 
@@ -96,16 +131,14 @@ def parse_timestamp_column(df: pl.DataFrame, profile: DatasetProfile) -> pl.Data
         df = df.with_columns(pl.col(ts_col).cast(pl.Datetime("us")).alias(ts_col))
     elif dtype in (pl.String, pl.Utf8):
         parsed: pl.Series | None = None
-        if profile.timestamp_format:
+        candidate_formats = (profile.timestamp_format, None) if profile.timestamp_format else (None,)
+        for fmt in candidate_formats:
             try:
-                parsed = (
-                    df.select(
-                        pl.col(ts_col)
-                        .str.to_datetime(profile.timestamp_format, strict=True)
-                        .cast(pl.Datetime("us"))
-                    )
-                    .to_series()
-                )
+                parsed = df.select(pl.col(ts_col).str.to_datetime(fmt, strict=True)).to_series()
+                if isinstance(parsed.dtype, pl.Datetime) and parsed.dtype.time_zone is not None:
+                    parsed = parsed.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+                parsed = parsed.cast(pl.Datetime("us"))
+                break
             except Exception:  # noqa: BLE001
                 parsed = None
         if parsed is None:
@@ -192,6 +225,8 @@ def extract_ip_subnet(ip_str: str | None) -> str:
         addr = ipaddress.ip_address(text)
     except ValueError:
         return "0.0"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     if isinstance(addr, ipaddress.IPv4Address):
         return f"{addr.packed[0]}.{addr.packed[1]}"
     return str(ipaddress.IPv6Network(f"{addr}/32", strict=False))
@@ -203,9 +238,9 @@ def extract_browser_family(browser_val: str | None, ua_val: str | None) -> str:
         if cleaned != "Unknown":
             return extract_prefix(cleaned, NON_DIGIT_PREFIX_RE, "Unknown", strip=True)
     if ua_val:
-        m = _UA_BROWSER_RE.search(ua_val)
-        if m:
-            return m.group(1).lower()
+        for family, pattern in _UA_BROWSER_PATTERNS:
+            if pattern.search(ua_val):
+                return family
     return "Unknown"
 
 
@@ -215,9 +250,9 @@ def extract_os_family(os_val: str | None, ua_val: str | None) -> str:
         if cleaned != "Unknown":
             return extract_prefix(cleaned, NON_DIGIT_PREFIX_RE, "Unknown", strip=True)
     if ua_val:
-        m = _UA_OS_RE.search(ua_val)
-        if m:
-            return m.group(1).strip().lower()
+        for family, pattern in _UA_OS_PATTERNS:
+            if pattern.search(ua_val):
+                return family
     return "Unknown"
 
 

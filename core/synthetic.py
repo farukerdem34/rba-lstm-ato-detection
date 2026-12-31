@@ -141,9 +141,31 @@ def _reconstruct_from_sdv_samples(
 ) -> list[dict[str, Any]]:
     ts = start_time
     rows: list[dict[str, Any]] = []
+    has_hour = "hour_of_day" in sampled_df.columns
+    has_weekend = "is_weekend" in sampled_df.columns
     for _, srow in sampled_df.iterrows():
         delta_sec = max(30.0, math.expm1(float(srow["log_delta_sec"])))
-        ts = ts + timedelta(seconds=delta_sec)
+        candidate = ts + timedelta(seconds=delta_sec)
+        if has_hour:
+            target_h = float(srow["hour_of_day"])
+            if math.isfinite(target_h):
+                h_clamped = min(23.99, max(0.0, target_h))
+                target_hour = int(h_clamped)
+                target_minute = min(59, int(round((h_clamped - target_hour) * 60.0)))
+                aligned = candidate.replace(
+                    hour=target_hour,
+                    minute=target_minute,
+                    second=candidate.second,
+                    microsecond=0,
+                )
+                if aligned <= ts:
+                    aligned += timedelta(days=1)
+                candidate = aligned
+        if has_weekend:
+            target_weekend = bool(srow["is_weekend"])
+            while (candidate.isoweekday() >= 6) != target_weekend:
+                candidate += timedelta(days=1)
+        ts = candidate
         row: dict[str, Any] = {profile.timestamp_col: ts}
         if profile.entity_col:
             row[profile.entity_col] = entity_id
