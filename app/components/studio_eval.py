@@ -48,6 +48,7 @@ _STATUS_LABEL_KEYS = {
 }
 
 
+@st.fragment
 def render_evaluation_section(
     selected_parquet: str,
     profile: DatasetProfile,
@@ -55,6 +56,11 @@ def render_evaluation_section(
     model_dir: str,
 ) -> None:
     """Render evaluation controls, KPIs, anomaly plots, and filterable test-window table."""
+    pending_updates = st.session_state.pop("_pending_studio_updates", None)
+    if isinstance(pending_updates, dict):
+        for k, v in pending_updates.items():
+            st.session_state[k] = v
+
     if not (has_processed_artifacts(processed_dir) and has_model_artifacts(model_dir)):
         st.info(
             t("studio.eval_not_ready_body", name=os.path.basename(selected_parquet)),
@@ -545,10 +551,9 @@ def render_evaluation_section(
                 alt=t("studio.windows_table_alt"),
             )
 
-            csv_bytes = filtered_df.to_csv(index=False).encode("utf-8")
             st.download_button(
                 t("studio.download_csv_btn"),
-                data=csv_bytes,
+                data=lambda: filtered_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"rba_lstm_test_windows_sigma_{sigma:.1f}.csv",
                 mime="text/csv",
                 icon=":material/download:",

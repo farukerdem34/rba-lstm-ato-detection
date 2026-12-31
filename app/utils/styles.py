@@ -4,9 +4,7 @@ import streamlit as st
 
 
 def inject_global_css() -> None:
-    """Inject restrained motion + polish CSS once per session."""
-    if st.session_state.get("_global_css_injected"):
-        return
+    """Inject restrained motion + polish CSS on every rerun so Streamlit retains it."""
     st.html(
         """
         <style>
@@ -23,4 +21,3 @@ def inject_global_css() -> None:
         """,
         unsafe_allow_javascript=False,
     )
-    st.session_state["_global_css_injected"] = True

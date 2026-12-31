@@ -146,9 +146,12 @@ def render_step_progress_bar(state: dict[str, Any]) -> None:
                 st.caption("→", width="content")
 
 
-def enforce_workflow_gate() -> tuple[str, str, DatasetProfile, EntityWorkspace]:
+def enforce_workflow_gate(
+    state: dict[str, Any] | None = None,
+) -> tuple[str, str, DatasetProfile, EntityWorkspace]:
     """Block Online-Learning SIEM or Model Studio until Steps 1-3 are complete."""
-    state = compute_workflow_state()
+    if state is None:
+        state = compute_workflow_state()
     if state["step4_ready"]:
         return (
             state["dataset_id"],
@@ -258,6 +261,12 @@ def _status_row(
         st.markdown(badge)
 
 
+def _sync_lang_query_param() -> None:
+    lang = normalize_lang(st.session_state.get("lang"))
+    st.session_state["lang"] = lang
+    st.query_params["lang"] = lang
+
+
 def render_workspace_sidebar() -> None:
     """Render language selector and live 6-step linear workflow checklist in the sidebar."""
     with st.sidebar:
@@ -268,6 +277,7 @@ def render_workspace_sidebar() -> None:
             required=True,
             help=TERMS["sidebar_language"],
             key="lang",
+            on_change=_sync_lang_query_param,
             width="stretch",
         )
         st.divider()
