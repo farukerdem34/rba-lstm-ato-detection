@@ -73,7 +73,14 @@ class SQLiteStateStore:
                             f"Unsupported state store schema_version {row[0]}; "
                             f"expected {STORE_SCHEMA_VERSION}. Delete or migrate the database file."
                         )
-                c.execute("PRAGMA journal_mode=WAL")
+                for _attempt in range(10):
+                    try:
+                        c.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or _attempt == 9:
+                            raise
+                        time.sleep(0.02 * (_attempt + 1))
                 c.execute("PRAGMA synchronous=NORMAL")
                 c.execute("BEGIN IMMEDIATE")
                 try:
