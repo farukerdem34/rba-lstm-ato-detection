@@ -17,6 +17,7 @@ def build_uvicorn_kwargs(api_cfg: ApiConfig, *, log_level: str = "info") -> dict
         "host": api_cfg.host,
         "port": api_cfg.port,
         "log_level": log_level,
+        "log_config": None,
         **api_cfg.uvicorn_ssl_kwargs(),
     }
 
@@ -34,6 +35,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> None:
     cfg = WorkerConfig.from_file(args.config) if args.config else WorkerConfig.from_env()
+    cfg.validate()
     configure_logging(cfg.logging)
     uvicorn_kwargs: dict[str, Any] | None = None
     if cfg.api.enabled and not args.no_api:

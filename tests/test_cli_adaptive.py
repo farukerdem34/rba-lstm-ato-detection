@@ -390,6 +390,9 @@ def test_cli_worker_propagates_uvicorn_failure(monkeypatch) -> None:
         class logging:
             level = "INFO"
 
+        def validate(self) -> _FakeCfg:
+            return self
+
     monkeypatch.setattr(worker_cli.WorkerConfig, "from_env", classmethod(lambda cls: _FakeCfg()))
     monkeypatch.setattr(worker_cli, "configure_logging", lambda _cfg: None)
     monkeypatch.setattr(worker_cli, "SIEMWorker", _FakeWorker)

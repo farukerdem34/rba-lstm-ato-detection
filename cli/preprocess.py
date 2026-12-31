@@ -11,12 +11,20 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_artifacts_root_arg
 from cli._profile import resolve_cli_profile
 from core.preprocess import run_preprocessing
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--input-parquet", type=str, required=True, help="Path to single-entity Parquet file")
+    parser.add_argument(
+        "--input-parquet",
+        "--parquet",
+        dest="input_parquet",
+        type=str,
+        required=True,
+        help="Path to single-entity Parquet file",
+    )
     parser.add_argument("--profile", type=str, default=None, help="profile.json path, preset name, or dataset ID")
     parser.add_argument("--output-dir", type=str, default="artifacts/processed", help="Output directory for tensors")
     parser.add_argument("--seq-len", type=int, default=10, help="Sliding window sequence length")
@@ -24,7 +32,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--test-buffer", type=int, default=30, help="Normal buffer size for Test windows")
     parser.add_argument("--fail-window", type=int, default=5, help="Rolling failure-rate window (when outcome role exists)")
     parser.add_argument("--fast-switch-sec", type=int, default=7200, help="Fast country-switch threshold in seconds")
-    parser.add_argument("--artifacts-root", type=str, default="artifacts")
+    add_artifacts_root_arg(parser)
 
 
 def run(args: argparse.Namespace) -> None:

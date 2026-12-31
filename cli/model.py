@@ -12,6 +12,7 @@ if __name__ == "__main__" and __package__ is None:
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from cli._common import add_json_flag
 from core.registry import (
     VersionCompatibilityError,
     list_versions,
@@ -25,7 +26,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
     p_list = sub.add_parser("list", help="List registered model versions")
     p_list.add_argument("--model-dir", type=str, default="artifacts/model", help="Model artifacts directory")
-    p_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    add_json_flag(p_list)
 
     p_rb = sub.add_parser("rollback", help="Roll back active model to a previous or specified version")
     p_rb.add_argument("--model-dir", type=str, default="artifacts/model", help="Model artifacts directory")

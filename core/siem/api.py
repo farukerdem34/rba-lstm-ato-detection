@@ -2,9 +2,8 @@
 
 import hmac
 import logging
-from typing import Any
+from typing import Any, Literal
 
-from core.siem.schema import ANALYST_TAGS
 from core.siem.worker import SIEMWorker
 
 logger = logging.getLogger(__name__)
@@ -24,27 +23,60 @@ def create_app(worker: SIEMWorker) -> Any:
     from fastapi.responses import JSONResponse, PlainTextResponse
     from pydantic import BaseModel, Field
 
+    class HealthResponse(BaseModel):
+        status: Literal["ok", "degraded"]
+        running: bool
+        active_users: int
+        total_events: int
+        events_processed: int
+        duplicates_skipped: int
+        alerts_emitted: int
+        feedback_total: int
+        poll_errors: int
+        consecutive_poll_errors: int
+        dlq_written_total: int
+        dlq_errors_total: int
+        last_poll_at: str | None = None
+        last_poll_duration_seconds: float | None = None
+        last_flush_duration_seconds: float | None = None
+
     class FeedbackRequest(BaseModel):
         user_id: str = Field(..., min_length=1, max_length=256)
         event_index: int = Field(..., ge=0)
-        tag: str = Field(..., min_length=1, max_length=64)
+        tag: Literal["default", "false_positive", "false_negative"]
         analyst_id: str | None = Field(default=None, max_length=256)
         reason: str | None = Field(default=None, max_length=1024)
+
+    class FeedbackResponse(BaseModel):
+        event_index: int
+        tag: Literal["default", "false_positive", "false_negative"]
+        action: str
+        mse_before: float
+        mse_after: float
+        score_before: float
+        score_after: float
+        threshold_before: float
+        threshold_after: float
+        train_loss: float | None = None
 
     def _require_bearer_token(authorization: str | None) -> None:
         expected_token = worker.config.api.token
         if expected_token:
             provided = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
             if not hmac.compare_digest(provided, expected_token):
-                raise HTTPException(status_code=401, detail="Unauthorized")
+                raise HTTPException(
+                    status_code=401,
+                    detail="Unauthorized",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
     app = FastAPI(title="rba_lstm SIEM Worker API", version="0.1.0")
 
-    @app.get("/health")
+    @app.get("/health", response_model=HealthResponse)
     def health() -> dict[str, Any]:
         return worker.health_snapshot()
 
-    @app.get("/ready")
+    @app.get("/ready", response_model=HealthResponse)
     def ready() -> JSONResponse:
         snap = worker.health_snapshot()
         is_ready = bool(snap["running"]) and snap["consecutive_poll_errors"] == 0
@@ -58,17 +90,12 @@ def create_app(worker: SIEMWorker) -> Any:
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
-    @app.post("/feedback")
+    @app.post("/feedback", response_model=FeedbackResponse)
     def feedback(
         body: FeedbackRequest,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer_token(authorization)
-        if body.tag not in ANALYST_TAGS:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid tag {body.tag!r}; expected one of {ANALYST_TAGS}",
-            )
         try:
             result = worker.submit_feedback(body.user_id, body.event_index, body.tag)
         except KeyError as exc:
