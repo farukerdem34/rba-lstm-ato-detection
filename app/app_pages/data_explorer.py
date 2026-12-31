@@ -851,14 +851,14 @@ with st.container(border=True):
                         )
                     with sc3:
                         s_seed = st.number_input(
-                            "Seed",
+                            t("explorer.seed_label"),
                             min_value=0,
                             max_value=99999,
                             value=42,
                             help=TERMS["seed"],
                         )
                         s_epochs = st.number_input(
-                            "SDV epochs",
+                            t("explorer.sdv_epochs_label"),
                             min_value=10,
                             max_value=200,
                             value=30,
@@ -1037,7 +1037,7 @@ with st.container(border=True):
                     else:
                         k4.metric(
                             t("explorer.metric_anomalies"),
-                            "Unlabeled",
+                            t("explorer.unlabeled_value"),
                             help=TERMS["explorer_metric_anomalies"],
                             border=True,
                             height="stretch",
@@ -1062,7 +1062,7 @@ with st.container(border=True):
                     else:
                         feat_df, num_cols, cat_cols = load_engineered_features(active_ws.events_path, prof)
                         st.caption(
-                            f"Numeric features: {len(num_cols)} · Embedded categoricals: {len(cat_cols)}",
+                            t("explorer.features_summary", n_num=len(num_cols), n_cat=len(cat_cols)),
                             help=TERMS["causal_features"],
                         )
                         st.dataframe(

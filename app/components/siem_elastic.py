@@ -267,21 +267,30 @@ def render_elastic_siem_workspace() -> None:
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            seq_len = st.number_input("seq_len", min_value=2, max_value=30, key="es_seq_len", help=TERMS["seq_len"])
+            seq_len = st.number_input(
+                t("studio.seq_len_label"), min_value=2, max_value=30, key="es_seq_len", help=TERMS["seq_len"]
+            )
             warmup_events = st.number_input(
-                "Warmup events", min_value=5, max_value=200, key="es_warmup", help=TERMS["siem_warmup"]
+                t("siem.warmup_label"), min_value=5, max_value=200, key="es_warmup", help=TERMS["siem_warmup"]
             )
         with c2:
-            hidden_dim = st.selectbox("Hidden dim", options=[16, 32, 64], key="es_hidden", help=TERMS["hidden_dim"])
+            hidden_dim = st.selectbox(
+                t("siem.hidden_dim_label"), options=[16, 32, 64], key="es_hidden", help=TERMS["hidden_dim"]
+            )
             rnn_type = st.segmented_control(
-                "Backbone", options=["lstm", "gru"], required=True, key="es_rnn", help=TERMS["rnn_type"]
+                t("siem.backbone_label"), options=["lstm", "gru"], required=True, key="es_rnn", help=TERMS["rnn_type"]
             )
         with c3:
             sigma = st.slider(
-                "Sigma", min_value=1.0, max_value=10.0, step=0.25, key="es_sigma", help=TERMS["threshold_sigma"]
+                t("siem.sigma_label"),
+                min_value=1.0,
+                max_value=10.0,
+                step=0.25,
+                key="es_sigma",
+                help=TERMS["threshold_sigma"],
             )
             scoring_mode = st.segmented_control(
-                "Scoring",
+                t("siem.scoring_label"),
                 options=["mse", "mahalanobis"],
                 required=True,
                 key="es_scoring",
@@ -304,7 +313,7 @@ def render_elastic_siem_workspace() -> None:
         t1, t2 = st.columns(2)
         with t1:
             adaptive_threshold = st.toggle(
-                "Adaptive threshold", key="es_adaptive", help=TERMS["siem_adaptive_threshold"]
+                t("siem.adaptive_threshold_label"), key="es_adaptive", help=TERMS["siem_adaptive_threshold"]
             )
         with t2:
             enable_rule_escalation = st.toggle(
@@ -459,7 +468,7 @@ def render_elastic_siem_workspace() -> None:
             )
         with sc4:
             synth_seed = st.number_input(
-                "Seed",
+                t("explorer.seed_label"),
                 min_value=0,
                 max_value=99999,
                 value=42,
@@ -470,7 +479,7 @@ def render_elastic_siem_workspace() -> None:
         opt_c1, opt_c2, opt_c3 = st.columns([1, 1.2, 1.8], vertical_alignment="bottom")
         with opt_c1:
             synth_epochs = st.number_input(
-                "SDV epochs",
+                t("explorer.sdv_epochs_label"),
                 min_value=10,
                 max_value=200,
                 value=30,
@@ -643,9 +652,15 @@ def render_elastic_siem_workspace() -> None:
         if kibana_url:
             links = _kibana_quick_links(kibana_url)
             lc1, lc2, lc3 = st.columns(3)
-            lc1.link_button("Kibana Dashboard", links["dashboard"], icon=":material/dashboard:", width="stretch")
-            lc2.link_button("Kibana Discover", links["discover"], icon=":material/search:", width="stretch")
-            lc3.link_button("Detection Rules", links["rules"], icon=":material/security:", width="stretch")
+            lc1.link_button(
+                t("siem.es_kibana_dashboard_btn"), links["dashboard"], icon=":material/dashboard:", width="stretch"
+            )
+            lc2.link_button(
+                t("siem.es_kibana_discover_btn"), links["discover"], icon=":material/search:", width="stretch"
+            )
+            lc3.link_button(
+                t("siem.es_kibana_rules_btn"), links["rules"], icon=":material/security:", width="stretch"
+            )
 
         if not all_alerts:
             st.info(t("siem.es_waiting_events_info"), icon=":material/hourglass_empty:")

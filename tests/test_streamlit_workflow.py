@@ -237,3 +237,92 @@ def test_siem_unlabeled_stream_never_marks_fp_and_stops_cleanly_at_end(tmp_path:
     # Unlabeled replay events must not be labeled FP or TN in the alert table
     table_df = at.dataframe[0].value
     assert set(table_df["outcome"].unique()).issubset({""})
+
+
+def test_in_memory_sink_summary_matches_full_scan_with_eviction() -> None:
+    from datetime import UTC, datetime
+
+    from core.siem.adapters import InMemorySink
+    from core.siem.engine import summarize_siem_alerts
+    from core.siem.schema import EventRecord, SIEMAlert
+
+    sink = InMemorySink(max_events=3)
+    tiers = ["ALLOW", "MFA", "ALERT", "BLOCK", "ALLOW"]
+    for i, tier in enumerate(tiers):
+        ev = EventRecord(
+            timestamp=datetime.now(UTC),
+            entity_id="u1",
+            fields={},
+            source="replay",
+        )
+        sink.emit(
+            SIEMAlert(
+                event=ev,
+                event_index=i,
+                score=float(i),
+                threshold=1.5,
+                percentile=0.5,
+                tier=tier,
+                tier_level=0,
+                scoring_mode="mse",
+                ml_tier=tier,
+                escalated=(tier == "BLOCK"),
+                triggered_rules=("r1",) if tier == "BLOCK" else (),
+                top_reasons=(),
+                phase="MONITORING",
+                inference_ms=float(i + 1),
+            )
+        )
+    inc = sink.summary()
+    full = summarize_siem_alerts(sink.alerts)
+    for key in (
+        "total_processed",
+        "tier_counts",
+        "high_alerts",
+        "mfa_count",
+        "escalated_count",
+        "avg_inference_ms",
+        "monitoring_allow_rate",
+    ):
+        assert inc[key] == full[key]
+
+    sink.clear()
+    assert sink.summary()["total_processed"] == 0
+    assert sink.summary()["avg_inference_ms"] == 0.0
+
+
+def test_global_css_injected_without_session_guard(monkeypatch) -> None:
+    import streamlit as st
+
+    from app.utils.styles import inject_global_css
+
+    calls: list[str] = []
+    monkeypatch.setattr(st, "html", lambda body, **_: calls.append(body))
+    inject_global_css()
+    inject_global_css()
+    assert len(calls) == 2
+    assert "<style>" in calls[0] and "<style>" in calls[1]
+
+
+def test_siem_live_timeline_uses_lttb_and_hides_symbols_above_300_points(monkeypatch) -> None:
+    import pandas as pd
+    import streamlit as st
+
+    from app.utils.charts import render_siem_live_timeline
+
+    captured: list[dict] = []
+    monkeypatch.setattr(st, "echarts_chart", lambda option, **_: captured.append(option))
+
+    small_df = pd.DataFrame(
+        {"event_idx": range(50), "score": [0.1] * 50, "tier": ["ALLOW"] * 50, "source": ["replay"] * 50}
+    )
+    render_siem_live_timeline(small_df, thresholds={"MFA": 1.0, "ALERT": 2.0, "BLOCK": 3.0})
+    assert captured[-1]["series"][0]["showSymbol"] is True
+    assert "sampling" not in captured[-1]["series"][0]
+
+    large_df = pd.DataFrame(
+        {"event_idx": range(350), "score": [0.1] * 350, "tier": ["ALLOW"] * 350, "source": ["replay"] * 350}
+    )
+    render_siem_live_timeline(large_df, thresholds={"MFA": 1.0, "ALERT": 2.0, "BLOCK": 3.0})
+    assert captured[-1]["series"][0]["showSymbol"] is False
+    assert captured[-1]["series"][0]["sampling"] == "lttb"
