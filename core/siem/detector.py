@@ -31,6 +31,7 @@ from core.siem._state_codec import (
 )
 from core.siem.drift import (
     MultiEventPersistenceTracker,
+    TimeDecayedStats,
     UndoableChangePointDetector,
     compute_outlier_derate_weight,
 )
@@ -166,6 +167,7 @@ class StreamingDetector:
         dedup_cache_size: int = 10_000,
         out_of_order_policy: str = "allow",
         decay_half_life_sec: float = 14.0 * 86_400.0,
+        use_time_decayed_stats: bool = False,
         enable_change_point: bool = True,
         enable_persistence_tracker: bool = True,
         enable_outlier_derating: bool = True,
@@ -243,6 +245,7 @@ class StreamingDetector:
         self.fn_ttl: int = int(fn_ttl)
         self.feedback_lr_scale: float = float(feedback_lr_scale)
         self.decay_half_life_sec: float = float(decay_half_life_sec)
+        self.use_time_decayed_stats: bool = bool(use_time_decayed_stats)
         self.enable_change_point: bool = bool(enable_change_point)
         self.enable_persistence_tracker: bool = bool(enable_persistence_tracker)
         self.enable_outlier_derating: bool = bool(enable_outlier_derating)
@@ -386,6 +389,8 @@ class StreamingDetector:
         self._persistence_tracker = MultiEventPersistenceTracker()
         self._cp_snapshot_bytes: bytes | None = None
         self._last_outlier_weight: float = 1.0
+        self._tds_mse = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
+        self._tds_maha = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
 
     @property
     def has_mahalanobis_stats(self) -> bool:
@@ -494,6 +499,15 @@ class StreamingDetector:
             }
         mean = float(np.mean(val_errs))
         std = float(np.std(val_errs))
+        if self.use_time_decayed_stats and self.adaptive_threshold:
+            tds = (
+                self._tds_maha
+                if self.scoring_mode == "mahalanobis" and self._tds_maha.count >= 5
+                else self._tds_mse
+            )
+            if tds.count >= 5:
+                mean = float(tds.mean)
+                std = float(tds.std)
         if self.adaptive_threshold:
             std = max(std, 0.15 * abs(mean))
         return {
@@ -1083,17 +1097,25 @@ class StreamingDetector:
                 self._res_buffer.append(res)
                 self._res_ids.append(w[3])
         self._calibrated_mse_errors = np.asarray(self._adaptive_mse_buffer, dtype=np.float64)
+        base_ts = self._last_timestamp.timestamp() if self._last_timestamp is not None else 0.0
+        self._tds_mse = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
+        if self.use_time_decayed_stats:
+            for err in self._adaptive_mse_buffer:
+                self._tds_mse.update(err, base_ts, weight=1.0)
 
         self._update_mahalanobis_stats()
         self._score_normalizer = None
         self._adaptive_maha_buffer.clear()
         self._adaptive_maha_ids.clear()
+        self._tds_maha = TimeDecayedStats(decay_half_life_sec=self.decay_half_life_sec)
         if self.has_mahalanobis_stats:
             for res, w_ids in zip(self._res_buffer, self._res_ids):
                 d = self._maha_distance(res)
                 if d is not None and math.isfinite(d):
                     self._adaptive_maha_buffer.append(d)
                     self._adaptive_maha_ids.append(w_ids)
+                    if self.use_time_decayed_stats:
+                        self._tds_maha.update(d, base_ts, weight=1.0)
             self._calibrated_maha_errors = np.asarray(self._adaptive_maha_buffer, dtype=np.float64)
 
     def _score_window(self, num_seq: np.ndarray, cat_seq: np.ndarray) -> tuple[float, float | None, float]:
@@ -1657,11 +1679,15 @@ class StreamingDetector:
                     self._adaptive_mse_ids.append(window_ids)
                     self._res_buffer.append(last_res)
                     self._res_ids.append(window_ids)
+                    if self.use_time_decayed_stats:
+                        self._tds_mse.update(mse_score, event.timestamp.timestamp(), weight=w_t)
             else:
                 if math.isfinite(mse_score) and (self.adaptive_threshold or not self.has_mahalanobis_stats):
                     if self.adaptive_threshold:
                         self._adaptive_mse_buffer.append(mse_score)
                         self._adaptive_mse_ids.append(window_ids)
+                        if self.use_time_decayed_stats:
+                            self._tds_mse.update(mse_score, event.timestamp.timestamp(), weight=w_t)
                     self._res_buffer.append(last_res)
                     self._res_ids.append(window_ids)
                     self._normal_updates_since_maha += 1
@@ -1673,6 +1699,8 @@ class StreamingDetector:
                     if self.adaptive_threshold and maha_score is not None and math.isfinite(maha_score):
                         self._adaptive_maha_buffer.append(maha_score)
                         self._adaptive_maha_ids.append(window_ids)
+                        if self.use_time_decayed_stats:
+                            self._tds_maha.update(maha_score, event.timestamp.timestamp(), weight=w_t)
 
         # UndoableChangePointDetector on non-BLOCK, non-rule-escalated MONITORING scores
         if phase == "MONITORING" and self.enable_change_point and math.isfinite(score):
