@@ -8,7 +8,7 @@ from typing import Any
 
 from core.presets import ecs_auth_profile
 from core.siem.adapters import InMemorySink
-from core.siem.config import ApiConfig, DetectorConfig, ElasticConfig, StateConfig, WorkerConfig
+from core.siem.config import ElasticConfig, WorkerConfig
 from core.siem.live_session import (
     CompositeAlertSink,
     LiveElasticSession,
@@ -22,134 +22,15 @@ from core.siem.live_session import (
     test_elasticsearch_connection as check_elasticsearch_connection,
 )
 from core.siem.schema import EventRecord
+from tests.conftest import FakeESClient, make_ecs_event
 
 
-class _NotFoundError(Exception):
-    status_code = 404
+class _FixedDateTime(datetime):
+    fixed_now: datetime = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
 
-
-class _FakeILM:
-    def __init__(self) -> None:
-        self.policies: dict[str, dict[str, Any]] = {}
-
-    def put_lifecycle(self, *, name: str, body: dict[str, Any]) -> dict[str, Any]:
-        self.policies[name] = body
-        return {"acknowledged": True}
-
-
-class _FakeIndices:
-    def __init__(self) -> None:
-        self.templates: dict[str, dict[str, Any]] = {}
-
-    def put_index_template(self, *, name: str, body: dict[str, Any]) -> dict[str, Any]:
-        self.templates[name] = body
-        return {"acknowledged": True}
-
-
-class _FakeCluster:
-    def health(self) -> dict[str, Any]:
-        return {"status": "yellow", "number_of_nodes": 1}
-
-
-class _FakeESClient:
-    def __init__(
-        self,
-        *,
-        indices: dict[str, list[dict[str, Any]]] | None = None,
-        fail_search: bool = False,
-    ) -> None:
-        self.ilm = _FakeILM()
-        self.indices = _FakeIndices()
-        self.cluster = _FakeCluster()
-        self.store: dict[str, list[dict[str, Any]]] = {k: list(v) for k, v in (indices or {}).items()}
-        self.fail_search = fail_search
-        self.pit_counter = 0
-        self.pit_index: dict[str, str] = {}
-        self.closed_pits: list[str] = []
-        self.closed = False
-
-    def info(self) -> dict[str, Any]:
-        return {"cluster_name": "test-cluster", "version": {"number": "9.6.0"}}
-
-    def count(self, *, index: str) -> dict[str, Any]:
-        if index not in self.store:
-            raise _NotFoundError(f"index_not_found_exception: {index}")
-        return {"count": len(self.store[index])}
-
-    def open_point_in_time(self, *, index: str, keep_alive: str) -> dict[str, Any]:
-        if self.fail_search:
-            raise RuntimeError("cluster unreachable")
-        self.pit_counter += 1
-        pit_id = f"pit-{self.pit_counter}"
-        self.pit_index[pit_id] = index
-        return {"id": pit_id}
-
-    def close_point_in_time(self, *, id: str) -> dict[str, Any]:
-        self.closed_pits.append(id)
-        return {"succeeded": True}
-
-    def search(self, *, body: dict[str, Any]) -> dict[str, Any]:
-        if self.fail_search:
-            raise RuntimeError("cluster unreachable")
-        pit_id = body["pit"]["id"]
-        idx = self.pit_index[pit_id]
-        docs = self.store.get(idx, [])
-        size = int(body.get("size", 200))
-        search_after = body.get("search_after")
-        start = 0
-        if search_after is not None:
-            last_doc_id = int(search_after[1])
-            start = last_doc_id + 1
-        slice_docs = docs[start : start + size]
-        hits = [
-            {
-                "_index": idx,
-                "_id": doc.get("event", {}).get("id", f"doc-{start + i}"),
-                "_source": doc,
-                "sort": [doc.get("@timestamp", ""), start + i],
-            }
-            for i, doc in enumerate(slice_docs)
-        ]
-        return {"pit_id": pit_id, "hits": {"hits": hits}}
-
-    def bulk(self, *, operations: list[dict[str, Any]], refresh: str | None = None) -> dict[str, Any]:
-        items = []
-        for i in range(0, len(operations), 2):
-            action_meta = operations[i]
-            action_name = next(iter(action_meta))
-            meta = action_meta[action_name]
-            doc = operations[i + 1]
-            idx = meta["_index"]
-            self.store.setdefault(idx, []).append(doc)
-            items.append({action_name: {"_index": idx, "_id": meta.get("_id"), "status": 201}})
-        return {"errors": False, "items": items}
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _sample_ecs_event(user_id: str, idx: int, ts: datetime) -> dict[str, Any]:
-    return {
-        "@timestamp": ts.isoformat(),
-        "ecs": {"version": "8.11.0"},
-        "event": {
-            "id": f"{user_id}-ev-{idx}",
-            "category": ["authentication"],
-            "outcome": "success",
-        },
-        "user": {"id": user_id, "name": user_id},
-        "source": {
-            "ip": "10.0.0.1",
-            "as": {"number": 15169},
-            "geo": {"country_iso_code": "US", "city_name": "Mountain View"},
-        },
-        "user_agent": {
-            "original": "Mozilla/5.0",
-            "name": "Chrome",
-            "os": {"full": "macOS 15"},
-            "device": {"name": "Mac"},
-        },
-    }
+    @classmethod
+    def now(cls, tz=None):  # type: ignore[override]
+        return cls.fixed_now if tz is None else cls.fixed_now.astimezone(tz)
 
 
 def test_load_elastic_env_file_supports_local_and_rba_vars(tmp_path: Path) -> None:
@@ -180,7 +61,7 @@ def test_load_elastic_env_file_supports_local_and_rba_vars(tmp_path: Path) -> No
 
 
 def test_connection_and_provisioning_helpers() -> None:
-    fake = _FakeESClient(indices={"rba-lstm-demo-auth": [{"event": {"id": "1"}}]})
+    fake = FakeESClient(indices={"rba-lstm-demo-auth": [{"event": {"id": "1"}}]})
     cfg = ElasticConfig(source_index="rba-lstm-demo-auth", alert_index="rba-lstm-alerts")
 
     info = check_elasticsearch_connection(cfg, client=fake)
@@ -227,25 +108,15 @@ def test_composite_alert_sink_forwards_all_calls() -> None:
     assert (s2.emitted, s2.flushed, s2.closed) == (1, 1, 1)
 
 
-def test_live_elastic_session_poll_inject_feedback_and_error_handling(tmp_path: Path) -> None:
+def test_live_elastic_session_poll_inject_feedback_and_error_handling(worker_config: WorkerConfig) -> None:
     base_ts = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
     src_docs = [
-        _sample_ecs_event("alice", i, base_ts + timedelta(minutes=i)) for i in range(6)
+        make_ecs_event("alice", i, base_ts + timedelta(minutes=i)) for i in range(6)
     ] + [
-        _sample_ecs_event("bob", i, base_ts + timedelta(minutes=10 + i)) for i in range(6)
+        make_ecs_event("bob", i, base_ts + timedelta(minutes=10 + i)) for i in range(6)
     ]
-    fake = _FakeESClient(indices={"rba-lstm-demo-auth": src_docs})
-    cfg = WorkerConfig(
-        elastic=ElasticConfig(
-            source_index="rba-lstm-demo-auth",
-            alert_index="rba-lstm-alerts",
-            batch_size=50,
-        ),
-        state=StateConfig(db_path=str(tmp_path / "state.db")),
-        detector=DetectorConfig(seq_len=3, warmup_events=4, hidden_dim=8, num_layers=1),
-        api=ApiConfig(enabled=False),
-    )
-    session = LiveElasticSession(cfg, client=fake, ensure_template=True, reset_state=True)
+    fake = FakeESClient(indices={"rba-lstm-demo-auth": src_docs})
+    session = LiveElasticSession(worker_config, client=fake, ensure_template=True, reset_state=True)
     try:
         res = session.poll_once()
         assert res["processed"] == 12
@@ -275,7 +146,7 @@ def test_live_elastic_session_poll_inject_feedback_and_error_handling(tmp_path: 
         assert alice_ev.analyst_tag == "default"
 
         # Inject a new ECS event directly into Elasticsearch source index and poll it
-        new_ev = EventRecord.from_ecs_dict(_sample_ecs_event("alice", 99, base_ts + timedelta(hours=2)))
+        new_ev = EventRecord.from_ecs_dict(make_ecs_event("alice", 99, base_ts + timedelta(hours=2)))
         injected_n = session.inject_events_to_source([new_ev])
         assert injected_n == 1
         res2 = session.poll_once()
@@ -350,19 +221,17 @@ def test_generate_synthetic_entity_without_saving_parquet(tmp_path: Path) -> Non
     assert list(tmp_path.iterdir()) == []
 
 
-def test_seed_synthetic_entity_to_source_uses_synthetic_module(tmp_path: Path) -> None:
-    fake = _FakeESClient()
-    cfg = WorkerConfig(
-        elastic=ElasticConfig(
-            source_index="rba-lstm-demo-auth",
-            alert_index="rba-lstm-alerts",
-            batch_size=50,
-        ),
-        state=StateConfig(db_path=str(tmp_path / "state.db")),
-        detector=DetectorConfig(seq_len=4, warmup_events=10, hidden_dim=8, num_layers=1),
-        api=ApiConfig(enabled=False),
-    )
-    session = LiveElasticSession(cfg, client=fake, ensure_template=True, reset_state=True)
+def test_seed_synthetic_entity_to_source_uses_synthetic_module(
+    worker_config: WorkerConfig,
+    monkeypatch,
+) -> None:
+    from core.siem import live_session
+
+    monkeypatch.setattr(live_session, "datetime", _FixedDateTime)
+    fake = FakeESClient()
+    worker_config.detector.seq_len = 4
+    worker_config.detector.warmup_events = 10
+    session = LiveElasticSession(worker_config, client=fake, ensure_template=True, reset_state=True)
     try:
         res = session.seed_synthetic_entity_to_source(
             user_id="synth_es_01",
@@ -379,7 +248,7 @@ def test_seed_synthetic_entity_to_source_uses_synthetic_module(tmp_path: Path) -
         stored = fake.store["rba-lstm-demo-auth"]
         assert len(stored) == res["indexed"]
         last_ts = datetime.fromisoformat(stored[-1]["@timestamp"].replace("Z", "+00:00"))
-        assert abs((datetime.now(UTC) - last_ts).total_seconds()) < 10.0
+        assert last_ts == _FixedDateTime.fixed_now
 
         poll_res = session.poll_once()
         assert poll_res["processed"] == res["indexed"]
@@ -388,11 +257,13 @@ def test_seed_synthetic_entity_to_source_uses_synthetic_module(tmp_path: Path) -
         session.close()
 
 
-def test_index_dataframe_to_elasticsearch_chunks_and_maps_rba_profile() -> None:
+def test_index_dataframe_to_elasticsearch_chunks_and_maps_rba_profile(monkeypatch) -> None:
     from core.presets import rba_dataset_profile
+    from core.siem import live_session
     from core.siem.live_session import index_dataframe_to_elasticsearch
     from core.synthetic import generate_synthetic_entity
 
+    monkeypatch.setattr(live_session, "datetime", _FixedDateTime)
     prof = rba_dataset_profile()
     df, _, _ = generate_synthetic_entity(
         prof,
@@ -404,16 +275,7 @@ def test_index_dataframe_to_elasticsearch_chunks_and_maps_rba_profile() -> None:
         save_parquet=False,
     )
 
-    class _CountingBulkClient(_FakeESClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.bulk_calls = 0
-
-        def bulk(self, *, operations: list[dict[str, Any]], refresh: str | None = None) -> dict[str, Any]:
-            self.bulk_calls += 1
-            return super().bulk(operations=operations, refresh=refresh)
-
-    fake = _CountingBulkClient()
+    fake = FakeESClient()
     cfg = ElasticConfig(source_index="rba-lstm-rba-auth")
     res = index_dataframe_to_elasticsearch(
         df,
@@ -427,9 +289,9 @@ def test_index_dataframe_to_elasticsearch_chunks_and_maps_rba_profile() -> None:
     assert res["indexed"] == df.height
     assert res["index"] == "rba-lstm-rba-auth"
     assert res["entity_id"] == "rba_synth_01"
-    assert fake.bulk_calls >= 2
+    assert len(fake.bulk_calls) >= 2
     docs = fake.store["rba-lstm-rba-auth"]
     assert len(docs) == df.height
     assert docs[0]["event"]["category"] == ["authentication"]
     last_ts = datetime.fromisoformat(docs[-1]["@timestamp"].replace("Z", "+00:00"))
-    assert abs((datetime.now(UTC) - last_ts).total_seconds()) < 10.0
+    assert last_ts == _FixedDateTime.fixed_now

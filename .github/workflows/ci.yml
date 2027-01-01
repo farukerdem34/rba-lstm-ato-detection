@@ -22,7 +22,7 @@ jobs:
         run: uv sync --frozen --group dev
 
       - name: Run ruff
-        run: uv run ruff check core cli app tests
+        run: uv run ruff check .
 
   test:
     runs-on: ubuntu-latest
@@ -40,10 +40,33 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --frozen --group dev --extra app --extra api --extra elastic
+        run: uv sync --frozen --group dev --extra all
 
       - name: Run tests
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
         run: uv run pytest -n auto -q --cov=core --cov=cli --cov-report=term-missing
+
+  sidecar-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install sidecar-only dependencies
+        run: uv sync --frozen --group dev --extra elastic --extra api
+
+      - name: Run sidecar isolation tests (no polars/streamlit)
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          uv run python -c "import core.siem.worker, core.siem.api, core.siem.elastic_source, core.siem.elastic_sink, sys; assert 'polars' not in sys.modules and 'streamlit' not in sys.modules"
+          uv run pytest -q tests/test_worker_api.py tests/test_elastic_source.py tests/test_elastic_sink.py

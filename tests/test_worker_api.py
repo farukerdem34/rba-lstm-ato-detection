@@ -269,14 +269,24 @@ def test_worker_run_forever_updates_running_under_metrics_lock(tmp_path) -> None
         }
     )
     worker = SIEMWorker(cfg, source=_MockSource([]), sink=_MockSink())
+    entered = threading.Event()
+    orig_run_once = worker.run_once
+
+    def _run_once_and_signal() -> dict[str, int]:
+        entered.set()
+        return orig_run_once()
+
+    worker.run_once = _run_once_and_signal  # type: ignore[method-assign]
     stop = threading.Event()
     t = threading.Thread(target=worker.run_forever, kwargs={"stop_event": stop})
     t.start()
     try:
-        assert worker.health_snapshot()["running"] in (True, False)
+        assert entered.wait(timeout=5.0), "worker.run_forever never entered poll loop"
+        assert worker.health_snapshot()["running"] is True
         stop.set()
     finally:
         t.join(timeout=5.0)
+    assert not t.is_alive()
     assert worker.health_snapshot()["running"] is False
 
 
