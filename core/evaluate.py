@@ -71,6 +71,21 @@ def compute_f_beta(y_true: np.ndarray, y_pred: np.ndarray, beta: float = 2.0) ->
     return float(f_score), float(precision), float(recall)
 
 
+def align_window_errors(
+    recon: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    last_step_only: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (window_mse_errors, last_step_residuals) with explicit timestep alignment."""
+    last_res = recon[:, -1, :] - target[:, -1, :]
+    if last_step_only:
+        err = torch.mean(last_res ** 2, dim=1)
+    else:
+        err = torch.mean((recon - target) ** 2, dim=[1, 2])
+    return err, last_res
+
+
 def compute_test_errors(
     data_dir: str,
     model_dir: str,
@@ -101,6 +116,8 @@ def compute_test_errors(
         num_layers=mcfg["num_layers"],
         dropout=mcfg["dropout"],
         rnn_type=mcfg.get("rnn_type", "lstm"),
+        use_cat_heads=bool(mcfg.get("use_cat_heads", False)),
+        transfer_encoder_state=bool(mcfg.get("transfer_encoder_state", False)),
     )
     try:
         model.load_state_dict(
@@ -125,11 +142,7 @@ def compute_test_errors(
     with torch.no_grad():
         for batch_num, batch_cat in test_loader:
             recon = model(batch_num, batch_cat)
-            last_res = recon[:, -1, :] - batch_num[:, -1, :]
-            if last_step_only:
-                err = torch.mean(last_res ** 2, dim=1)
-            else:
-                err = torch.mean((recon - batch_num) ** 2, dim=[1, 2])
+            err, last_res = align_window_errors(recon, batch_num, last_step_only=last_step_only)
             test_mse_list.extend(err.numpy())
             last_residuals_list.append(last_res.numpy())
             last_sq_errors_list.append((last_res ** 2).numpy())

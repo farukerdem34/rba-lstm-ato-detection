@@ -28,12 +28,18 @@ class LSTMAutoencoder(nn.Module):
         num_layers: int = 2,
         dropout: float = 0.2,
         rnn_type: str = "lstm",
+        *,
+        use_cat_heads: bool = False,
+        transfer_encoder_state: bool = False,
     ):
         super().__init__()
         rnn_key = rnn_type.lower()
         if rnn_key not in ("lstm", "gru"):
             raise ValueError(f"Desteklenmeyen rnn_type: {rnn_type!r}. 'lstm' veya 'gru' olmalıdır.")
         self.rnn_type = rnn_key
+        self.use_cat_heads = bool(use_cat_heads)
+        self.transfer_encoder_state = bool(transfer_encoder_state)
+        self.cat_dims = list(cat_dims)
 
         self.embeddings = nn.ModuleList([
             nn.Embedding(num_embeddings=sz, embedding_dim=min(16, (sz + 1) // 2))
@@ -59,8 +65,12 @@ class LSTMAutoencoder(nn.Module):
             dropout=rnn_dropout,
         )
         self.reconstruct_num = nn.Linear(hidden_dim, num_dim)
+        if self.use_cat_heads:
+            self.cat_heads = nn.ModuleList([
+                nn.Linear(hidden_dim, sz) for sz in cat_dims
+            ])
 
-    def forward(self, x_num: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
+    def _encode_decode(self, x_num: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
         if len(self.embeddings) > 0:
             emb_out = [emb(x_cat[:, :, i]) for i, emb in enumerate(self.embeddings)]
             x_emb = torch.cat(emb_out, dim=-1)
@@ -69,9 +79,27 @@ class LSTMAutoencoder(nn.Module):
             x = x_num
 
         if self.rnn_type == "lstm":
-            _, (hn, _) = self.encoder(x)
+            _, (hn, cn) = self.encoder(x)
+            latent = hn[-1].unsqueeze(1).repeat(1, x.size(1), 1)
+            dec_out, _ = self.decoder(latent, (hn, cn)) if self.transfer_encoder_state else self.decoder(latent)
         else:
             _, hn = self.encoder(x)
-        latent = hn[-1].unsqueeze(1).repeat(1, x.size(1), 1)
-        dec_out, _ = self.decoder(latent)
+            latent = hn[-1].unsqueeze(1).repeat(1, x.size(1), 1)
+            dec_out, _ = self.decoder(latent, hn) if self.transfer_encoder_state else self.decoder(latent)
+        return dec_out
+
+    def forward_with_cat(
+        self,
+        x_num: torch.Tensor,
+        x_cat: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Return (reconstructed_num, cat_logits_list); cat_logits_list is empty when use_cat_heads=False."""
+        dec_out = self._encode_decode(x_num, x_cat)
+        recon_num = self.reconstruct_num(dec_out)
+        if self.use_cat_heads:
+            return recon_num, [head(dec_out) for head in self.cat_heads]
+        return recon_num, []
+
+    def forward(self, x_num: torch.Tensor, x_cat: torch.Tensor) -> torch.Tensor:
+        dec_out = self._encode_decode(x_num, x_cat)
         return self.reconstruct_num(dec_out)

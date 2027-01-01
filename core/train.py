@@ -49,6 +49,38 @@ def _fit_mahalanobis_stats(val_residuals: np.ndarray, reg_eps: float = 1e-5) -> 
     }
 
 
+def _fit_oof_mahalanobis_stats(
+    residuals: np.ndarray,
+    n_folds: int,
+    reg_eps: float = 1e-5,
+) -> dict[str, np.ndarray]:
+    """Fit full-data Mahalanobis parameters with K-fold out-of-fold validation distances.
+
+    Uses contiguous (non-shuffled) folds over normal residuals only so validation
+    calibration scores are strictly out-of-fold without touching test data.
+    """
+    res = np.asarray(residuals, dtype=np.float64)
+    n_samples = res.shape[0]
+    k = int(n_folds)
+    if k < 2 or n_samples < k:
+        return _fit_mahalanobis_stats(res, reg_eps=reg_eps)
+
+    full_stats = _fit_mahalanobis_stats(res, reg_eps=reg_eps)
+    oof_scores = np.zeros(n_samples, dtype=np.float64)
+    indices = np.arange(n_samples)
+    for fold_idx in np.array_split(indices, k):
+        mask = np.ones(n_samples, dtype=bool)
+        mask[fold_idx] = False
+        fold_stats = _fit_mahalanobis_stats(res[mask], reg_eps=reg_eps)
+        diff = res[fold_idx] - fold_stats["mu"]
+        dists = np.einsum("ij,jk,ik->i", diff, fold_stats["precision"], diff)
+        oof_scores[fold_idx] = np.maximum(dists, 0.0)
+
+    full_stats["val_mahalanobis"] = oof_scores
+    full_stats["oof_folds"] = np.array(k, dtype=np.int64)
+    return full_stats
+
+
 def available_devices() -> list[str]:
     devices: list[str] = []
     if torch.cuda.is_available():
@@ -95,6 +127,10 @@ def train_model(
     grad_clip: float = 1.0,
     noise_std: float = 0.0,
     use_lr_scheduler: bool = True,
+    use_cat_heads: bool = False,
+    transfer_encoder_state: bool = False,
+    cat_loss_weight: float = 0.2,
+    oof_mahalanobis_folds: int = 0,
     on_epoch_end: Callable[[int, int, float, float, bool], None] | None = None,
     version_note: str | None = None,
 ) -> dict:
@@ -140,9 +176,12 @@ def train_model(
         num_layers=num_layers,
         dropout=dropout,
         rnn_type=rnn_type,
+        use_cat_heads=use_cat_heads,
+        transfer_encoder_state=transfer_encoder_state,
     ).to(device)
 
     criterion = nn.MSELoss()
+    cat_criterion = nn.CrossEntropyLoss() if use_cat_heads and len(meta["cat_dims"]) > 0 else None
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     scheduler = (
         torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -171,12 +210,18 @@ def train_model(
         for batch_num, batch_cat in train_loader:
             batch_num, batch_cat = batch_num.to(device), batch_cat.to(device)
             optimizer.zero_grad()
-            if noise_std > 0.0:
-                noisy_num = batch_num + noise_std * torch.randn_like(batch_num)
-                recon = model(noisy_num, batch_cat)
+            num_in = batch_num + noise_std * torch.randn_like(batch_num) if noise_std > 0.0 else batch_num
+            if cat_criterion is not None:
+                recon, cat_logits = model.forward_with_cat(num_in, batch_cat)
+                num_loss = criterion(recon, batch_num)
+                cat_loss = sum(
+                    cat_criterion(logits.reshape(-1, logits.size(-1)), batch_cat[:, :, i].reshape(-1))
+                    for i, logits in enumerate(cat_logits)
+                ) / float(len(cat_logits))
+                loss = num_loss + float(cat_loss_weight) * cat_loss
             else:
-                recon = model(batch_num, batch_cat)
-            loss = criterion(recon, batch_num)
+                recon = model(num_in, batch_cat)
+                loss = criterion(recon, batch_num)
             loss.backward()
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -243,7 +288,10 @@ def train_model(
     np.save(os.path.join(version_dir, "val_errors.npy"), best_val_errors)
     stats_payload: dict[str, np.ndarray] = {}
     if best_val_last_residuals is not None:
-        maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
+        if oof_mahalanobis_folds >= 2:
+            maha_stats = _fit_oof_mahalanobis_stats(best_val_last_residuals, n_folds=oof_mahalanobis_folds)
+        else:
+            maha_stats = _fit_mahalanobis_stats(best_val_last_residuals)
         stats_payload.update(maha_stats)
         equalizer = FeatureEqualizer().fit(best_val_last_residuals ** 2)
         stats_payload["val_feat_log_mean"] = equalizer.val_feat_log_mean
@@ -270,6 +318,10 @@ def train_model(
         "grad_clip": float(grad_clip),
         "noise_std": float(noise_std),
         "use_lr_scheduler": bool(use_lr_scheduler),
+        "use_cat_heads": bool(use_cat_heads),
+        "transfer_encoder_state": bool(transfer_encoder_state),
+        "cat_loss_weight": float(cat_loss_weight),
+        "oof_mahalanobis_folds": int(oof_mahalanobis_folds),
         "batch_size": batch_size,
         "lr": lr,
         "patience": patience,
