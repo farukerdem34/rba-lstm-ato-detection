@@ -15,7 +15,7 @@ import torch
 
 from core.features import CausalStreamState
 from core.schema import DatasetProfile
-from core.siem.drift import MultiEventPersistenceTracker, UndoableChangePointDetector
+from core.siem.drift import MultiEventPersistenceTracker, TimeDecayedStats, UndoableChangePointDetector
 
 STATE_SCHEMA_VERSION = 1
 _ZLIB_MAGIC = b"RBZ1"
@@ -198,6 +198,9 @@ def save_detector_state(det: Any, *, include_history: bool = True) -> bytes:
         "duplicates_skipped": det.duplicates_skipped,
         "out_of_order_events": det.out_of_order_events,
         "decay_half_life_sec": det.decay_half_life_sec,
+        "use_time_decayed_stats": det.use_time_decayed_stats,
+        "tds_mse": det._tds_mse.to_dict(),
+        "tds_maha": det._tds_maha.to_dict(),
         "enable_change_point": det.enable_change_point,
         "enable_persistence_tracker": det.enable_persistence_tracker,
         "enable_outlier_derating": det.enable_outlier_derating,
@@ -399,6 +402,11 @@ def _restore_detector_from_state(cls: type[Any], state: dict[str, Any], tens: di
     det.duplicates_skipped = int(state.get("duplicates_skipped", 0))
     det.out_of_order_events = int(state.get("out_of_order_events", 0))
     det.decay_half_life_sec = float(state.get("decay_half_life_sec", 14.0 * 86_400.0))
+    det.use_time_decayed_stats = bool(state.get("use_time_decayed_stats", False))
+    if isinstance(state.get("tds_mse"), dict):
+        det._tds_mse = TimeDecayedStats.from_dict(state["tds_mse"])
+    if isinstance(state.get("tds_maha"), dict):
+        det._tds_maha = TimeDecayedStats.from_dict(state["tds_maha"])
     det.enable_change_point = bool(state.get("enable_change_point", True))
     det.enable_persistence_tracker = bool(state.get("enable_persistence_tracker", True))
     det.enable_outlier_derating = bool(state.get("enable_outlier_derating", True))

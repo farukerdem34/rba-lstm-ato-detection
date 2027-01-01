@@ -153,6 +153,24 @@ def load_scaler(data_dir: str) -> StandardScaler | None:
     return scaler_from_meta(meta)
 
 
+def select_timestep_sq_errors(
+    sq_errors: np.ndarray,
+    *,
+    alignment: str = "last_step",
+) -> np.ndarray:
+    """Align per-timestep squared errors (seq_len, n_features) to a 1D feature vector."""
+    arr = np.asarray(sq_errors, dtype=np.float64)
+    if arr.ndim == 1:
+        return arr
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D squared error array, got shape {arr.shape}.")
+    if alignment == "last_step":
+        return arr[-1]
+    if alignment == "full_window":
+        return np.mean(arr, axis=0)
+    raise ValueError(f"Unsupported alignment {alignment!r}. Expected 'last_step' or 'full_window'.")
+
+
 def explain_window(
     sq_errors_row: np.ndarray,
     num_cols: list[str],
